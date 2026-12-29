@@ -99,6 +99,7 @@ pub async fn serve_admin(
 
 /// Return metrics using the Prometheus text exposition content type.
 async fn handle_metrics() -> impl IntoResponse {
+    metrics::record_memory();
     (
         [(
             header::CONTENT_TYPE,

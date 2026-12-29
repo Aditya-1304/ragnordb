@@ -21,6 +21,7 @@ use ragnordb_common::{
     Error, Result,
     codec::{LockRecord, WriteKind, WriteRecord},
     ids::{RaftGroupId, ReplicaId, TableId, TabletId, Timestamp},
+    memory::{MemoryCharge, MemoryUse, node_memory, progress_charge},
 };
 
 use super::{
@@ -43,7 +44,6 @@ const FOOTER_BYTES_V1: usize = 8 * 8 + 4;
 const FOOTER_BYTES: usize = 9 * 8 + 4;
 const VERIFY_BYTES: usize = 1 << 20;
 const TOMBSTONE: u32 = u32::MAX;
-const CACHED_BLOCKS: usize = 4096;
 const MAX_CACHED_BLOCK_BYTES: usize = 4 * BLOCK_BYTES;
 const COMPACTION_TABLES: usize = 4;
 const STALL_TABLES: usize = 16;
@@ -365,6 +365,7 @@ pub(crate) struct Table {
     pub(crate) defaults: u64,
     pub(crate) writes: u64,
     pub(crate) max_timestamp: Timestamp,
+    _memory: MemoryCharge,
 }
 
 impl fmt::Debug for Table {
@@ -414,6 +415,7 @@ impl Table {
             defaults: footer[4],
             writes: footer[5],
             max_timestamp: Timestamp(footer[6]),
+            _memory: progress_charge(MemoryUse::Table, (footer[1] + footer[3]) as usize),
         };
         let namespace = namespace_prefix(RecordNamespace::Lock);
         let (mut locks, mut tombstones) = (BTreeMap::new(), BTreeSet::new());
@@ -1034,7 +1036,9 @@ impl TableStore {
             root,
             next_id: AtomicU64::new(last_id + 1),
             gc_safe_point: AtomicU64::new(0),
-            cache: BlockCache::new(CACHED_BLOCKS),
+            cache: BlockCache::new(
+                (node_memory().block_cache_bytes() / MAX_CACHED_BLOCK_BYTES).max(1),
+            ),
             flushes,
             compactions,
         }))
@@ -1231,6 +1235,7 @@ impl TabletFiles {
         expected_entries: usize,
         fill: impl FnOnce(&mut TableWriter) -> Result<()>,
     ) -> Result<Arc<Table>> {
+        let _memory = progress_charge(MemoryUse::Flush, expected_entries.saturating_mul(2));
         fs::create_dir_all(&self.directory).map_err(storage)?;
         let id = self.store.next_id.fetch_add(1, Ordering::Relaxed);
         let path = table_path(&self.directory, id);
@@ -1247,6 +1252,7 @@ impl TabletFiles {
     }
 
     fn write_generation(&self, generation: &ImmutableMemtableGeneration) -> Result<Arc<Table>> {
+        let _memory = progress_charge(MemoryUse::Flush, generation.charged_bytes());
         let records = generation_records(generation)?;
         self.write_table(records.len(), |writer| {
             for (key, value) in &records {

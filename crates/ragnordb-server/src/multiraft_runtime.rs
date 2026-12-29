@@ -593,6 +593,10 @@ impl TabletLifecycleManager {
         }
 
         let state = metadata.state_snapshot();
+        crate::metrics::gauge_set(
+            "ragnordb_memory_memtable_used_bytes",
+            self.memtable_budget.used_bytes() as f64,
+        );
         if let Some(store) = self.memtable_budget.table_store() {
             store.advance_gc_safe_point(state.gc_safe_point());
         }
@@ -3684,7 +3688,7 @@ impl MultiRaftRuntime {
             Error::Configuration("replicated MultiRaft runtime requires cluster_id".to_string())
         })?;
         let memtable_budget = ragnordb_storage::lsm::NodeMemtableBudget::new(
-            ragnordb_storage::lsm::DEFAULT_NODE_MEMTABLE_BUDGET_BYTES,
+            ragnordb_common::memory::node_memory().memtable_bytes(),
         )?;
         memtable_budget.attach_table_store(ragnordb_storage::lsm::TableStore::open(
             config.data_dir.join("tablet-tables"),

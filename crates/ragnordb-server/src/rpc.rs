@@ -3941,7 +3941,9 @@ fn error_response(request_id: RequestId, error: Error) -> TabletCommandResponse 
         Error::NotLeader { leader_id: None } | Error::LeaderUnknown => {
             ("LEADER_UNKNOWN", true, None)
         }
-        Error::ProposalUnavailable { .. } | Error::TabletUnavailable { .. } => {
+        Error::ProposalUnavailable { .. }
+        | Error::TabletUnavailable { .. }
+        | Error::ResourceExhausted { .. } => {
             ("TABLET_UNAVAILABLE", true, None)
         }
         Error::StaleTabletEpoch { .. } => ("STALE_TABLET_EPOCH", true, None),

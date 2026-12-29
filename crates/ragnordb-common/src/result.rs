@@ -112,6 +112,9 @@ pub enum Error {
     #[error("tablet is temporarily unavailable: {reason}")]
     TabletUnavailable { reason: String },
 
+    #[error("resource exhausted: {reason}")]
+    ResourceExhausted { reason: String },
+
     /// The server cannot prove whether the logical operation was applied.
     /// Retries are safe only after the retained identity outcome is queried.
     #[error("logical request outcome is unknown: {identity}")]
@@ -273,6 +276,7 @@ impl Error {
             | Self::StaleTabletEpoch { .. }
             | Self::LeaderUnknown
             | Self::TabletUnavailable { .. }
+            | Self::ResourceExhausted { .. }
             | Self::ProposalUnavailable { .. }
             | Self::StatementTimeout { .. } => RetryAction::RetrySameRequest,
             Self::DistributedScanFailed {

@@ -209,6 +209,10 @@ pub fn internal_error_response(error: &Error) -> JsonValue {
             error_response("TABLET_UNAVAILABLE", &error.to_string(), true)
         }
 
+        Error::ResourceExhausted { .. } => {
+            error_response("RESOURCE_EXHAUSTED", &error.to_string(), true)
+        }
+
         Error::DistributedScanFailed { retryable, .. } => {
             error_response("DISTRIBUTED_SCAN_FAILED", &error.to_string(), *retryable)
         }

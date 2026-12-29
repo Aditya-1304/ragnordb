@@ -392,6 +392,7 @@ mod tests {
             max_snapshot_file_bytes: 512 * 1024 * 1024,
             snapshot_chunk_bytes: 1024 * 1024,
             reactor_count: 1,
+            memory_limit_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 

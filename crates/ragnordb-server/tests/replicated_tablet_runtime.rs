@@ -497,6 +497,7 @@ fn start_failover_test_node_with_data(
         max_snapshot_file_bytes: 512 * 1024 * 1024,
         snapshot_chunk_bytes: 1024 * 1024,
         reactor_count: 1,
+        memory_limit_bytes: 2 * 1024 * 1024 * 1024,
     };
     let data_directory_lock = DataDirectoryLock::acquire(&config.data_dir).unwrap();
 
@@ -875,6 +876,7 @@ async fn three_node_runtime_admits_concurrent_barriers_and_replicates_sql_commit
                     max_snapshot_file_bytes: 512 * 1024 * 1024,
                     snapshot_chunk_bytes: 1024 * 1024,
                     reactor_count: 1,
+                    memory_limit_bytes: 2 * 1024 * 1024 * 1024,
                 };
                 let data_directory_lock = DataDirectoryLock::acquire(&config.data_dir).unwrap();
 

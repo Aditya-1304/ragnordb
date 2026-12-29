@@ -25,6 +25,7 @@ use raft::{
 };
 use ragnordb_common::{
     ids::{NodeId, RaftGroupId, ReplicaId},
+    memory::{MemoryCharge, MemoryUse, progress_charge},
     proto::raft::RaftTransportEnvelope,
     raft_bootstrap::RaftGroupBootstrap,
     rpc_codec::{MessageType, RpcFrame},
@@ -294,6 +295,7 @@ struct QueuedInbound {
     message: RoutedRaftMessage,
     wire_bytes: usize,
     enqueued_at: Option<Instant>,
+    _memory: MemoryCharge,
 }
 
 #[derive(Clone)]
@@ -312,6 +314,7 @@ struct InboundQueueReceiver {
 struct QueuedRpcInbound {
     message: RoutedRpcMessage,
     wire_bytes: usize,
+    _memory: MemoryCharge,
 }
 
 #[derive(Clone)]
@@ -365,6 +368,7 @@ impl InboundQueueSender {
             message,
             wire_bytes,
             enqueued_at: crate::diagnostics::enabled().then(Instant::now),
+            _memory: progress_charge(MemoryUse::Transport, wire_bytes),
         };
         match self.sender.try_send(queued) {
             Ok(()) => {
@@ -447,6 +451,7 @@ impl InboundRpcQueueSender {
         match self.sender.try_send(QueuedRpcInbound {
             message,
             wire_bytes,
+            _memory: progress_charge(MemoryUse::Transport, wire_bytes),
         }) {
             Ok(()) => {
                 if let Some(dispatcher) = self
@@ -605,6 +610,7 @@ struct QueuedOutbound {
     coalescible_heartbeat: bool,
     metric_members: Vec<OutboundMetricMember>,
     delivery: Option<Arc<AtomicU64>>,
+    _memory: MemoryCharge,
 }
 
 const RPC_QUEUED: u64 = 0;
@@ -754,6 +760,7 @@ impl OutboundPeer {
             coalescible_heartbeat,
             metric_members,
             delivery,
+            _memory: progress_charge(MemoryUse::Transport, wire_bytes),
         };
         match class {
             OutboundClass::RaftControl => state.control.push_back(queued),
@@ -845,6 +852,7 @@ impl OutboundPeer {
                 coalescible_heartbeat: false,
                 metric_members,
                 delivery: None,
+                _memory: progress_charge(MemoryUse::Transport, wire_bytes),
             });
         }
         if let Some(message) = state.rpc.pop_front() {

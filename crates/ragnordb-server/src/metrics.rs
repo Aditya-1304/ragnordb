@@ -1,4 +1,5 @@
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use ragnordb_common::memory::{MemoryUse, node_memory, process_rss_bytes};
 use ragnordb_tablet::IntentCleanupReport;
 use std::{sync::OnceLock, time::Instant};
 use tracing::warn;
@@ -390,6 +391,21 @@ fn describe_metrics() {
         "ragnordb_node_recovery_required",
         "One when the node durability gate requires recovery"
     );
+}
+
+pub fn record_memory() {
+    let memory = node_memory();
+    for usage in MemoryUse::ALL {
+        metrics::gauge!("ragnordb_memory_used_bytes", "use" => usage.name())
+            .set(memory.used_by(usage) as f64);
+    }
+    gauge_set("ragnordb_memory_limit_bytes", memory.limit_bytes() as f64);
+    gauge_set("ragnordb_memory_general_limit_bytes", memory.general_bytes() as f64);
+    gauge_set("ragnordb_memory_general_used_bytes", memory.used_bytes() as f64);
+    gauge_set("ragnordb_memory_rejections", memory.rejections() as f64);
+    if let Some(bytes) = process_rss_bytes() {
+        gauge_set("ragnordb_process_rss_bytes", bytes as f64);
+    }
 }
 
 pub fn render_metrics() -> String {

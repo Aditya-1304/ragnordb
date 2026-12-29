@@ -123,6 +123,10 @@ impl SqlSession {
         );
     }
 
+    pub fn release_statement_memory(&self) {
+        self.tablet_request_context.release_memory();
+    }
+
     pub fn remaining_tablet_request_timeout(&self) -> Result<Duration> {
         self.tablet_request_context.remaining_timeout()
     }

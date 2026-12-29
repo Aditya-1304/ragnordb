@@ -5,6 +5,7 @@
 //! shape and provides the concrete A-WAL boundary used by incoming installs
 
 use raft::types::{ConfState, HardState, Snapshot, SnapshotMetadata};
+use ragnordb_common::memory::{MemoryCharge, MemoryUse, node_memory};
 use ragnordb_storage::{
     lsm::NodeMemtableBudget,
     mvcc::{InMemoryMvcc, MemtableMvcc, MvccStorage},
@@ -179,6 +180,7 @@ impl SnapshotWorkController {
             kind,
             total_bytes: Cell::new(0),
             completed_bytes: Cell::new(0),
+            memory: node_memory().charge(MemoryUse::Snapshot),
         })
     }
 
@@ -220,6 +222,7 @@ pub struct SnapshotWorkPermit {
     kind: SnapshotWorkKind,
     total_bytes: Cell<u64>,
     completed_bytes: Cell<u64>,
+    memory: MemoryCharge,
 }
 
 impl SnapshotWorkPermit {
@@ -234,6 +237,8 @@ impl SnapshotWorkPermit {
         let new_total = previous_total.max(total_bytes);
 
         self.total_bytes.set(new_total);
+        self.memory
+            .grow_for_progress((new_total - previous_total) as usize);
         state.bytes_total[index] =
             state.bytes_total[index].saturating_add(new_total.saturating_sub(previous_total));
     }

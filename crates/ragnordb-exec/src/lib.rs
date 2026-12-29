@@ -52,6 +52,7 @@ use ragnordb_common::{
         RaftGroupId, RequestId, RowKey, TableId, TabletId, Timestamp, TxnId,
         participant_logical_command_id, request_id_for_logical_command,
     },
+    memory::{MemoryCharge, MemoryUse, node_memory},
     metadata_codec::{CreateTableRequest, MetadataCommandCodecError, TabletDescriptor},
     proto::snapshot as snapshot_proto,
     rpc_codec::{TabletPointReadInspection, TabletRoute, TabletScanBatch},
@@ -1093,9 +1094,23 @@ pub struct TabletRequestContext {
 
     /// Original configured timeout, retained for stable timeout diagnostics.
     configured_timeout_ms: u64,
+    memory: Arc<MemoryCharge>,
 }
 
 impl TabletRequestContext {
+    pub fn release_memory(&self) {
+        self.memory.release();
+    }
+
+    fn charge_row(&self, key: &RowKey, row: &Row) -> Result<()> {
+        let values = row.values.iter().map(|value| match value {
+            Value::Text(text) => text.len() + size_of::<Value>(),
+            _ => size_of::<Value>(),
+        });
+        let bytes = key.primary_key_bytes.len() + size_of::<KeyedRow>() + values.sum::<usize>();
+        self.memory.try_grow(bytes * MATERIALIZED_ROW_COPIES)
+    }
+
     pub fn new(client_id: u128) -> Result<Self> {
         Self::new_with_session_epoch(client_id, 1)
     }
@@ -1132,6 +1147,7 @@ impl TabletRequestContext {
             gc_protection_clock_skew_guard_ms: 0,
             gc_protection_required: false,
             configured_timeout_ms: 30_000,
+            memory: Arc::new(node_memory().charge(MemoryUse::Query)),
         })
     }
 
@@ -1437,6 +1453,7 @@ impl ExecutorView {
 /// Temporary materialized-result boundary until the client protocol streams.
 pub const MAX_MATERIALIZED_RESULT_ROWS: usize = 100_000;
 const TABLET_SCAN_PAGE_ROWS: u32 = 1_024;
+const MATERIALIZED_ROW_COPIES: usize = 3;
 const TABLET_SCAN_PAGE_BYTES: u32 = 256 * 1_024;
 const MAX_SCAN_TOPOLOGY_REFRESHES: u32 = 3;
 
@@ -3731,6 +3748,9 @@ impl LocalExecutor {
                             tablet_id.0, table_id.0
                         )));
                     }
+                    if let Some(context) = request_context {
+                        context.charge_row(&key, &row)?;
+                    }
                     resume_after = Some(key.clone());
                     rows.push((key, row));
                 }
@@ -4006,6 +4026,7 @@ impl LocalExecutor {
                 };
                 let encoded_key = ragnordb_storage::key::encode_row_key(&row_key)?;
                 let row = decode_row(&scan_row.row)?;
+                context.charge_row(&row_key, &row)?;
                 if committed_rows.insert(encoded_key, row).is_some() {
                     return Err(scan_failure(
                         pending.route.route.tablet_id,

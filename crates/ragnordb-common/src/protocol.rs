@@ -3,8 +3,11 @@ use std::io::{self, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use crate::result::StreamingResultFrame;
+use crate::memory::MemoryCharge;
 
 const LEN_SIZE: usize = 4;
+const REQUEST_COPIES: usize = 3;
+const FIRST_READ_BYTES: usize = 64 * 1024;
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 const V2_MAGIC: &[u8; 4] = b"RDB2";
 const V2_STREAMING_MAGIC: &[u8; 4] = b"RDBS";
@@ -181,6 +184,7 @@ pub enum ClientRequestFrame {
 
 pub async fn read_client_frame<R>(
     reader: &mut R,
+    memory: &MemoryCharge,
 ) -> Result<ClientRequestFrame, Box<dyn std::error::Error>>
 where
     R: AsyncRead + Unpin,
@@ -192,8 +196,21 @@ where
         return Err(format!("frame size {len} exceeds maximum of {MAX_FRAME_SIZE}").into());
     }
 
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    memory.release();
+    let mut buf = Vec::new();
+    while buf.len() < len {
+        let start = buf.len();
+        let chunk = (len - start).min(start.max(FIRST_READ_BYTES));
+        if let Err(error) = memory.try_grow(chunk * REQUEST_COPIES) {
+            drop(buf);
+            let mut rest = reader.take((len - start) as u64);
+            tokio::io::copy(&mut rest, &mut tokio::io::sink()).await?;
+            return Err(Box::new(error));
+        }
+        buf.reserve_exact(chunk);
+        buf.resize(start + chunk, 0);
+        reader.read_exact(&mut buf[start..]).await?;
+    }
     if buf.starts_with(V2_MAGIC) {
         let request: ClientRequestV2 = serde_json::from_slice(&buf[V2_MAGIC.len()..])?;
         request
@@ -378,6 +395,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::{MemoryUse, node_memory};
     use serde_json::json;
     use std::{
         io,
@@ -532,7 +550,9 @@ mod tests {
         writer.write_all(&encoded).await.unwrap();
 
         assert_eq!(
-            read_client_frame(&mut reader).await.unwrap(),
+            read_client_frame(&mut reader, &node_memory().charge(MemoryUse::Request))
+                .await
+                .unwrap(),
             ClientRequestFrame::V2(request)
         );
     }
@@ -572,7 +592,9 @@ mod tests {
         writer.write_all(&encoded).await.unwrap();
 
         assert_eq!(
-            read_client_frame(&mut reader).await.unwrap(),
+            read_client_frame(&mut reader, &node_memory().charge(MemoryUse::Request))
+                .await
+                .unwrap(),
             ClientRequestFrame::V2Streaming(request)
         );
     }

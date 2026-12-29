@@ -60,6 +60,7 @@ use ragnordb_common::{
     Error, Result,
     encoding::decode_row,
     ids::{TableId, Timestamp, TxnId},
+    memory::{MemoryCharge, MemoryUse, node_memory},
 };
 use ragnordb_storage::{key::decode_row_key, mvcc::Mutation};
 
@@ -73,6 +74,8 @@ pub struct Transaction {
     writes: BTreeMap<Vec<u8>, Mutation>,
     read_keys: BTreeSet<Vec<u8>>,
     read_spans: BTreeSet<TransactionReadSpan>,
+    memory: MemoryCharge,
+    charged_write_bytes: usize,
 }
 
 /// Configurable limits for transaction-local memory and distributed prewrite
@@ -228,6 +231,8 @@ impl Transaction {
             writes: BTreeMap::new(),
             read_keys: BTreeSet::new(),
             read_spans: BTreeSet::new(),
+            memory: node_memory().charge(MemoryUse::Transaction),
+            charged_write_bytes: 0,
         })
     }
 
@@ -312,6 +317,9 @@ impl Transaction {
                 current_reads.saturating_add(1),
             ));
         }
+        if is_new {
+            self.memory.try_grow(key.len())?;
+        }
         self.read_keys.insert(key);
         Ok(())
     }
@@ -350,7 +358,7 @@ impl Transaction {
     pub fn buffer_put(&mut self, key: Vec<u8>, row: Vec<u8>) -> Result<()> {
         let mutation = Mutation::Put(row);
         validate_buffered_mutation(&key, &mutation)?;
-        self.check_projected_writes(std::iter::once((&key, &mutation)))?;
+        self.admit_projected_writes(std::iter::once((&key, &mutation)))?;
         self.writes.insert(key, mutation);
         Ok(())
     }
@@ -359,7 +367,7 @@ impl Transaction {
     pub fn buffer_delete(&mut self, key: Vec<u8>) -> Result<()> {
         let mutation = Mutation::Delete;
         validate_buffered_mutation(&key, &mutation)?;
-        self.check_projected_writes(std::iter::once((&key, &mutation)))?;
+        self.admit_projected_writes(std::iter::once((&key, &mutation)))?;
         self.writes.insert(key, mutation);
         Ok(())
     }
@@ -376,7 +384,7 @@ impl Transaction {
             validate_buffered_mutation(key, mutation)?;
         }
 
-        self.check_projected_writes(writes.iter())?;
+        self.admit_projected_writes(writes.iter())?;
 
         self.writes.extend(writes);
         Ok(())
@@ -448,8 +456,8 @@ impl Transaction {
         Ok(footprint)
     }
 
-    fn check_projected_writes<'a>(
-        &self,
+    fn admit_projected_writes<'a>(
+        &mut self,
         additions: impl Iterator<Item = (&'a Vec<u8>, &'a Mutation)>,
     ) -> Result<()> {
         self.validate_age()?;
@@ -483,7 +491,13 @@ impl Transaction {
             "intent/accounting bytes",
             self.footprint_policy.max_intent_accounting_bytes,
             projected_intent_bytes,
-        )
+        )?;
+        if projected_intent_bytes > self.charged_write_bytes {
+            self.memory
+                .try_grow(projected_intent_bytes - self.charged_write_bytes)?;
+            self.charged_write_bytes = projected_intent_bytes;
+        }
+        Ok(())
     }
 
     /// Consume the transaction and return its complete write set.

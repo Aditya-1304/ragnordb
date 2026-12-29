@@ -16,6 +16,7 @@ pub mod command_codec;
 pub mod durability;
 pub mod encoding;
 pub mod ids;
+pub mod memory;
 pub mod metadata_codec;
 pub mod protocol;
 pub mod raft_bootstrap;

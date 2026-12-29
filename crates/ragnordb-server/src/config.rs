@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use ragnordb_common::ids::NodeId;
+use ragnordb_common::memory::{DEFAULT_NODE_MEMORY_BYTES, MIN_NODE_MEMORY_BYTES};
 use ragnordb_common::{Error, Result};
 use serde::Deserialize;
 
@@ -22,6 +23,7 @@ const DEFAULT_SNAPSHOT_INTERVAL_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_SNAPSHOT_MIN_ELAPSED_MS: u64 = 300_000;
 const DEFAULT_MAX_SNAPSHOT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_SNAPSHOT_CHUNK_BYTES: u64 = 1024 * 1024;
+const DEFAULT_MEMORY_LIMIT_BYTES: u64 = DEFAULT_NODE_MEMORY_BYTES as u64;
 const ADMIN_PORT_OFFSET: u16 = 100;
 
 /// controls whether client SQL text may enter structured server logs
@@ -64,6 +66,10 @@ const fn default_max_snapshot_file_bytes() -> u64 {
 }
 const fn default_snapshot_chunk_bytes() -> u64 {
     DEFAULT_SNAPSHOT_CHUNK_BYTES
+}
+
+const fn default_memory_limit_bytes() -> u64 {
+    DEFAULT_MEMORY_LIMIT_BYTES
 }
 
 fn default_reactor_count() -> usize {
@@ -154,6 +160,8 @@ pub struct NodeConfig {
     /// Number of fixed ownership reactors used for replicated tablet state.
     /// Live groups are not moved between reactors after assignment.
     pub reactor_count: usize,
+
+    pub memory_limit_bytes: u64,
 }
 
 /// Deserialization-only representation of the TOML file
@@ -201,6 +209,9 @@ struct NodeConfigFile {
 
     #[serde(default = "default_reactor_count")]
     reactor_count: usize,
+
+    #[serde(default = "default_memory_limit_bytes")]
+    memory_limit_bytes: u64,
 }
 
 const fn default_max_connections() -> u32 {
@@ -233,6 +244,7 @@ impl NodeConfig {
             max_snapshot_file_bytes: DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
             reactor_count: default_reactor_count(),
+            memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
         };
 
         config.validate()?;
@@ -282,6 +294,7 @@ impl NodeConfig {
             max_snapshot_file_bytes: file.max_snapshot_file_bytes,
             snapshot_chunk_bytes: file.snapshot_chunk_bytes,
             reactor_count: file.reactor_count,
+            memory_limit_bytes: file.memory_limit_bytes,
         };
 
         config.validate()?;
@@ -354,6 +367,12 @@ impl NodeConfig {
             return Err(Error::Configuration(
                 "reactor_count must be greater than zero".to_string(),
             ));
+        }
+
+        if self.memory_limit_bytes < MIN_NODE_MEMORY_BYTES as u64 {
+            return Err(Error::Configuration(format!(
+                "memory_limit_bytes must be at least {MIN_NODE_MEMORY_BYTES}"
+            )));
         }
 
         if self.snapshot_interval_entries == 0

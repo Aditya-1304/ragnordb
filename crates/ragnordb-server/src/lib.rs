@@ -30,7 +30,11 @@ use ragnordb_common::protocol::{
     read_client_frame, write_frame,
 };
 use ragnordb_common::{
-    Error, Result as CommonResult, codec::Row, encoding::encode_row, ids::TxnId,
+    Error, Result as CommonResult,
+    codec::Row,
+    encoding::encode_row,
+    ids::TxnId,
+    memory::{MemoryCharge, MemoryUse, configure_node_memory, node_memory},
 };
 use ragnordb_exec::{QueryResultSink, SharedMetadataTableCreator};
 use replicated_tablet::ReplicatedTabletHandle;
@@ -51,6 +55,7 @@ use transaction_lifecycle::{
     clean_intents_once, run_gc_safe_point_loop, run_transaction_heartbeat_loop,
 };
 
+const STREAMED_BATCH_COPIES: usize = 4;
 const CHECKPOINT_POLL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -73,6 +78,7 @@ impl Server {
         let statement_logging = self.config.statement_logging;
 
         metrics::init_metrics();
+        configure_node_memory(usize::try_from(self.config.memory_limit_bytes)?)?;
 
         info!(
             node_id = self.config.node_id.0,
@@ -605,7 +611,11 @@ pub async fn handle_connection(
 
 enum StreamingEvent {
     Start { columns: Vec<String>, read_ts: u64 },
-    Batch { rows: Vec<Vec<u8>>, byte_count: u32 },
+    Batch {
+        rows: Vec<Vec<u8>>,
+        byte_count: u32,
+        memory: MemoryCharge,
+    },
 }
 
 struct ChannelQuerySink {
@@ -671,7 +681,10 @@ impl QueryResultSink for ChannelQuerySink {
                 "streaming sink received an oversized row batch".to_string(),
             ));
         }
+        let memory = node_memory().charge(MemoryUse::Query);
+        memory.try_grow(byte_count * STREAMED_BATCH_COPIES)?;
         self.send(StreamingEvent::Batch {
+            memory,
             rows: encoded_rows,
             byte_count: u32::try_from(byte_count).unwrap_or(u32::MAX),
         })
@@ -759,11 +772,15 @@ where
             return Ok(rows_emitted);
         };
 
-        let (frame, rows_in_frame) = match event {
+        let (frame, rows_in_frame, _memory) = match event {
             StreamingEvent::Start { columns, read_ts } => {
-                (StreamingResultFrame::ResultStart { columns, read_ts }, 0)
+                (StreamingResultFrame::ResultStart { columns, read_ts }, 0, None)
             }
-            StreamingEvent::Batch { rows, byte_count } => {
+            StreamingEvent::Batch {
+                rows,
+                byte_count,
+                memory,
+            } => {
                 let row_count = rows.len() as u32;
                 (
                     StreamingResultFrame::RowBatch {
@@ -772,6 +789,7 @@ where
                         byte_count,
                     },
                     u64::from(row_count),
+                    Some(memory),
                 )
             }
         };
@@ -1002,14 +1020,27 @@ async fn handle_connection_with_policy(
     let mut connection_gc_protection = ConnectionGcProtectionOwnership::new(protection_runtime);
     let mut session = Session::new();
     session.statement_timeout_ms = statement_timeout_ms;
+    let request_memory = node_memory().charge(MemoryUse::Request);
 
     loop {
+        request_memory.release();
+        session.sql.release_statement_memory();
         let request_frame = tokio::select! {
             _ = shutdown.cancelled() => break,
-            frame = read_client_frame(&mut reader) => match frame {
-                Ok(frame) => frame,
-                Err(_) => break,
+            frame = read_client_frame(&mut reader, &request_memory) => match frame {
+                Ok(frame) => Ok(frame),
+                Err(error) => match error.downcast::<Error>() {
+                    Ok(error) => Err(internal_error_response(&error)),
+                    Err(_) => break,
+                },
             },
+        };
+        let request_frame = match request_frame {
+            Ok(frame) => frame,
+            Err(response) => {
+                write_frame(&mut writer, &response).await?;
+                continue;
+            }
         };
 
         let prepared = match request_frame {
@@ -1782,6 +1813,7 @@ mod operational_tests {
                 .try_send(StreamingEvent::Batch {
                     rows: vec![vec![1, 2, 3]],
                     byte_count: 3,
+                    memory: node_memory().charge(MemoryUse::Query),
                 })
                 .is_ok()
         );
@@ -1824,6 +1856,7 @@ mod operational_tests {
                 .try_send(StreamingEvent::Batch {
                     rows: vec![vec![u8::MAX; payload_len]],
                     byte_count: payload_len as u32,
+                    memory: node_memory().charge(MemoryUse::Query),
                 })
                 .is_ok()
         );
