@@ -187,7 +187,17 @@ impl<S: MvccStorage> InMemoryTabletStateBackend<S> {
             let resolves_existing_intent = writes.iter().any(|(write_key, _, write)| {
                 *write_key == key && write.start_timestamp == existing_lock.start_timestamp
             });
-            if !has_lock_transition || !resolves_existing_intent {
+            let only_fences_other_transactions = !has_lock_transition
+                && writes
+                    .iter()
+                    .filter(|(write_key, _, _)| *write_key == key)
+                    .all(|(_, _, write)| {
+                        write.op == WriteKind::Rollback
+                            && write.start_timestamp != existing_lock.start_timestamp
+                    });
+            if !only_fences_other_transactions
+                && (!has_lock_transition || !resolves_existing_intent)
+            {
                 return Err(TabletCommandApplyError::CorruptState {
                     reason: "existing intent transition lacks its matching Write and lock edit"
                         .into(),
@@ -221,25 +231,47 @@ impl<S: MvccStorage> InMemoryTabletStateBackend<S> {
                     write,
                 } => match write.op {
                     WriteKind::Put => {
-                        if self.default_after_delta(delta, key, write.start_timestamp)?
+                        if self
+                            .default_after_delta(delta, key, write.start_timestamp)?
                             .is_none()
                         {
                             return Err(TabletCommandApplyError::CorruptState {
-                                reason: "committed Put has no default value in the resulting generation".into(),
+                                reason:
+                                    "committed Put has no default value in the resulting generation"
+                                        .into(),
                             });
                         }
                     }
                     WriteKind::Delete => {
-                        if self.default_after_delta(delta, key, write.start_timestamp)?.is_some() {
+                        if self
+                            .default_after_delta(delta, key, write.start_timestamp)?
+                            .is_some()
+                        {
                             return Err(TabletCommandApplyError::CorruptState {
                                 reason: "committed Delete retains a default value".into(),
                             });
                         }
                     }
                     WriteKind::Rollback => {
-                        if !delta.mvcc.edits.iter().any(|candidate| {
-                            matches!(candidate, MvccRecordEdit::DeleteLock { key: lock_key } if lock_key == key)
-                        }) {
+                        let removes_or_replaces_lock =
+                            delta.mvcc.edits.iter().any(|candidate| match candidate {
+                                MvccRecordEdit::DeleteLock { key: lock_key } => lock_key == key,
+                                MvccRecordEdit::PutLock {
+                                    key: lock_key,
+                                    lock,
+                                } => {
+                                    lock_key == key && lock.start_timestamp != write.start_timestamp
+                                }
+                                _ => false,
+                            });
+                        if !removes_or_replaces_lock
+                            && self
+                                .tablet
+                                .storage
+                                .get_lock_record(key)
+                                .map_err(map_database_error)?
+                                .is_none_or(|lock| lock.start_timestamp == write.start_timestamp)
+                        {
                             return Err(TabletCommandApplyError::CorruptState {
                                 reason: "rollback witness is not atomic with intent removal".into(),
                             });

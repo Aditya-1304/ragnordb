@@ -119,6 +119,8 @@ pub type SharedCommitLog = Arc<dyn DurableCommitLog + Send + Sync>;
 
 type LocalTablet = SingleNodeCommitCoordinator<Tablet, SharedCommitLog>;
 
+const PREWRITE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Routing refresher and phase dispatcher backed by the server-owned tablet
 /// gateway. It carries no transaction authority; durable decisions remain in
 /// the participant state machines and the coordinator only advances after the
@@ -129,7 +131,7 @@ struct GatewayTransactionDispatcher {
     primary_prewrite_applied: bool,
     primary_commit_applied: bool,
     owner_change_after_pending: AtomicBool,
-    read_floor: AtomicU64,
+    read_floor: Timestamp,
 }
 
 struct GatewayParticipantRouteRefresher {
@@ -190,7 +192,7 @@ impl GatewayTransactionDispatcher {
             primary_prewrite_applied,
             primary_commit_applied: false,
             owner_change_after_pending: AtomicBool::new(false),
-            read_floor: AtomicU64::new(0),
+            read_floor: Timestamp(0),
         }
     }
 
@@ -313,7 +315,7 @@ impl GatewayTransactionDispatcher {
 }
 
 fn dispatch_prewrite_batch(
-    dispatcher: &GatewayTransactionDispatcher,
+    dispatcher: &mut GatewayTransactionDispatcher,
     plan: &ragnordb_txn::PrewriteBatchPlan,
 ) -> std::result::Result<Vec<TabletCommandApplyOutcome>, ParticipantDispatchError> {
     if plan.command.writes.len() != plan.participant_plans.len() {
@@ -346,9 +348,8 @@ fn dispatch_prewrite_batch(
             },
         });
         let outcome = dispatcher.dispatch_participant_key(participant, command)?;
-        dispatcher
-            .read_floor
-            .fetch_max(outcome.read_floor.0, Ordering::Relaxed);
+        dispatcher.primary_prewrite_applied |= is_primary && plan.command.pending_status.is_some();
+        dispatcher.read_floor = dispatcher.read_floor.max(outcome.read_floor);
         outcomes.push(outcome);
     }
     Ok(outcomes)
@@ -361,11 +362,7 @@ impl PrewriteBatchDispatcher for GatewayTransactionDispatcher {
         &mut self,
         plan: &ragnordb_txn::PrewriteBatchPlan,
     ) -> std::result::Result<Self::Output, ParticipantDispatchError> {
-        let outcomes = dispatch_prewrite_batch(self, plan)?;
-        if plan.command.pending_status.is_some() {
-            self.primary_prewrite_applied = true;
-        }
-        Ok(outcomes)
+        dispatch_prewrite_batch(self, plan)
     }
 }
 
@@ -2081,7 +2078,8 @@ impl LocalExecutor {
 
         let mut dispatcher =
             GatewayTransactionDispatcher::new(Arc::clone(&gateway), request_context, false);
-        let mut refresher = GatewayParticipantRouteRefresher::new(gateway, request_context);
+        let mut refresher =
+            GatewayParticipantRouteRefresher::new(Arc::clone(&gateway), request_context);
         if let Err(prewrite_error) = coordinator.execute_prewrite_with_retry_and_ack(
             30_000,
             request_context.acknowledged_through(),
@@ -2100,15 +2098,34 @@ impl LocalExecutor {
                     ),
                 });
             }
-            if dispatcher.primary_prewrite_applied
-                && !matches!(prewrite_error, Error::RequestOutcomeUnknown { .. })
-            {
-                coordinator.execute_rollback_with_retry(&mut refresher, &mut dispatcher, 3)?;
+            let outcome_unknown = matches!(prewrite_error, Error::RequestOutcomeUnknown { .. });
+            if dispatcher.primary_prewrite_applied || outcome_unknown {
+                let mut cleanup_context = request_context.clone();
+                cleanup_context.set_timeout(
+                    request_context
+                        .remaining_timeout()
+                        .unwrap_or_default()
+                        .max(PREWRITE_CLEANUP_TIMEOUT),
+                );
+                let mut dispatcher =
+                    GatewayTransactionDispatcher::new(Arc::clone(&gateway), &cleanup_context, true);
+                let mut refresher =
+                    GatewayParticipantRouteRefresher::new(gateway, &cleanup_context);
+                match coordinator.execute_rollback_with_retry(&mut refresher, &mut dispatcher, 3) {
+                    Ok(_) if outcome_unknown => {
+                        return Err(Error::WriteConflict(format!(
+                            "transaction was rolled back: {prewrite_error}"
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(_) => metrics::counter!("ragnordb_txn_prewrite_cleanup_failures_total")
+                        .increment(1),
+                }
             }
             return Err(prewrite_error);
         }
 
-        coordinator.raise_commit_floor(Timestamp(dispatcher.read_floor.into_inner()));
+        coordinator.raise_commit_floor(dispatcher.read_floor);
         Ok(coordinator)
     }
 

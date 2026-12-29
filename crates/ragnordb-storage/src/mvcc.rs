@@ -1356,6 +1356,7 @@ struct PreparedIntentCommit {
 struct PreparedIntentRollback {
     key: Vec<u8>,
     remove_default_value: bool,
+    remove_lock: bool,
 }
 
 /// MVCC state reconstructed from one validated snapshot table
@@ -2202,16 +2203,10 @@ impl<B: MvccBackend> MvccEngine<B> {
         }
 
         let lock = self.backend.get_lock(key)?;
-        let locked_op = match lock.as_ref() {
-            Some(lock) if lock.txn_id != txn_id || lock.start_timestamp != start_ts => {
-                return Err(Error::WriteConflict(format!(
-                    "row is locked by transaction {} at start timestamp {}",
-                    lock.txn_id.0, lock.start_timestamp.0
-                )));
-            }
-            Some(lock) => Some(lock.op),
-            None => None,
-        };
+        let foreign_lock = lock
+            .as_ref()
+            .is_some_and(|lock| lock.txn_id != txn_id || lock.start_timestamp != start_ts);
+        let locked_op = lock.filter(|_| !foreign_lock).map(|lock| lock.op);
 
         match locked_op {
             Some(WriteKind::Put) => {
@@ -2243,6 +2238,7 @@ impl<B: MvccBackend> MvccEngine<B> {
         Ok(Some(PreparedIntentRollback {
             key: key.to_vec(),
             remove_default_value: locked_op == Some(WriteKind::Put),
+            remove_lock: !foreign_lock,
         }))
     }
 
@@ -2255,6 +2251,7 @@ impl<B: MvccBackend> MvccEngine<B> {
         let PreparedIntentRollback {
             key,
             remove_default_value,
+            remove_lock,
         } = prepared;
 
         if remove_default_value {
@@ -2264,9 +2261,11 @@ impl<B: MvccBackend> MvccEngine<B> {
             });
         }
 
-        delta
-            .edits
-            .push(MvccRecordEdit::DeleteLock { key: key.clone() });
+        if remove_lock {
+            delta
+                .edits
+                .push(MvccRecordEdit::DeleteLock { key: key.clone() });
+        }
         delta.edits.push(MvccRecordEdit::PutWrite {
             key,
             write_ts: start_ts,
@@ -7347,7 +7346,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_intents_batch_leaves_earlier_intent_untouched_when_last_key_conflicts() {
+    fn rollback_intents_batch_preserves_another_transactions_lock() {
         let first_key = encoded_key(1);
         let second_key = encoded_key(2);
         assert!(first_key.as_slice() < second_key.as_slice());
@@ -7357,18 +7356,14 @@ mod tests {
         install_test_put_intent(&mut engine, TxnId(2), Timestamp(20), &second_key, 2);
         let keys = BTreeSet::from([first_key.clone(), second_key.clone()]);
 
-        let error = engine
+        engine
             .rollback_intents_batch(TxnId(1), Timestamp(10), &keys)
-            .unwrap_err();
+            .unwrap();
 
-        assert!(matches!(error, Error::WriteConflict(_)));
-        assert_eq!(engine.stats().default_versions, 2);
-        assert_eq!(engine.stats().locks, 2);
-        assert_eq!(engine.stats().write_records, 0);
-        assert_eq!(
-            engine.backend.locks.get(&first_key).unwrap().txn_id,
-            TxnId(1)
-        );
+        assert_eq!(engine.stats().default_versions, 1);
+        assert_eq!(engine.stats().locks, 1);
+        assert_eq!(engine.stats().write_records, 2);
+        assert!(!engine.backend.locks.contains_key(&first_key));
         assert_eq!(
             engine.backend.locks.get(&second_key).unwrap().txn_id,
             TxnId(2)
