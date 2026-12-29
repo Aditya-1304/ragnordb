@@ -673,9 +673,14 @@ impl OutboundPeer {
             ));
         }
 
-        if state.control.len() + state.rpc.len() + state.bulk.len() >= self.max_queue_capacity
-            || state.queued_bytes.saturating_add(wire_bytes) > self.max_queue_bytes
-        {
+        let full = match class {
+            OutboundClass::RaftControl => state.control.len() >= self.max_queue_capacity,
+            OutboundClass::Rpc | OutboundClass::RaftBulk => {
+                state.rpc.len() + state.bulk.len() >= self.max_queue_capacity
+                    || state.queued_bytes.saturating_add(wire_bytes) > self.max_queue_bytes
+            }
+        };
+        if full {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "MultiRaft outbound queue is full",
