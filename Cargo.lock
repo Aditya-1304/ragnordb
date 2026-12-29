@@ -1645,6 +1645,7 @@ dependencies = [
  "ragnordb-common",
  "ragnordb-storage",
  "ragnordb-txn",
+ "tempfile",
  "thiserror",
 ]
 

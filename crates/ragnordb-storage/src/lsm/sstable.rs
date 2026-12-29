@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     fs::{self, File},
     io::{self, BufWriter, Write},
@@ -43,13 +43,16 @@ const FOOTER_BYTES_V1: usize = 8 * 8 + 4;
 const FOOTER_BYTES: usize = 9 * 8 + 4;
 const VERIFY_BYTES: usize = 1 << 20;
 const TOMBSTONE: u32 = u32::MAX;
-const CACHED_BLOCKS: usize = 64;
+const CACHED_BLOCKS: usize = 4096;
+const MAX_CACHED_BLOCK_BYTES: usize = 4 * BLOCK_BYTES;
 const COMPACTION_TABLES: usize = 4;
 const STALL_TABLES: usize = 16;
+const FLUSH_WORKERS: usize = 4;
 const FLUSH_RETRY: Duration = Duration::from_secs(1);
 
 type Record = (Vec<u8>, Option<Vec<u8>>);
-type CachedBlock = Mutex<Option<(usize, Arc<Block>)>>;
+type CachedBlock = Mutex<Option<(u64, usize, Arc<Block>)>>;
+type ReadBlock = fn(&Table, usize) -> Result<Arc<Block>>;
 type WriteVersions = BTreeMap<Timestamp, WriteRecord>;
 
 fn storage(error: impl fmt::Display) -> Error {
@@ -273,6 +276,38 @@ impl TableWriter {
     }
 }
 
+struct BlockCache(Vec<CachedBlock>);
+
+impl BlockCache {
+    fn new(slots: usize) -> Arc<Self> {
+        Arc::new(Self((0..slots).map(|_| Mutex::default()).collect()))
+    }
+
+    fn slot(&self, table: u64, index: usize) -> &CachedBlock {
+        let hash = (table.rotate_left(32) ^ index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.0[(hash >> 32) as usize % self.0.len()]
+    }
+
+    fn get(&self, table: u64, index: usize) -> Option<Arc<Block>> {
+        lock(self.slot(table, index))
+            .as_ref()
+            .filter(|cached| (cached.0, cached.1) == (table, index))
+            .map(|cached| cached.2.clone())
+    }
+
+    fn put(&self, table: u64, index: usize, block: &Arc<Block>) {
+        if block.data.len() <= MAX_CACHED_BLOCK_BYTES {
+            *lock(self.slot(table, index)) = Some((table, index, block.clone()));
+        }
+    }
+
+    fn evict(&self, table: u64) {
+        for slot in &self.0 {
+            lock(slot).take_if(|cached| cached.0 == table);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableCheckpoint {
     pub applied_index: u64,
@@ -289,13 +324,13 @@ pub struct TableFile {
 
 impl TableFile {
     pub fn verify(&self, directory: &Path) -> Result<()> {
-        let table = Table::open(table_path(directory, self.id), self.id)?;
+        let table = Table::open(table_path(directory, self.id), self.id, BlockCache::new(1))?;
         if table.description() != *self {
             return Err(corrupt("table differs from its checkpoint"));
         }
         let Some(expected) = self.checksum else {
             for index in 0..table.index.len {
-                table.block(index)?;
+                table.read_block(index)?;
             }
             return Ok(());
         };
@@ -324,7 +359,7 @@ pub(crate) struct Table {
     checksum: Option<u32>,
     index: Block,
     bloom: Option<BloomFilter>,
-    cache: Vec<CachedBlock>,
+    cache: Arc<BlockCache>,
     pub(crate) locks: BTreeMap<Vec<u8>, LockRecord>,
     pub(crate) lock_tombstones: BTreeSet<Vec<u8>>,
     pub(crate) defaults: u64,
@@ -338,8 +373,14 @@ impl fmt::Debug for Table {
     }
 }
 
+impl Drop for Table {
+    fn drop(&mut self) {
+        self.cache.evict(self.id);
+    }
+}
+
 impl Table {
-    fn open(path: PathBuf, id: u64) -> Result<Self> {
+    fn open(path: PathBuf, id: u64, cache: Arc<BlockCache>) -> Result<Self> {
         let file = File::open(&path).map_err(storage)?;
         let bytes = file.metadata().map_err(storage)?.len();
         let read = |offset: u64, len: u64| -> Result<Vec<u8>> {
@@ -367,7 +408,7 @@ impl Table {
             checksum: (footer_bytes == FOOTER_BYTES as u64).then(|| footer[7] as u32),
             index,
             bloom,
-            cache: (0..CACHED_BLOCKS).map(|_| Mutex::default()).collect(),
+            cache,
             locks: BTreeMap::new(),
             lock_tombstones: BTreeSet::new(),
             defaults: footer[4],
@@ -406,12 +447,15 @@ impl Table {
     }
 
     fn block(&self, index: usize) -> Result<Arc<Block>> {
-        let slot = &self.cache[index % CACHED_BLOCKS];
-        if let Some((cached, block)) = &*lock(slot)
-            && *cached == index
-        {
-            return Ok(block.clone());
+        if let Some(block) = self.cache.get(self.id, index) {
+            return Ok(block);
         }
+        let block = self.read_block(index)?;
+        self.cache.put(self.id, index, &block);
+        Ok(block)
+    }
+
+    fn read_block(&self, index: usize) -> Result<Arc<Block>> {
         let location = u64s(self.index.entry(index).1.unwrap_or_default());
         let [offset, len] = location[..] else {
             return Err(corrupt("malformed block location"));
@@ -423,18 +467,21 @@ impl Table {
         self.file
             .read_exact_at(&mut data, offset)
             .map_err(storage)?;
-        let block = Arc::new(Block::parse(data)?);
-        *lock(slot) = Some((index, block.clone()));
-        Ok(block)
+        Ok(Arc::new(Block::parse(data)?))
     }
 
     fn iter_from(&self, key: &[u8]) -> Result<TableIter<'_>> {
+        self.iter_with(key, Self::block)
+    }
+
+    fn iter_with(&self, key: &[u8], read: ReadBlock) -> Result<TableIter<'_>> {
         let index = self.index.seek(key);
         let block = (index < self.index.len)
-            .then(|| self.block(index))
+            .then(|| read(self, index))
             .transpose()?;
         Ok(TableIter {
             table: self,
+            read,
             index,
             position: block.as_ref().map_or(0, |block| block.seek(key)),
             block,
@@ -576,6 +623,7 @@ fn decode_write_value(value: Option<Vec<u8>>) -> Result<WriteRecord> {
 
 struct TableIter<'a> {
     table: &'a Table,
+    read: ReadBlock,
     index: usize,
     block: Option<Arc<Block>>,
     position: usize,
@@ -596,7 +644,7 @@ impl Iterator for TableIter<'_> {
             self.position = 0;
             self.block = None;
             if self.index < self.table.index.len {
-                match self.table.block(self.index) {
+                match (self.read)(self.table, self.index) {
                     Ok(block) => self.block = Some(block),
                     Err(error) => return Some(Err(error)),
                 }
@@ -615,7 +663,7 @@ impl<'a> Merge<'a> {
             .iter()
             .rev()
             .map(|table| {
-                let mut records = table.iter_from(start)?;
+                let mut records = table.iter_with(start, Table::read_block)?;
                 let head = records.next().transpose()?;
                 Ok((records, head))
             })
@@ -924,7 +972,7 @@ fn generation_records(
 }
 
 enum FlushTask {
-    Flush(Arc<TabletFiles>, Arc<ImmutableMemtableGeneration>),
+    Flush(Arc<TabletFiles>),
     Release(Arc<ImmutableMemtableGeneration>),
 }
 
@@ -932,6 +980,7 @@ pub struct TableStore {
     root: PathBuf,
     next_id: AtomicU64,
     gc_safe_point: AtomicU64,
+    cache: Arc<BlockCache>,
     flushes: mpsc::Sender<FlushTask>,
     compactions: mpsc::Sender<Arc<TabletFiles>>,
 }
@@ -954,19 +1003,23 @@ impl TableStore {
         }
         let (flushes, flush_tasks) = mpsc::channel();
         let (compactions, compaction_tasks) = mpsc::channel::<Arc<TabletFiles>>();
-        thread::Builder::new()
-            .name("ragnordb-flush".to_string())
-            .spawn(move || {
-                for task in flush_tasks {
-                    match task {
-                        FlushTask::Flush(files, generation) => {
-                            files.flush_until_durable(&generation);
+        let flush_tasks = Arc::new(Mutex::new(flush_tasks));
+        for _ in 0..FLUSH_WORKERS {
+            let tasks = flush_tasks.clone();
+            thread::Builder::new()
+                .name("ragnordb-flush".to_string())
+                .spawn(move || {
+                    loop {
+                        let task = lock(&tasks).recv();
+                        match task {
+                            Ok(FlushTask::Flush(files)) => files.flush_next(),
+                            Ok(FlushTask::Release(generation)) => drop(generation),
+                            Err(_) => return,
                         }
-                        FlushTask::Release(generation) => drop(generation),
                     }
-                }
-            })
-            .map_err(storage)?;
+                })
+                .map_err(storage)?;
+        }
         thread::Builder::new()
             .name("ragnordb-compaction".to_string())
             .spawn(move || {
@@ -981,6 +1034,7 @@ impl TableStore {
             root,
             next_id: AtomicU64::new(last_id + 1),
             gc_safe_point: AtomicU64::new(0),
+            cache: BlockCache::new(CACHED_BLOCKS),
             flushes,
             compactions,
         }))
@@ -1019,6 +1073,7 @@ impl TableStore {
             changed: Condvar::new(),
             publication: Mutex::new(()),
             compaction: Mutex::new(()),
+            pending: Mutex::default(),
         }))
     }
 
@@ -1068,7 +1123,9 @@ impl TableStore {
         }
         let tables = ids
             .iter()
-            .map(|id| Table::open(table_path(&directory, *id), *id).map(Arc::new))
+            .map(|id| {
+                Table::open(table_path(&directory, *id), *id, self.cache.clone()).map(Arc::new)
+            })
             .collect::<Result<Vec<_>>>()?;
         let identity = TabletStorageIdentity {
             tablet_id: TabletId(*tablet),
@@ -1117,9 +1174,10 @@ impl TableStore {
             let adopted = self.next_id.fetch_add(1, Ordering::Relaxed);
             let path = table_path(directory, adopted);
             fs::hard_link(table_path(source, expected.id), &path).map_err(storage)?;
-            let table = Table::open(path.clone(), adopted).inspect_err(|_| {
-                let _ = fs::remove_file(&path);
-            })?;
+            let table =
+                Table::open(path.clone(), adopted, self.cache.clone()).inspect_err(|_| {
+                    let _ = fs::remove_file(&path);
+                })?;
             let matches = table.description()
                 == TableFile {
                     id: adopted,
@@ -1164,6 +1222,7 @@ struct TabletFiles {
     changed: Condvar,
     publication: Mutex<()>,
     compaction: Mutex<()>,
+    pending: Mutex<VecDeque<Arc<ImmutableMemtableGeneration>>>,
 }
 
 impl TabletFiles {
@@ -1180,7 +1239,7 @@ impl TabletFiles {
                 fill(&mut writer)?;
                 writer.finish()
             })
-            .and_then(|()| Table::open(path.clone(), id));
+            .and_then(|()| Table::open(path.clone(), id, self.store.cache.clone()));
         if written.is_err() {
             let _ = fs::remove_file(&path);
         }
@@ -1293,6 +1352,21 @@ impl TabletFiles {
             Some((generation.id, frontier)),
         )?;
         Ok(())
+    }
+
+    fn flush_next(self: Arc<Self>) {
+        let Some(generation) = lock(&self.pending).front().cloned() else {
+            return;
+        };
+        self.flush_until_durable(&generation);
+        let more = {
+            let mut pending = lock(&self.pending);
+            pending.pop_front();
+            !pending.is_empty()
+        };
+        if more {
+            let _ = self.store.flushes.send(FlushTask::Flush(self.clone()));
+        }
     }
 
     fn flush_until_durable(self: &Arc<Self>, generation: &ImmutableMemtableGeneration) {
@@ -1477,10 +1551,15 @@ impl ImmutableMemtableSink for TabletFilesOwner {
         &self,
         generation: Arc<ImmutableMemtableGeneration>,
     ) -> std::result::Result<(), FlushHandoffError> {
+        let mut pending = lock(&self.0.pending);
+        pending.push_back(generation);
+        if pending.len() > 1 {
+            return Ok(());
+        }
         self.0
             .store
             .flushes
-            .send(FlushTask::Flush(self.0.clone(), generation))
+            .send(FlushTask::Flush(self.0.clone()))
             .map_err(|_| FlushHandoffError::Closed)
     }
 }
@@ -1594,7 +1673,9 @@ mod tests {
             path
         };
         let path = write(1);
-        let current = Table::open(path.clone(), 1).unwrap().description();
+        let current = Table::open(path.clone(), 1, BlockCache::new(1))
+            .unwrap()
+            .description();
         assert!(current.checksum.is_some());
         current.verify(root.path()).unwrap();
 
@@ -1611,7 +1692,9 @@ mod tests {
         old.extend_from_slice(&TABLE_MAGIC_V1.to_le_bytes());
         old.extend_from_slice(&crc32c::crc32c(&old[footer..]).to_le_bytes());
         fs::write(&path, &old).unwrap();
-        let previous = Table::open(path.clone(), 1).unwrap().description();
+        let previous = Table::open(path.clone(), 1, BlockCache::new(1))
+            .unwrap()
+            .description();
         assert_eq!(previous.checksum, None);
         previous.verify(root.path()).unwrap();
         assert!(current.verify(root.path()).is_err());
