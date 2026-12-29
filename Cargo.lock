@@ -1579,6 +1579,7 @@ dependencies = [
  "ragnordb-storage",
  "ragnordb-tablet",
  "ragnordb-txn",
+ "socket2",
  "thiserror",
  "tokio",
  "tracing",

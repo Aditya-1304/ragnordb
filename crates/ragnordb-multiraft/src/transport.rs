@@ -10,7 +10,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
@@ -604,6 +604,36 @@ struct QueuedOutbound {
     class: OutboundClass,
     coalescible_heartbeat: bool,
     metric_members: Vec<OutboundMetricMember>,
+    delivery: Option<Arc<AtomicU64>>,
+}
+
+const RPC_QUEUED: u64 = 0;
+const RPC_DROPPED: u64 = u64::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcDeliveryStatus {
+    Pending,
+    Undelivered,
+    ConnectionLost,
+}
+
+#[derive(Debug)]
+pub struct RpcDelivery {
+    sent_on: Arc<AtomicU64>,
+    connection: Option<Arc<AtomicU64>>,
+}
+
+impl RpcDelivery {
+    pub fn status(&self) -> RpcDeliveryStatus {
+        match (self.sent_on.load(Ordering::Acquire), &self.connection) {
+            (RPC_DROPPED, _) => RpcDeliveryStatus::Undelivered,
+            (RPC_QUEUED, _) | (_, None) => RpcDeliveryStatus::Pending,
+            (sent_on, Some(connection)) if connection.load(Ordering::Acquire) != sent_on => {
+                RpcDeliveryStatus::ConnectionLost
+            }
+            _ => RpcDeliveryStatus::Pending,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -647,6 +677,7 @@ struct OutboundPeer {
     max_queue_bytes: usize,
     max_frame_bytes: usize,
     shutdown: Arc<AtomicBool>,
+    connection: Arc<AtomicU64>,
     state: Mutex<OutboundPeerState>,
     wake: Arc<Notify>,
 }
@@ -659,6 +690,25 @@ impl OutboundPeer {
         class: OutboundClass,
         coalescible_heartbeat: bool,
         metric_member: Option<OutboundMetricMember>,
+    ) -> io::Result<()> {
+        self.enqueue(
+            payload,
+            raft_group_id,
+            class,
+            coalescible_heartbeat,
+            metric_member,
+            None,
+        )
+    }
+
+    fn enqueue(
+        &self,
+        payload: Vec<u8>,
+        raft_group_id: RaftGroupId,
+        class: OutboundClass,
+        coalescible_heartbeat: bool,
+        metric_member: Option<OutboundMetricMember>,
+        delivery: Option<Arc<AtomicU64>>,
     ) -> io::Result<()> {
         let wire_bytes = payload.len();
         let mut state = self
@@ -703,6 +753,7 @@ impl OutboundPeer {
             class,
             coalescible_heartbeat,
             metric_members,
+            delivery,
         };
         match class {
             OutboundClass::RaftControl => state.control.push_back(queued),
@@ -793,6 +844,7 @@ impl OutboundPeer {
                 class,
                 coalescible_heartbeat: false,
                 metric_members,
+                delivery: None,
             });
         }
         if let Some(message) = state.rpc.pop_front() {
@@ -1167,6 +1219,7 @@ impl NodeRaftTransport {
                 max_queue_bytes: config.outbound_queue_bytes,
                 max_frame_bytes: config.max_frame_bytes,
                 shutdown: Arc::clone(&shutdown),
+                connection: Arc::new(AtomicU64::new(1)),
                 state: Mutex::new(OutboundPeerState::default()),
                 wake: Arc::new(Notify::new()),
             });
@@ -1464,7 +1517,7 @@ impl NodeRaftTransport {
     /// addressed to a tablet/metadata service rather than a Raft envelope.
     /// Local delivery still uses the bounded RPC queue, preserving identical
     /// admission and demultiplexing behavior for loopback and TCP paths.
-    pub fn try_send_rpc(&self, target_node_id: NodeId, frame: RpcFrame) -> io::Result<()> {
+    pub fn try_send_rpc(&self, target_node_id: NodeId, frame: RpcFrame) -> io::Result<RpcDelivery> {
         if target_node_id.0 == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1486,13 +1539,17 @@ impl NodeRaftTransport {
 
         let payload = encode_rpc_frame(&frame, self.max_frame_bytes)?;
         if target_node_id == self.local_node_id {
-            return self.loopback.try_send_rpc(
+            self.loopback.try_send_rpc(
                 RoutedRpcMessage {
                     source_node_id: self.local_node_id,
                     frame,
                 },
                 payload.len(),
-            );
+            )?;
+            return Ok(RpcDelivery {
+                sent_on: Arc::default(),
+                connection: None,
+            });
         }
 
         let peer = self.outbound_peers.get(&target_node_id).ok_or_else(|| {
@@ -1504,13 +1561,19 @@ impl NodeRaftTransport {
                 ),
             )
         })?;
-        peer.try_send(
+        let sent_on = Arc::<AtomicU64>::default();
+        peer.enqueue(
             payload,
             frame.raft_group_id,
             OutboundClass::Rpc,
             false,
             None,
-        )
+            Some(sent_on.clone()),
+        )?;
+        Ok(RpcDelivery {
+            sent_on,
+            connection: Some(peer.connection.clone()),
+        })
     }
 
     pub fn try_send_all(
@@ -2430,7 +2493,21 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
     let mut stream: Option<TokioTcpStream> = None;
     let mut write_buffer = Vec::new();
 
-    while let Some(message) = peer.next().await {
+    loop {
+        let next = match stream.as_mut() {
+            Some(connected) => tokio::select! {
+                biased;
+                _ = connected.read_u8() => None,
+                message = peer.next() => Some(message),
+            },
+            None => Some(peer.next().await),
+        };
+        let Some(message) = next else {
+            stream = None;
+            peer.connection.fetch_add(1, Ordering::AcqRel);
+            continue;
+        };
+        let Some(message) = message else { break };
         for member in &message.metric_members {
             record_outbound_queue_wait(member);
         }
@@ -2453,6 +2530,9 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
                         )
                     })??;
                 connected.set_nodelay(true)?;
+                #[cfg(target_os = "linux")]
+                socket2::SockRef::from(&connected)
+                    .set_tcp_user_timeout(Some(OUTBOUND_WRITE_TIMEOUT))?;
                 write_handshake(
                     &mut connected,
                     peer.local_node_id,
@@ -2489,6 +2569,13 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
             }
         }
         peer.finish(&message);
+        if let Some(delivery) = &message.delivery {
+            let sent_on = match result {
+                Ok(()) => peer.connection.load(Ordering::Acquire),
+                Err(_) => RPC_DROPPED,
+            };
+            delivery.store(sent_on, Ordering::Release);
+        }
 
         if let Err(error) = result {
             tracing::debug!(
@@ -2498,7 +2585,9 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
                 error = %error,
                 "MultiRaft outbound connection failed; Raft will retry",
             );
-            stream = None;
+            if stream.take().is_some() {
+                peer.connection.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -2725,6 +2814,7 @@ mod tests {
             max_queue_bytes: 64 * 1024,
             max_frame_bytes: 64 * 1024,
             shutdown: Arc::new(AtomicBool::new(false)),
+            connection: Arc::new(AtomicU64::new(1)),
             state: Mutex::new(OutboundPeerState::default()),
             wake: Arc::new(Notify::new()),
         };

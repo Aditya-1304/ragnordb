@@ -38,7 +38,9 @@ use ragnordb_common::{
 };
 use ragnordb_exec::{TabletGateway, TabletScanRoute};
 use ragnordb_multiraft::meta::MetadataRuntimeHandle;
-use ragnordb_multiraft::transport::{NodeRaftTransport, NodeRpcInbound};
+use ragnordb_multiraft::transport::{
+    NodeRaftTransport, NodeRpcInbound, RpcDelivery, RpcDeliveryStatus,
+};
 use ragnordb_tablet::command::{TabletCommandApplyOutcome, TabletCommandApplyResult};
 
 /// One bounded route page and the generation of its committed metadata view.
@@ -66,6 +68,30 @@ enum PendingResponseMessage {
 struct PendingResponse {
     target: NodeId,
     sender: mpsc::Sender<PendingResponseMessage>,
+}
+
+const RPC_DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn await_response(
+    receiver: &mpsc::Receiver<PendingResponseMessage>,
+    delivery: &RpcDelivery,
+    timeout: Duration,
+) -> std::result::Result<PendingResponseMessage, RpcDeliveryStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = delivery.status();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = match status {
+            RpcDeliveryStatus::Pending => remaining.min(RPC_DELIVERY_POLL_INTERVAL),
+            _ => Duration::ZERO,
+        };
+        match receiver.recv_timeout(wait) {
+            Ok(response) => return Ok(response),
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if status == RpcDeliveryStatus::Pending && !remaining.is_zero() => {}
+            Err(_) => return Err(status),
+        }
+    }
 }
 
 const MAX_PENDING_INBOUND_TABLET_RPCS: usize = 4_096;
@@ -169,6 +195,30 @@ impl ReplicaJoinRpcClient {
         }
     }
 
+    pub(crate) fn announce(
+        &self,
+        target: NodeId,
+        mut request: rpc::ReplicaJoinRequest,
+    ) -> Result<()> {
+        request.rpc_attempt_id = Some(self.rpc_state.next_attempt_id()?);
+        let group = request
+            .raft_group_id
+            .ok_or_else(|| Error::Configuration("join request has no group".into()))?;
+        self.transport
+            .try_send_rpc(
+                target,
+                RpcFrame {
+                    msg_type: MessageType::ReplicaJoinRequest,
+                    raft_group_id: RaftGroupId::from_proto(group),
+                    payload: request.encode_to_vec(),
+                },
+            )
+            .map(|_| ())
+            .map_err(|error| Error::ProposalUnavailable {
+                reason: format!("replica announcement could not be queued: {error}"),
+            })
+    }
+
     /// Ask the target node to durably prepare a joining lifetime. The leader
     /// must receive a successful response before it can propose AddLearner;
     /// otherwise Raft may emit replication traffic to an unmaterialized route.
@@ -195,17 +245,20 @@ impl ReplicaJoinRpcClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(attempt_id, PendingResponse { target, sender });
-        if let Err(error) = self.transport.try_send_rpc(target, frame) {
-            self.rpc_state
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&attempt_id);
-            return Err(Error::ProposalUnavailable {
-                reason: format!("replica join request could not be queued: {error}"),
-            });
-        }
-        match receiver.recv_timeout(timeout) {
+        let delivery = match self.transport.try_send_rpc(target, frame) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                self.rpc_state
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&attempt_id);
+                return Err(Error::ProposalUnavailable {
+                    reason: format!("replica join request could not be queued: {error}"),
+                });
+            }
+        };
+        match await_response(&receiver, &delivery, timeout) {
             Ok(PendingResponseMessage::ReplicaJoin(response)) if response.success => Ok(()),
             Ok(PendingResponseMessage::ReplicaJoin(response)) => Err(Error::ProposalUnavailable {
                 reason: response.error_message,
@@ -297,7 +350,7 @@ impl MetadataRpcClient {
                     })?;
             pending.insert(attempt_id, PendingResponse { target, sender });
         }
-        if let Err(error) = self.transport.try_send_rpc(
+        let delivery = match self.transport.try_send_rpc(
             target,
             RpcFrame {
                 msg_type: frame.msg_type,
@@ -305,17 +358,20 @@ impl MetadataRpcClient {
                 payload,
             },
         ) {
-            self.rpc_state
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&attempt_id);
-            return Err(Error::ProposalUnavailable {
-                reason: format!("metadata RPC could not be queued: {error}"),
-            });
-        }
+            Ok(delivery) => delivery,
+            Err(error) => {
+                self.rpc_state
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&attempt_id);
+                return Err(Error::ProposalUnavailable {
+                    reason: format!("metadata RPC could not be queued: {error}"),
+                });
+            }
+        };
 
-        match receiver.recv_timeout(timeout) {
+        match await_response(&receiver, &delivery, timeout) {
             Ok(PendingResponseMessage::Metadata(response)) => Ok(response),
             Ok(PendingResponseMessage::Tablet(_)) => Err(Error::CorruptData(
                 "metadata RPC waiter received a tablet response".to_string(),
@@ -366,7 +422,7 @@ impl MetadataRpcClient {
                 reason: "metadata ConfChange pending-response lock is poisoned".to_string(),
             })?
             .insert(attempt_id, PendingResponse { target, sender });
-        if let Err(error) = self.transport.try_send_rpc(
+        let delivery = match self.transport.try_send_rpc(
             target,
             RpcFrame {
                 msg_type: frame.msg_type,
@@ -374,17 +430,20 @@ impl MetadataRpcClient {
                 payload: frame.payload,
             },
         ) {
-            self.rpc_state
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&attempt_id);
-            return Err(Error::ProposalUnavailable {
-                reason: format!("metadata ConfChange RPC could not be queued: {error}"),
-            });
-        }
+            Ok(delivery) => delivery,
+            Err(error) => {
+                self.rpc_state
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&attempt_id);
+                return Err(Error::ProposalUnavailable {
+                    reason: format!("metadata ConfChange RPC could not be queued: {error}"),
+                });
+            }
+        };
 
-        match receiver.recv_timeout(timeout) {
+        match await_response(&receiver, &delivery, timeout) {
             Ok(PendingResponseMessage::Metadata(response)) => Ok(response),
             Ok(PendingResponseMessage::Tablet(_)) | Ok(PendingResponseMessage::ReplicaJoin(_)) => {
                 Err(Error::CorruptData(
@@ -824,12 +883,18 @@ impl TabletRpcClient {
         let mut last_error = None;
         let mut attempted_replicas = BTreeSet::new();
 
-        for attempt in 0..MAX_TABLET_RETRY_ATTEMPTS {
+        let mut attempt = 0_u32;
+
+        while Instant::now() < deadline {
             let (target_replica, target) =
                 match next_unattempted_replica(&current_route, &attempted_replicas) {
                     Ok(target) => target,
                     Err(_) => {
-                        last_error = Some(Error::LeaderUnknown);
+                        attempted_replicas.clear();
+                        thread::sleep(retry_backoff(
+                            attempt,
+                            deadline.saturating_duration_since(Instant::now()),
+                        ));
                         continue;
                     }
                 };
@@ -864,10 +929,8 @@ impl TabletRpcClient {
                     self.record_successful_leader(&current_route, target_replica);
                     return Ok(outcome);
                 }
-                Err(error)
-                    if is_retryable_tablet_error(&error)
-                        && attempt + 1 < MAX_TABLET_RETRY_ATTEMPTS =>
-                {
+                Err(error) if is_retryable_tablet_error(&error) => {
+                    attempt = attempt.saturating_add(1);
                     let route_refreshed = self.adjust_route_after_error(
                         &mut current_route,
                         target_replica,
@@ -893,7 +956,10 @@ impl TabletRpcClient {
                         thread::sleep(backoff);
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.update_route_after_error(&mut current_route, target_replica, &error);
+                    return Err(error);
+                }
             }
         }
 
@@ -937,12 +1003,18 @@ impl TabletRpcClient {
         let mut attempted_replicas = BTreeSet::new();
         let mut last_error = None;
 
-        for attempt in 0..MAX_TABLET_RETRY_ATTEMPTS {
+        let mut attempt = 0_u32;
+
+        while Instant::now() < deadline {
             let (target_replica, target) =
                 match next_unattempted_replica(&current_route, &attempted_replicas) {
                     Ok(target) => target,
                     Err(_) => {
-                        last_error = Some(Error::LeaderUnknown);
+                        attempted_replicas.clear();
+                        thread::sleep(retry_backoff(
+                            attempt,
+                            deadline.saturating_duration_since(Instant::now()),
+                        ));
                         continue;
                     }
                 };
@@ -1001,10 +1073,8 @@ impl TabletRpcClient {
                 }
                 Ok(Some((_, false))) => return Ok(None),
                 Ok(None) => return Ok(None),
-                Err(error)
-                    if is_retryable_tablet_error(&error)
-                        && attempt + 1 < MAX_TABLET_RETRY_ATTEMPTS =>
-                {
+                Err(error) if is_retryable_tablet_error(&error) => {
+                    attempt = attempt.saturating_add(1);
                     if let Error::StaleTabletEpoch { current_epoch, .. } = error
                         && current_epoch != 0
                     {
@@ -1467,12 +1537,18 @@ impl TabletRpcClient {
         let mut last_error = None;
         let mut attempted_replicas = BTreeSet::new();
 
-        for attempt in 0..MAX_TABLET_RETRY_ATTEMPTS {
+        let mut attempt = 0_u32;
+
+        while Instant::now() < deadline {
             let (target_replica, target) =
                 match next_unattempted_replica(&current_route, &attempted_replicas) {
                     Ok(target) => target,
                     Err(_) => {
-                        last_error = Some(Error::LeaderUnknown);
+                        attempted_replicas.clear();
+                        thread::sleep(retry_backoff(
+                            attempt,
+                            deadline.saturating_duration_since(Instant::now()),
+                        ));
                         continue;
                     }
                 };
@@ -1500,10 +1576,8 @@ impl TabletRpcClient {
                     return Ok(batch);
                 }
                 Err(error @ Error::StaleTabletEpoch { .. }) => return Err(error),
-                Err(error)
-                    if is_retryable_tablet_error(&error)
-                        && attempt + 1 < MAX_TABLET_RETRY_ATTEMPTS =>
-                {
+                Err(error) if is_retryable_tablet_error(&error) => {
+                    attempt = attempt.saturating_add(1);
                     self.update_route_after_error(&mut current_route, target_replica, &error);
                     last_error = Some(error);
                     let backoff = retry_backoff(
@@ -1615,7 +1689,9 @@ impl TabletRpcClient {
             Error::NotLeader { leader_id: None } | Error::LeaderUnknown => {
                 let _ = cache.invalidate_leader(route.tablet_id, rejected_leader);
             }
-            Error::ProposalUnavailable { .. } | Error::TabletUnavailable { .. } => {
+            Error::ProposalUnavailable { .. }
+            | Error::TabletUnavailable { .. }
+            | Error::RequestOutcomeUnknown { .. } => {
                 // A transport timeout can leave the destination's outcome
                 // unknown, but it still proves that this gateway must not
                 // keep selecting the failed replica as its cached leader.
@@ -1948,18 +2024,21 @@ impl TabletRpcClient {
             }
         }
 
-        if let Err(error) = self.transport.try_send_rpc(target, frame) {
-            self.rpc_state
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&attempt_id);
-            return Err(Error::ProposalUnavailable {
-                reason: format!("tablet RPC could not be queued: {error}"),
-            });
-        }
+        let delivery = match self.transport.try_send_rpc(target, frame) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                self.rpc_state
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&attempt_id);
+                return Err(Error::ProposalUnavailable {
+                    reason: format!("tablet RPC could not be queued: {error}"),
+                });
+            }
+        };
 
-        match receiver.recv_timeout(timeout) {
+        match await_response(&receiver, &delivery, timeout) {
             Ok(PendingResponseMessage::Tablet(response)) => Ok(response),
             Ok(PendingResponseMessage::Metadata(_)) => Err(Error::CorruptData(
                 "tablet RPC waiter received a metadata response".to_string(),
@@ -1967,13 +2046,13 @@ impl TabletRpcClient {
             Ok(PendingResponseMessage::ReplicaJoin(_)) => Err(Error::CorruptData(
                 "tablet RPC waiter received a replica-join response".to_string(),
             )),
-            Err(_) => {
+            Err(status) => {
                 self.rpc_state
                     .pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&attempt_id);
-                if outcome_uncertain_on_timeout {
+                if outcome_uncertain_on_timeout && status != RpcDeliveryStatus::Undelivered {
                     Err(Error::RequestOutcomeUnknown {
                         identity: format!(
                             "client={:#034x}/group={}/sequence={}",
