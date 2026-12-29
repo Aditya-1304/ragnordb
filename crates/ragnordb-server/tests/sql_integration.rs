@@ -316,3 +316,33 @@ async fn write_conflict_returns_retryable_error_and_preserves_winner() {
     drop(winning_client);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_operator_chains_are_bounded_without_overflowing_the_stack() {
+    let server = TestSqlServer::start().await;
+    let mut client = server.connect().await;
+    client
+        .execute("CREATE TABLE chain (id INT PRIMARY KEY)")
+        .await;
+    client.execute("INSERT INTO chain VALUES (1)").await;
+    let query = |terms: usize| {
+        format!(
+            "SELECT * FROM chain WHERE {}",
+            vec!["id = 1"; terms].join(" OR ")
+        )
+    };
+
+    let accepted = client.execute(&query(200)).await.to_string();
+    let rejected = client.execute(&query(200_000)).await.to_string();
+    let after = client.execute("SELECT * FROM chain").await.to_string();
+    let negatives = vec!["(-1)"; 5_000].join(", ");
+    let bulk = client
+        .execute(&format!("INSERT INTO chain VALUES {negatives}"))
+        .await
+        .to_string();
+
+    assert_eq!(accepted, after);
+    assert!(rejected.contains("operators"), "{rejected}");
+    assert!(!bulk.contains("operators"), "{bulk}");
+    server.shutdown().await;
+}
