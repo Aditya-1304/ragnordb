@@ -3941,11 +3941,10 @@ fn error_response(request_id: RequestId, error: Error) -> TabletCommandResponse 
         Error::NotLeader { leader_id: None } | Error::LeaderUnknown => {
             ("LEADER_UNKNOWN", true, None)
         }
-        Error::ProposalUnavailable { .. }
-        | Error::TabletUnavailable { .. }
-        | Error::ResourceExhausted { .. } => {
+        Error::ProposalUnavailable { .. } | Error::TabletUnavailable { .. } => {
             ("TABLET_UNAVAILABLE", true, None)
         }
+        Error::ResourceExhausted { .. } => ("RESOURCE_EXHAUSTED", true, None),
         Error::StaleTabletEpoch { .. } => ("STALE_TABLET_EPOCH", true, None),
         // An indeterminate result is not a permission to replay the mutation.
         // The caller must query the original logical command outcome first.
@@ -4012,6 +4011,11 @@ fn response_error(response: TabletCommandResponse) -> Error {
     }
     if response.error_code == "TABLET_UNAVAILABLE" {
         return Error::TabletUnavailable {
+            reason: response.error_message,
+        };
+    }
+    if response.error_code == "RESOURCE_EXHAUSTED" {
+        return Error::ResourceExhausted {
             reason: response.error_message,
         };
     }

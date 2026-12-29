@@ -21,7 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ragnordb_common::ids::{NodeId, RaftGroupId, ReplicaId};
+use ragnordb_common::{
+    Error,
+    disk::NodeDisk,
+    ids::{NodeId, RaftGroupId, ReplicaId},
+};
 use ragnordb_multiraft::snapshot::{
     SnapshotWorkController, SnapshotWorkError, SnapshotWorkKind, TabletSnapshotIntegrationError,
     TabletSnapshotReceiveSession, TabletSnapshotTransfer,
@@ -133,6 +137,7 @@ impl NodeSnapshotTransport {
         local_addr: SocketAddr,
         peers: BTreeMap<NodeId, SocketAddr>,
         work: SnapshotWorkController,
+        disk: Arc<NodeDisk>,
         max_chunk_bytes: u64,
     ) -> io::Result<NodeSnapshotEndpoint> {
         if max_chunk_bytes == 0 {
@@ -153,6 +158,7 @@ impl NodeSnapshotTransport {
             listener,
             Arc::clone(&routes),
             work.clone(),
+            disk,
             max_chunk_bytes,
             Arc::clone(&shutdown),
         )?;
@@ -390,6 +396,7 @@ fn spawn_listener(
     listener: TcpListener,
     routes: Arc<RwLock<BTreeMap<RaftGroupId, SnapshotRoute>>>,
     work: SnapshotWorkController,
+    disk: Arc<NodeDisk>,
     max_chunk_bytes: u64,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<thread::JoinHandle<()>> {
@@ -401,6 +408,7 @@ fn spawn_listener(
                     Ok((stream, _)) => {
                         let routes = Arc::clone(&routes);
                         let work = work.clone();
+                        let disk = Arc::clone(&disk);
 
                         // Snapshot I/O is deliberately separated from the
                         // listener so one slow snapshot cannot prevent the node
@@ -409,7 +417,7 @@ fn spawn_listener(
                             .name("ragnordb-snapshot-receive".to_string())
                             .spawn(move || {
                                 if let Err(error) =
-                                    receive_snapshot(stream, &routes, &work, max_chunk_bytes)
+                                    receive_snapshot(stream, &routes, &work, &disk, max_chunk_bytes)
                                 {
                                     tracing::warn!(
                                         error = %error,
@@ -518,6 +526,7 @@ fn receive_snapshot(
     mut stream: TcpStream,
     routes: &RwLock<BTreeMap<RaftGroupId, SnapshotRoute>>,
     work: &SnapshotWorkController,
+    disk: &Arc<NodeDisk>,
     max_chunk_bytes: u64,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -559,6 +568,8 @@ fn receive_snapshot(
         ));
     }
 
+    let full = |error: Error| io::Error::new(io::ErrorKind::StorageFull, error.to_string());
+    let _payload_space = disk.try_reserve(metadata.total_length).map_err(full)?;
     let mut session = admitted(|| {
         TabletSnapshotReceiveSession::begin(
             work,
@@ -601,6 +612,10 @@ fn receive_snapshot(
         return Err(invalid("snapshot tables differ from its payload".into()));
     }
     if !tables.is_empty() {
+        let table_bytes = tables
+            .iter()
+            .fold(0u64, |total, table| total.saturating_add(table.bytes));
+        let _table_space = disk.try_reserve(table_bytes).map_err(full)?;
         let staged = route.store.stage_tables();
         std::fs::create_dir(staged.path())?;
         for table in tables {

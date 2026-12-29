@@ -393,6 +393,7 @@ mod tests {
             snapshot_chunk_bytes: 1024 * 1024,
             reactor_count: 1,
             memory_limit_bytes: 2 * 1024 * 1024 * 1024,
+            disk_reserve_bytes: 0,
         }
     }
 

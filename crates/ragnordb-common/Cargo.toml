@@ -18,6 +18,8 @@ wal.workspace = true
 tokio = { version = "1", features = ["full"] }
 serde_json.workspace = true
 
+rustix = { version = "1", features = ["fs"] }
+
 [build-dependencies]
 prost-build.workspace = true
 

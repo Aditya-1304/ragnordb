@@ -24,6 +24,7 @@ const DEFAULT_SNAPSHOT_MIN_ELAPSED_MS: u64 = 300_000;
 const DEFAULT_MAX_SNAPSHOT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_SNAPSHOT_CHUNK_BYTES: u64 = 1024 * 1024;
 const DEFAULT_MEMORY_LIMIT_BYTES: u64 = DEFAULT_NODE_MEMORY_BYTES as u64;
+const DEFAULT_DISK_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 const ADMIN_PORT_OFFSET: u16 = 100;
 
 /// controls whether client SQL text may enter structured server logs
@@ -70,6 +71,10 @@ const fn default_snapshot_chunk_bytes() -> u64 {
 
 const fn default_memory_limit_bytes() -> u64 {
     DEFAULT_MEMORY_LIMIT_BYTES
+}
+
+const fn default_disk_reserve_bytes() -> u64 {
+    DEFAULT_DISK_RESERVE_BYTES
 }
 
 fn default_reactor_count() -> usize {
@@ -162,6 +167,8 @@ pub struct NodeConfig {
     pub reactor_count: usize,
 
     pub memory_limit_bytes: u64,
+
+    pub disk_reserve_bytes: u64,
 }
 
 /// Deserialization-only representation of the TOML file
@@ -212,6 +219,9 @@ struct NodeConfigFile {
 
     #[serde(default = "default_memory_limit_bytes")]
     memory_limit_bytes: u64,
+
+    #[serde(default = "default_disk_reserve_bytes")]
+    disk_reserve_bytes: u64,
 }
 
 const fn default_max_connections() -> u32 {
@@ -245,6 +255,7 @@ impl NodeConfig {
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
             reactor_count: default_reactor_count(),
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+            disk_reserve_bytes: DEFAULT_DISK_RESERVE_BYTES,
         };
 
         config.validate()?;
@@ -295,6 +306,7 @@ impl NodeConfig {
             snapshot_chunk_bytes: file.snapshot_chunk_bytes,
             reactor_count: file.reactor_count,
             memory_limit_bytes: file.memory_limit_bytes,
+            disk_reserve_bytes: file.disk_reserve_bytes,
         };
 
         config.validate()?;

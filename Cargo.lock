@@ -1546,6 +1546,7 @@ dependencies = [
  "prost",
  "prost-build",
  "raft",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

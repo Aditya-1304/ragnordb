@@ -20,6 +20,7 @@ use bloom_bloom::BloomFilter;
 use ragnordb_common::{
     Error, Result,
     codec::{LockRecord, WriteKind, WriteRecord},
+    disk::NodeDisk,
     ids::{RaftGroupId, ReplicaId, TableId, TabletId, Timestamp},
     memory::{MemoryCharge, MemoryUse, node_memory, progress_charge},
 };
@@ -983,6 +984,7 @@ pub struct TableStore {
     next_id: AtomicU64,
     gc_safe_point: AtomicU64,
     cache: Arc<BlockCache>,
+    disk: Arc<NodeDisk>,
     flushes: mpsc::Sender<FlushTask>,
     compactions: mpsc::Sender<Arc<TabletFiles>>,
 }
@@ -995,6 +997,14 @@ impl fmt::Debug for TableStore {
 
 impl TableStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Arc<Self>> {
+        Self::open_on_disk(root, NodeDisk::unlimited())
+    }
+
+    pub fn disk(&self) -> &Arc<NodeDisk> {
+        &self.disk
+    }
+
+    pub fn open_on_disk(root: impl Into<PathBuf>, disk: Arc<NodeDisk>) -> Result<Arc<Self>> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(storage)?;
         let mut last_id = 0;
@@ -1039,6 +1049,7 @@ impl TableStore {
             cache: BlockCache::new(
                 (node_memory().block_cache_bytes() / MAX_CACHED_BLOCK_BYTES).max(1),
             ),
+            disk,
             flushes,
             compactions,
         }))
@@ -1268,7 +1279,12 @@ impl TabletFiles {
         })
     }
 
-    fn write_manifest(&self, tables: &[Arc<Table>], frontier: RecoveryFrontier) -> Result<()> {
+    fn write_manifest(
+        &self,
+        tables: &[Arc<Table>],
+        frontier: RecoveryFrontier,
+        replaced: &mut bool,
+    ) -> Result<()> {
         let RecoveryFrontier::ReplicatedTablet {
             applied_index,
             applied_term,
@@ -1294,13 +1310,14 @@ impl TabletFiles {
         }
         bytes.extend_from_slice(&crc32c::crc32c(&bytes).to_le_bytes());
         let temporary = self.directory.join("MANIFEST.tmp");
-        let write = || {
+        let mut write = || {
             let mut file = File::create(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             sync_dir(&self.directory)?;
             sync_dir(&self.store.root)?;
             fs::rename(&temporary, self.directory.join(MANIFEST))?;
+            *replaced = true;
             sync_dir(&self.directory)
         };
         write().map_err(storage)
@@ -1320,13 +1337,18 @@ impl TabletFiles {
         let path = table.path.clone();
         let replaced = edit(&mut tables, table);
         let frontier = flushed.map(|(_, frontier)| frontier).or(frontier);
+        let mut manifest_replaced = false;
         let written = match frontier {
             _ if closed => Ok(false),
-            Some(frontier) => self.write_manifest(&tables, frontier).map(|()| true),
+            Some(frontier) => self
+                .write_manifest(&tables, frontier, &mut manifest_replaced)
+                .map(|()| true),
             None => Err(corrupt("tables have no recovery frontier")),
         };
         if !matches!(written, Ok(true)) {
-            let _ = fs::remove_file(path);
+            if !manifest_replaced {
+                let _ = fs::remove_file(path);
+            }
             return written;
         }
         let mut state = lock(&self.state);
@@ -1411,6 +1433,10 @@ impl TabletFiles {
                     _ => return Ok(()),
                 }
             };
+            let _space = self
+                .store
+                .disk
+                .try_reserve(inputs.iter().map(|table| table.bytes).sum())?;
             let entries = inputs
                 .iter()
                 .map(|table| table.defaults + table.writes)

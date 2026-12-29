@@ -561,9 +561,9 @@ fn dispatch_error(error: Error) -> ParticipantDispatchError {
         Error::StatementTimeout { timeout_ms } => ParticipantDispatchError::Unavailable {
             reason: format!("statement deadline elapsed after {timeout_ms} ms"),
         },
-        Error::ProposalUnavailable { reason } | Error::TabletUnavailable { reason } => {
-            ParticipantDispatchError::Unavailable { reason }
-        }
+        Error::ProposalUnavailable { reason }
+        | Error::TabletUnavailable { reason }
+        | Error::ResourceExhausted { reason } => ParticipantDispatchError::Unavailable { reason },
         Error::LeaderUnknown => ParticipantDispatchError::Unavailable {
             reason: "participant leader is unknown".to_string(),
         },

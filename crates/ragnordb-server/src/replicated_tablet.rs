@@ -37,6 +37,7 @@ use ragnordb_common::{
         MAX_TABLET_COMMAND_BATCH_COMMANDS, NoopCommand, SingleShardCommitCommand, TabletCommand,
         TabletCommandBatchEnvelope, TabletCommandEnvelope, WriteEntry,
     },
+    disk::NodeDisk,
     durability::DurabilityGate,
     encoding::{decode_row, encode_row},
     ids::{RaftGroupId, ReplicaId, RequestId, TableId, TabletId, Timestamp, TxnId},
@@ -104,6 +105,7 @@ use crate::{
 };
 
 pub(crate) const TABLET_RAFT_GROUP_ID: RaftGroupId = RaftGroupId(1);
+const DISK_WRITES_PER_BYTE: u64 = 3;
 const TABLE_SNAPSHOT_MIN_BYTES: u64 = 16 * 1024 * 1024;
 const TABLET_ID: TabletId = TabletId(1);
 const TABLE_ID: TableId = TableId(1);
@@ -4879,7 +4881,7 @@ fn validate_raw_command_delta_admission(
     let state_machine = tablet.state_machine();
     if let Ok(envelope) = TabletCommandEnvelope::decode(bytes) {
         if command_memory_class(&envelope.command) == Some(ragnordb_storage::lsm::MemoryClass::User)
-            && let Some(error) = memtable_write_stall_error(tablet)
+            && let Some(error) = user_write_stall_error(tablet)
         {
             return Err(HostedGroupError::Retryable(error.to_string()));
         }
@@ -4907,7 +4909,7 @@ fn validate_raw_command_delta_admission(
     }
     if batch.commands.iter().any(|envelope| {
         command_memory_class(&envelope.command) == Some(ragnordb_storage::lsm::MemoryClass::User)
-    }) && let Some(error) = memtable_write_stall_error(tablet)
+    }) && let Some(error) = user_write_stall_error(tablet)
     {
         return Err(HostedGroupError::Retryable(error.to_string()));
     }
@@ -4976,7 +4978,25 @@ fn record_semantic_batch(command_count: usize, encoded_bytes: usize, started_at:
     );
 }
 
-fn memtable_write_stall_error(tablet: &TabletCommandApplier<impl MvccStorage>) -> Option<Error> {
+fn with_node_disk(
+    tablet: &TabletCommandApplier<impl MvccStorage>,
+    check: impl FnOnce(&NodeDisk) -> Result<()>,
+) -> Result<()> {
+    let budget = tablet
+        .state_machine()
+        .tablet()
+        .storage()
+        .node_memtable_budget();
+    match budget.as_ref().and_then(|budget| budget.table_store()) {
+        Some(store) => check(store.disk()),
+        None => Ok(()),
+    }
+}
+
+fn user_write_stall_error(tablet: &TabletCommandApplier<impl MvccStorage>) -> Option<Error> {
+    if let Err(error) = with_node_disk(tablet, NodeDisk::ensure_user_writes) {
+        return Some(error);
+    }
     let pressure = tablet
         .state_machine()
         .tablet()
@@ -5044,6 +5064,12 @@ fn reserve_memtable_admission(
                 .to_string(),
             });
         }
+    }
+
+    if class == ragnordb_storage::lsm::MemoryClass::User {
+        with_node_disk(tablet, |disk| {
+            disk.admit_user((bytes as u64).saturating_mul(DISK_WRITES_PER_BYTE))
+        })?;
     }
 
     tablet
@@ -5118,7 +5144,7 @@ fn admit_prepared_command<W, LS, SS>(
         return;
     }
     if memory_class == Some(ragnordb_storage::lsm::MemoryClass::User)
-        && let Some(error) = memtable_write_stall_error(tablet)
+        && let Some(error) = user_write_stall_error(tablet)
     {
         send_client_error(reply, error);
         return;
@@ -5233,11 +5259,13 @@ fn admit_prepared_batch<W, LS, SS>(
         return;
     }
     if prepared[0].memory_class == Some(ragnordb_storage::lsm::MemoryClass::User)
-        && memtable_write_stall_error(tablet).is_some()
+        && user_write_stall_error(tablet).is_some()
     {
         for request in prepared {
-            let error = memtable_write_stall_error(tablet)
-                .expect("a stalled tablet remains stalled for this owner turn");
+            let error =
+                user_write_stall_error(tablet).unwrap_or_else(|| Error::ProposalUnavailable {
+                    reason: "tablet writes were stalled".to_string(),
+                });
             send_client_error(request.reply, error);
         }
         return;
@@ -5587,7 +5615,7 @@ fn admit_request<W, LS, SS>(
 
     if internal_barrier_sequence.is_none()
         && command_memory_class(&envelope.command) == Some(ragnordb_storage::lsm::MemoryClass::User)
-        && let Some(error) = memtable_write_stall_error(tablet)
+        && let Some(error) = user_write_stall_error(tablet)
     {
         send_client_error(reply, error);
         return;
@@ -8337,7 +8365,7 @@ mod tests {
                     .tick(ticks)
                     .map_err(|error| format!("Raft tick failed: {error}"))?;
 
-                if memtable_write_stall_error(&self.applier).is_none() {
+                if user_write_stall_error(&self.applier).is_none() {
                     return Err("soft immutable pressure did not throttle User work".to_string());
                 }
                 if reserve_memtable_admission(
@@ -8505,7 +8533,7 @@ mod tests {
         .unwrap();
         let applier = TabletCommandApplier::new(state_machine);
 
-        assert!(memtable_write_stall_error(&applier).is_some());
+        assert!(user_write_stall_error(&applier).is_some());
         assert!(
             reserve_memtable_admission(&applier, 128, ragnordb_storage::lsm::MemoryClass::User)
                 .is_err()

@@ -23,6 +23,7 @@ use raft::types::Snapshot;
 use ragnordb_catalog::{Catalog, MetadataApplyOutcome, MetadataState};
 use ragnordb_common::{
     Error, Result,
+    disk::NodeDisk,
     ids::{
         ClientRequestId, CommandKind, LogicalCommandId, NodeId, RaftGroupId, ReplicaId, RequestId,
         TabletId, Timestamp,
@@ -481,6 +482,31 @@ impl TabletLifecycleManager {
         self.metadata_control = Some(metadata_control);
     }
 
+    fn publish_resources(&self) {
+        let unflushed = self.memtable_budget.used_bytes();
+        crate::metrics::gauge_set("ragnordb_memory_memtable_used_bytes", unflushed as f64);
+        let Some(store) = self.memtable_budget.table_store() else {
+            return;
+        };
+        let disk = store.disk();
+        let previous = disk.state();
+        if let Err(error) = disk.refresh(unflushed as u64) {
+            tracing::warn!(error = %error, "free disk space could not be read");
+        }
+        let state = disk.state();
+        if state != previous {
+            tracing::warn!(
+                previous = previous.as_str(),
+                state = state.as_str(),
+                available_bytes = disk.available(),
+                "node disk state changed"
+            );
+        }
+        crate::metrics::gauge_set("ragnordb_disk_available_bytes", disk.available() as f64);
+        crate::metrics::gauge_set("ragnordb_disk_reserved_bytes", disk.reserved() as f64);
+        crate::metrics::gauge_set("ragnordb_disk_state", f64::from(state as u8));
+    }
+
     /// Materialize all currently desired local tablet replicas.
     ///
     /// Startup calls this while the host is still registering recovered
@@ -494,6 +520,7 @@ impl TabletLifecycleManager {
         metadata: &MetadataRuntimeHandle,
         active: bool,
     ) -> Result<()> {
+        self.publish_resources();
         for (identity, runtime) in &self.runtimes {
             let status = runtime.handle().status();
             let key = LocalReplicaKey {
@@ -593,10 +620,6 @@ impl TabletLifecycleManager {
         }
 
         let state = metadata.state_snapshot();
-        crate::metrics::gauge_set(
-            "ragnordb_memory_memtable_used_bytes",
-            self.memtable_budget.used_bytes() as f64,
-        );
         if let Some(store) = self.memtable_budget.table_store() {
             store.advance_gc_safe_point(state.gc_safe_point());
         }
@@ -3690,8 +3713,10 @@ impl MultiRaftRuntime {
         let memtable_budget = ragnordb_storage::lsm::NodeMemtableBudget::new(
             ragnordb_common::memory::node_memory().memtable_bytes(),
         )?;
-        memtable_budget.attach_table_store(ragnordb_storage::lsm::TableStore::open(
+        let disk = NodeDisk::open(&config.data_dir, config.disk_reserve_bytes)?;
+        memtable_budget.attach_table_store(ragnordb_storage::lsm::TableStore::open_on_disk(
             config.data_dir.join("tablet-tables"),
+            disk.clone(),
         )?)?;
 
         let registry =
@@ -3788,6 +3813,7 @@ impl MultiRaftRuntime {
             local_seed.snapshot_addr,
             snapshot_addresses,
             snapshot_work.clone(),
+            disk,
             config.snapshot_chunk_bytes,
         )
         .map_err(|source| Error::Configuration(format!("bind node snapshot endpoint: {source}")))?;
