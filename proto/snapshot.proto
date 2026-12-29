@@ -102,4 +102,5 @@ message TabletSnapshotPayload {
 message TableFile {
     uint64 id = 1;
     uint64 bytes = 2;
+    optional uint32 checksum = 3;
 }

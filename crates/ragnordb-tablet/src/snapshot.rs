@@ -11,7 +11,9 @@ use crate::{
 };
 
 use ragnordb_storage::{
-    lsm::{NodeMemtableBudget, RecoveryFrontier, TableCheckpoint, TabletStorageIdentity},
+    lsm::{
+        NodeMemtableBudget, RecoveryFrontier, TableCheckpoint, TableFile, TabletStorageIdentity,
+    },
     mvcc::{InMemoryMvcc, MemtableMvcc, MvccReadGeneration, MvccStorage},
 };
 
@@ -47,6 +49,7 @@ const TEMP_FILE_PREFIX: &str = ".ragnordb-tablet-snapshot-tmp-";
 /// current payload format for a tablet state image
 pub const TABLET_SNAPSHOT_PAYLOAD_VERSION: u32 = 1;
 pub const TABLE_SNAPSHOT_PAYLOAD_VERSION: u32 = 2;
+const TABLE_SNAPSHOT_PAYLOAD_PREFIX: [u8; 2] = [8, TABLE_SNAPSHOT_PAYLOAD_VERSION as u8];
 
 /// the exact Raft boundary through which the tablet state machine has applied
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,9 +220,10 @@ pub fn generate_table_snapshot<S: MvccStorage>(
         tables: checkpoint
             .tables
             .iter()
-            .map(|(id, bytes)| snapshot_proto::TableFile {
-                id: *id,
-                bytes: *bytes,
+            .map(|table| snapshot_proto::TableFile {
+                id: table.id,
+                bytes: table.bytes,
+                checksum: table.checksum,
             })
             .collect(),
         ..Default::default()
@@ -696,18 +700,20 @@ impl TabletSnapshotImage {
         Ok(Self { metadata, data })
     }
 
-    pub fn tables(&self) -> Result<Vec<(u64, u64)>, TabletSnapshotInstallError> {
+    pub fn tables(&self) -> Result<Vec<TableFile>, TabletSnapshotInstallError> {
+        if !self.data.starts_with(&TABLE_SNAPSHOT_PAYLOAD_PREFIX) {
+            return Ok(Vec::new());
+        }
         let payload = snapshot_proto::TabletSnapshotPayload::decode(self.data.as_slice())
             .map_err(|error| TabletSnapshotInstallError::PayloadDecode(error.to_string()))?;
-        if payload.format_version != TABLE_SNAPSHOT_PAYLOAD_VERSION {
-            return Err(TabletSnapshotInstallError::UnsupportedPayloadVersion(
-                payload.format_version,
-            ));
-        }
         Ok(payload
             .tables
             .iter()
-            .map(|table| (table.id, table.bytes))
+            .map(|table| TableFile {
+                id: table.id,
+                bytes: table.bytes,
+                checksum: table.checksum,
+            })
             .collect())
     }
 }
@@ -1704,7 +1710,8 @@ pub fn restore_stored_snapshot(
     max_active_bytes: usize,
 ) -> Result<RestoredTabletSnapshot<MemtableMvcc>, TabletSnapshotInstallError> {
     let source = store.tables_path(&image.metadata);
-    if !source.exists() {
+    let tables = image.tables()?;
+    if tables.is_empty() {
         return restore_verified_snapshot_for_replica_with_memtable_budget(
             image,
             target,
@@ -1730,7 +1737,7 @@ pub fn restore_stored_snapshot(
         &TableCheckpoint {
             applied_index: frontier.index,
             applied_term: frontier.term,
-            tables: image.tables()?,
+            tables,
         },
         &source,
     )

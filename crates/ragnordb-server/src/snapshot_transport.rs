@@ -26,7 +26,7 @@ use ragnordb_multiraft::snapshot::{
     SnapshotWorkController, SnapshotWorkError, SnapshotWorkKind, TabletSnapshotIntegrationError,
     TabletSnapshotReceiveSession, TabletSnapshotTransfer,
 };
-use ragnordb_storage::lsm::table_path;
+use ragnordb_storage::lsm::{TableFile, table_path};
 use ragnordb_tablet::snapshot::{
     FileTabletSnapshotStore, TabletSnapshotImage, TabletSnapshotMetadata,
 };
@@ -36,6 +36,13 @@ const SNAPSHOT_INBOUND_CAPACITY: usize = 8;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(20);
 const ADMISSION_RETRY: Duration = Duration::from_millis(20);
 const MAX_TABLE_HEADER_BYTES: usize = 1024 * 1024;
+
+fn table_header(tables: &[TableFile]) -> Vec<u8> {
+    tables
+        .iter()
+        .flat_map(|table| [table.id.to_be_bytes(), table.bytes.to_be_bytes()].concat())
+        .collect()
+}
 
 /// Fully received snapshot whose temporary file remains owned by the verified
 /// receive session until the corresponding Raft Ready owner installs it.
@@ -459,11 +466,7 @@ fn send_snapshot(
     max_chunk_bytes: u64,
 ) -> io::Result<()> {
     let directory = store.tables_path(&source.metadata);
-    let tables = if directory.exists() {
-        source.tables().map_err(io::Error::other)?
-    } else {
-        Vec::new()
-    };
+    let tables = source.tables().map_err(io::Error::other)?;
     let TabletSnapshotImage { mut metadata, data } = source;
 
     if metadata.raft_group_id != raft_group_id {
@@ -501,12 +504,8 @@ fn send_snapshot(
 
     write_frame(&mut stream, &[])?;
 
-    let header: Vec<u8> = tables
-        .iter()
-        .flat_map(|(id, bytes)| [id.to_be_bytes(), bytes.to_be_bytes()].concat())
-        .collect();
-    write_frame(&mut stream, &header)?;
-    for (id, bytes) in tables {
+    write_frame(&mut stream, &table_header(&tables))?;
+    for TableFile { id, bytes, .. } in tables {
         let mut file = File::open(table_path(&directory, id))?.take(bytes);
         if io::copy(&mut file, &mut stream)? != bytes {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -572,6 +571,7 @@ fn receive_snapshot(
     let maximum_chunk_bytes = usize::try_from(max_chunk_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "snapshot chunk size overflow"))?;
 
+    let mut payload = Vec::new();
     loop {
         let chunk = read_frame(&mut stream, maximum_chunk_bytes)?;
 
@@ -582,24 +582,37 @@ fn receive_snapshot(
         session
             .push_chunk(&chunk)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        if metadata.total_length <= MAX_TABLE_HEADER_BYTES as u64 {
+            payload.extend_from_slice(&chunk);
+        }
     }
+    let invalid = |error: String| io::Error::new(io::ErrorKind::InvalidData, error);
+    let tables = if payload.is_empty() {
+        Vec::new()
+    } else {
+        TabletSnapshotImage::new(metadata.clone(), payload)
+            .map_err(|error| invalid(error.to_string()))?
+            .tables()
+            .map_err(|error| invalid(error.to_string()))?
+    };
 
     let header = read_frame(&mut stream, MAX_TABLE_HEADER_BYTES)?;
-    if !header.is_empty() {
+    if header != table_header(&tables) {
+        return Err(invalid("snapshot tables differ from its payload".into()));
+    }
+    if !tables.is_empty() {
         let staged = route.store.stage_tables();
         std::fs::create_dir(staged.path())?;
-        let words: Vec<u64> = header
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|word| u64::from_be_bytes(*word))
-            .collect();
-        for table in words.as_chunks::<2>().0 {
-            let mut file = File::create_new(table_path(staged.path(), table[0]))?;
-            if io::copy(&mut Read::by_ref(&mut stream).take(table[1]), &mut file)? != table[1] {
+        for table in tables {
+            let mut file = File::create_new(table_path(staged.path(), table.id))?;
+            let mut incoming = Read::by_ref(&mut stream).take(table.bytes);
+            if io::copy(&mut incoming, &mut file)? != table.bytes {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             file.sync_all()?;
+            table
+                .verify(staged.path())
+                .map_err(|error| invalid(error.to_string()))?;
         }
         route.store.publish_tables(staged, &metadata)?;
     }

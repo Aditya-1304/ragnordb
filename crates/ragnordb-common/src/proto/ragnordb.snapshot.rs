@@ -148,4 +148,6 @@ pub struct TableFile {
     pub id: u64,
     #[prost(uint64, tag = "2")]
     pub bytes: u64,
+    #[prost(uint32, optional, tag = "3")]
+    pub checksum: ::core::option::Option<u32>,
 }

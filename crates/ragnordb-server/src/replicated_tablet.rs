@@ -104,6 +104,7 @@ use crate::{
 };
 
 pub(crate) const TABLET_RAFT_GROUP_ID: RaftGroupId = RaftGroupId(1);
+const TABLE_SNAPSHOT_MIN_BYTES: u64 = 16 * 1024 * 1024;
 const TABLET_ID: TabletId = TabletId(1);
 const TABLE_ID: TableId = TableId(1);
 const TABLET_EPOCH: u64 = 1;
@@ -6988,7 +6989,7 @@ where
         let snapshot_id = |index: u64| index << 16 | local_replica_id.0 & 0xffff;
         let group_error = |error: String| HostedGroupError::Group(error);
         let (image, frontier) = if tablet.state_machine().tablet().storage().table_bytes()
-            > store.max_file_bytes()
+            > store.max_file_bytes().min(TABLE_SNAPSHOT_MIN_BYTES)
         {
             let raft = ready_loop.raft();
             let since = snapshot_policy

@@ -34,11 +34,14 @@ use super::{
 };
 use crate::mvcc::{FlushHandoffError, ImmutableMemtableGeneration, ImmutableMemtableSink};
 
-const TABLE_MAGIC: u64 = u64::from_le_bytes(*b"RGNRSST1");
+const TABLE_MAGIC_V1: u64 = u64::from_le_bytes(*b"RGNRSST1");
+const TABLE_MAGIC: u64 = u64::from_le_bytes(*b"RGNRSST2");
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"RGNRMAN1");
 const MANIFEST: &str = "MANIFEST";
 const BLOCK_BYTES: usize = 16 * 1024;
-const FOOTER_BYTES: usize = 8 * 8 + 4;
+const FOOTER_BYTES_V1: usize = 8 * 8 + 4;
+const FOOTER_BYTES: usize = 9 * 8 + 4;
+const VERIFY_BYTES: usize = 1 << 20;
 const TOMBSTONE: u32 = u32::MAX;
 const CACHED_BLOCKS: usize = 64;
 const COMPACTION_TABLES: usize = 4;
@@ -165,6 +168,7 @@ impl BlockBuilder {
 struct TableWriter {
     file: BufWriter<File>,
     offset: u64,
+    checksum: u32,
     block: BlockBuilder,
     index: BlockBuilder,
     last_key: Vec<u8>,
@@ -180,6 +184,7 @@ impl TableWriter {
         Ok(Self {
             file: BufWriter::with_capacity(1 << 20, File::create(path).map_err(storage)?),
             offset: 0,
+            checksum: 0,
             block: BlockBuilder::default(),
             index: BlockBuilder::default(),
             last_key: Vec::new(),
@@ -220,6 +225,7 @@ impl TableWriter {
         let position = [self.offset, bytes.len() as u64];
         self.file.write_all(bytes).map_err(storage)?;
         self.offset += bytes.len() as u64;
+        self.checksum = crc32c::crc32c_append(self.checksum, bytes);
         Ok(position)
     }
 
@@ -252,6 +258,7 @@ impl TableWriter {
             self.defaults,
             self.writes,
             self.max_timestamp,
+            u64::from(self.checksum),
             TABLE_MAGIC,
         ] {
             footer.extend_from_slice(&word.to_le_bytes());
@@ -270,7 +277,43 @@ impl TableWriter {
 pub struct TableCheckpoint {
     pub applied_index: u64,
     pub applied_term: u64,
-    pub tables: Vec<(u64, u64)>,
+    pub tables: Vec<TableFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableFile {
+    pub id: u64,
+    pub bytes: u64,
+    pub checksum: Option<u32>,
+}
+
+impl TableFile {
+    pub fn verify(&self, directory: &Path) -> Result<()> {
+        let table = Table::open(table_path(directory, self.id), self.id)?;
+        if table.description() != *self {
+            return Err(corrupt("table differs from its checkpoint"));
+        }
+        let Some(expected) = self.checksum else {
+            for index in 0..table.index.len {
+                table.block(index)?;
+            }
+            return Ok(());
+        };
+        let mut remaining = self.bytes - FOOTER_BYTES as u64;
+        let mut buffer = vec![0; VERIFY_BYTES];
+        let (mut offset, mut checksum) = (0, 0);
+        while remaining > 0 {
+            let chunk = &mut buffer[..remaining.min(VERIFY_BYTES as u64) as usize];
+            table.file.read_exact_at(chunk, offset).map_err(storage)?;
+            checksum = crc32c::crc32c_append(checksum, chunk);
+            offset += chunk.len() as u64;
+            remaining -= chunk.len() as u64;
+        }
+        if checksum != expected {
+            return Err(corrupt("table content checksum mismatch"));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Table {
@@ -278,6 +321,7 @@ pub(crate) struct Table {
     path: PathBuf,
     file: File,
     pub(crate) bytes: u64,
+    checksum: Option<u32>,
     index: Block,
     bloom: Option<BloomFilter>,
     cache: Vec<CachedBlock>,
@@ -306,14 +350,13 @@ impl Table {
             file.read_exact_at(&mut buffer, offset).map_err(storage)?;
             Ok(buffer)
         };
-        let footer = read(
-            bytes.saturating_sub(FOOTER_BYTES as u64),
-            FOOTER_BYTES as u64,
-        )?;
+        let footer_bytes = match u64s(&read(bytes.saturating_sub(12), 8)?)[0] {
+            TABLE_MAGIC => FOOTER_BYTES,
+            TABLE_MAGIC_V1 => FOOTER_BYTES_V1,
+            _ => return Err(corrupt("unknown table format")),
+        } as u64;
+        let footer = read(bytes.saturating_sub(footer_bytes), footer_bytes)?;
         let footer = u64s(checked(&footer)?);
-        if footer[7] != TABLE_MAGIC {
-            return Err(corrupt("unknown table format"));
-        }
         let index = Block::parse(read(footer[0], footer[1])?)?;
         let bloom = BloomFilter::from_bytes(&read(footer[2], footer[3])?).ok();
         let mut table = Self {
@@ -321,6 +364,7 @@ impl Table {
             path,
             file,
             bytes,
+            checksum: (footer_bytes == FOOTER_BYTES as u64).then(|| footer[7] as u32),
             index,
             bloom,
             cache: (0..CACHED_BLOCKS).map(|_| Mutex::default()).collect(),
@@ -351,6 +395,14 @@ impl Table {
         table.locks = locks;
         table.lock_tombstones = tombstones;
         Ok(table)
+    }
+
+    fn description(&self) -> TableFile {
+        TableFile {
+            id: self.id,
+            bytes: self.bytes,
+            checksum: self.checksum,
+        }
     }
 
     fn block(&self, index: usize) -> Result<Arc<Block>> {
@@ -1061,17 +1113,21 @@ impl TableStore {
         );
         let directory = &owner.0.directory;
         fs::create_dir_all(directory).map_err(storage)?;
-        for (id, bytes) in &checkpoint.tables {
+        for expected in &checkpoint.tables {
             let adopted = self.next_id.fetch_add(1, Ordering::Relaxed);
             let path = table_path(directory, adopted);
-            fs::hard_link(table_path(source, *id), &path).map_err(storage)?;
+            fs::hard_link(table_path(source, expected.id), &path).map_err(storage)?;
             let table = Table::open(path.clone(), adopted).inspect_err(|_| {
                 let _ = fs::remove_file(&path);
             })?;
-            let complete = table.bytes == *bytes;
+            let matches = table.description()
+                == TableFile {
+                    id: adopted,
+                    ..*expected
+                };
             lock(&owner.0.state).tables.push(Arc::new(table));
-            if !complete {
-                return Err(corrupt("checkpoint table has another length"));
+            if !matches {
+                return Err(corrupt("table differs from its checkpoint"));
             }
         }
         sync_dir(directory).map_err(storage)?;
@@ -1362,7 +1418,7 @@ impl TabletFilesOwner {
         Ok(Some(TableCheckpoint {
             applied_index,
             applied_term,
-            tables: tables.iter().map(|table| (table.id, table.bytes)).collect(),
+            tables: tables.iter().map(|table| table.description()).collect(),
         }))
     }
 
@@ -1431,6 +1487,8 @@ impl ImmutableMemtableSink for TabletFilesOwner {
 
 #[cfg(test)]
 mod tests {
+    use ragnordb_common::ids::TxnId;
+
     use super::*;
 
     #[test]
@@ -1522,5 +1580,43 @@ mod tests {
         assert_eq!(timestamps(b"a"), (vec![25, 30, 50], vec![5, 29, 49]));
         assert_eq!(timestamps(b"b"), (vec![20], vec![]));
         assert_eq!(timestamps(b"c"), (vec![30], vec![29]));
+    }
+
+    #[test]
+    fn table_verification_detects_changed_content_and_reads_the_old_format() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |id: u64| {
+            let path = table_path(root.path(), id);
+            let mut writer = TableWriter::create(&path, 1).unwrap();
+            let key = InternalKeyV1::for_txn_primary_status(TxnId(1)).unwrap();
+            writer.add(&key.encode().unwrap(), Some(&[7; 64])).unwrap();
+            writer.finish().unwrap();
+            path
+        };
+        let path = write(1);
+        let current = Table::open(path.clone(), 1).unwrap().description();
+        assert!(current.checksum.is_some());
+        current.verify(root.path()).unwrap();
+
+        let original = fs::read(&path).unwrap();
+        let footer = original.len() - FOOTER_BYTES;
+        for at in [0, footer - 1] {
+            let mut damaged = original.clone();
+            damaged[at] ^= 1;
+            fs::write(&path, damaged).unwrap();
+            assert!(current.verify(root.path()).is_err());
+        }
+
+        let mut old = original[..footer + 7 * 8].to_vec();
+        old.extend_from_slice(&TABLE_MAGIC_V1.to_le_bytes());
+        old.extend_from_slice(&crc32c::crc32c(&old[footer..]).to_le_bytes());
+        fs::write(&path, &old).unwrap();
+        let previous = Table::open(path.clone(), 1).unwrap().description();
+        assert_eq!(previous.checksum, None);
+        previous.verify(root.path()).unwrap();
+        assert!(current.verify(root.path()).is_err());
+        old[0] ^= 1;
+        fs::write(&path, &old).unwrap();
+        assert!(previous.verify(root.path()).is_err());
     }
 }
