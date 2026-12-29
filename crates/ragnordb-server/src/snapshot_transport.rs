@@ -8,7 +8,8 @@
 //! large snapshot cannot head-of-line block elections or heartbeats.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -17,19 +18,24 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ragnordb_common::ids::{NodeId, RaftGroupId, ReplicaId};
 use ragnordb_multiraft::snapshot::{
-    SnapshotWorkController, TabletSnapshotReceiveSession, TabletSnapshotTransfer,
+    SnapshotWorkController, SnapshotWorkError, SnapshotWorkKind, TabletSnapshotIntegrationError,
+    TabletSnapshotReceiveSession, TabletSnapshotTransfer,
 };
+use ragnordb_storage::lsm::table_path;
 use ragnordb_tablet::snapshot::{
     FileTabletSnapshotStore, TabletSnapshotImage, TabletSnapshotMetadata,
 };
 
 const MAX_METADATA_BYTES: usize = 64 * 1024;
 const SNAPSHOT_INBOUND_CAPACITY: usize = 8;
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(20);
+const ADMISSION_RETRY: Duration = Duration::from_millis(20);
+const MAX_TABLE_HEADER_BYTES: usize = 1024 * 1024;
 
 /// Fully received snapshot whose temporary file remains owned by the verified
 /// receive session until the corresponding Raft Ready owner installs it.
@@ -82,7 +88,21 @@ pub(crate) struct NodeSnapshotTransport {
     routes: Arc<RwLock<BTreeMap<RaftGroupId, SnapshotRoute>>>,
     work: SnapshotWorkController,
     max_chunk_bytes: u64,
+    sending: SendingSnapshots,
     _lifecycle: Arc<SnapshotListenerLifecycle>,
+}
+
+type SendingSnapshots = Arc<Mutex<BTreeSet<(RaftGroupId, ReplicaId)>>>;
+
+struct SendingGuard(SendingSnapshots, (RaftGroupId, ReplicaId));
+
+impl Drop for SendingGuard {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.1);
+    }
 }
 
 /// Result of binding the one physical snapshot listener.
@@ -141,6 +161,7 @@ impl NodeSnapshotTransport {
                 routes,
                 work,
                 max_chunk_bytes,
+                sending: Arc::default(),
                 _lifecycle: lifecycle,
             },
             local_addr,
@@ -274,6 +295,25 @@ impl NodeSnapshotTransport {
             )
         })?;
 
+        let transfer = (raft_group_id, target_replica_id);
+        if !self
+            .sending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(transfer)
+        {
+            return Ok(());
+        }
+        let sending = SendingGuard(self.sending.clone(), transfer);
+        let store = self
+            .routes
+            .read()
+            .map_err(|_| io::Error::other("snapshot route registry lock is poisoned"))?
+            .get(&raft_group_id)
+            .map(|route| route.store.clone())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "snapshot group has no route")
+            })?;
         let work = self.work.clone();
         let max_chunk_bytes = self.max_chunk_bytes;
 
@@ -283,8 +323,10 @@ impl NodeSnapshotTransport {
                 raft_group_id.0, target_replica_id.0
             ))
             .spawn(move || {
+                let _sending = sending;
                 if let Err(error) = send_snapshot(
                     address,
+                    &store,
                     raft_group_id,
                     target_replica_id,
                     source,
@@ -309,6 +351,15 @@ impl GroupSnapshotEndpoint {
     #[allow(dead_code)]
     pub fn raft_group_id(&self) -> RaftGroupId {
         self.raft_group_id
+    }
+
+    pub fn is_sending(&self) -> bool {
+        self.transport
+            .sending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|(group, _)| *group == self.raft_group_id)
     }
 
     /// Send one group-owned snapshot to a physical node while preserving the
@@ -384,14 +435,35 @@ fn spawn_listener(
         })
 }
 
+fn admitted<T>(
+    mut begin: impl FnMut() -> Result<T, TabletSnapshotIntegrationError>,
+) -> io::Result<T> {
+    let deadline = Instant::now() + ADMISSION_TIMEOUT;
+    loop {
+        match begin() {
+            Err(TabletSnapshotIntegrationError::Work(SnapshotWorkError::LimitReached {
+                ..
+            })) if Instant::now() < deadline => thread::sleep(ADMISSION_RETRY),
+            result => return result.map_err(|error| io::Error::other(error.to_string())),
+        }
+    }
+}
+
 fn send_snapshot(
     address: SocketAddr,
+    store: &FileTabletSnapshotStore,
     raft_group_id: RaftGroupId,
     target_replica_id: ReplicaId,
     source: TabletSnapshotImage,
     work: &SnapshotWorkController,
     max_chunk_bytes: u64,
 ) -> io::Result<()> {
+    let directory = store.tables_path(&source.metadata);
+    let tables = if directory.exists() {
+        source.tables().map_err(io::Error::other)?
+    } else {
+        Vec::new()
+    };
     let TabletSnapshotImage { mut metadata, data } = source;
 
     if metadata.raft_group_id != raft_group_id {
@@ -408,8 +480,9 @@ fn send_snapshot(
     let image = TabletSnapshotImage::new(metadata, data)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
 
+    let permit = admitted(|| Ok(work.acquire(SnapshotWorkKind::Send)?))?;
     let mut sender = TabletSnapshotTransfer::from_image(image)
-        .and_then(|transfer| transfer.into_sender(work, max_chunk_bytes))
+        .and_then(|transfer| transfer.into_admitted_sender(permit, max_chunk_bytes))
         .map_err(|error| io::Error::other(error.to_string()))?;
 
     let metadata = sender
@@ -427,6 +500,18 @@ fn send_snapshot(
     }
 
     write_frame(&mut stream, &[])?;
+
+    let header: Vec<u8> = tables
+        .iter()
+        .flat_map(|(id, bytes)| [id.to_be_bytes(), bytes.to_be_bytes()].concat())
+        .collect();
+    write_frame(&mut stream, &header)?;
+    for (id, bytes) in tables {
+        let mut file = File::open(table_path(&directory, id))?.take(bytes);
+        if io::copy(&mut file, &mut stream)? != bytes {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
     stream.flush()
 }
 
@@ -475,13 +560,14 @@ fn receive_snapshot(
         ));
     }
 
-    let mut session = TabletSnapshotReceiveSession::begin(
-        work,
-        route.store.as_ref(),
-        metadata.clone(),
-        max_chunk_bytes,
-    )
-    .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut session = admitted(|| {
+        TabletSnapshotReceiveSession::begin(
+            work,
+            route.store.as_ref(),
+            metadata.clone(),
+            max_chunk_bytes,
+        )
+    })?;
 
     let maximum_chunk_bytes = usize::try_from(max_chunk_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "snapshot chunk size overflow"))?;
@@ -496,6 +582,26 @@ fn receive_snapshot(
         session
             .push_chunk(&chunk)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    }
+
+    let header = read_frame(&mut stream, MAX_TABLE_HEADER_BYTES)?;
+    if !header.is_empty() {
+        let staged = route.store.stage_tables();
+        std::fs::create_dir(staged.path())?;
+        let words: Vec<u64> = header
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_be_bytes(*word))
+            .collect();
+        for table in words.as_chunks::<2>().0 {
+            let mut file = File::create_new(table_path(staged.path(), table[0]))?;
+            if io::copy(&mut Read::by_ref(&mut stream).take(table[1]), &mut file)? != table[1] {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            file.sync_all()?;
+        }
+        route.store.publish_tables(staged, &metadata)?;
     }
 
     route

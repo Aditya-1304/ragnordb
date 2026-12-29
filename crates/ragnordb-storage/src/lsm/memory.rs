@@ -148,9 +148,7 @@ impl NodeMemtableBudget {
         let progress_reserve_bytes = if limit_bytes == 0 {
             0
         } else {
-            (limit_bytes / 4)
-                .max(1)
-                .min(DEFAULT_NODE_MEMTABLE_PROGRESS_RESERVE_BYTES)
+            (limit_bytes / 4).clamp(1, DEFAULT_NODE_MEMTABLE_PROGRESS_RESERVE_BYTES)
         };
         Self::new_with_progress_reserve(limit_bytes, progress_reserve_bytes)
     }
