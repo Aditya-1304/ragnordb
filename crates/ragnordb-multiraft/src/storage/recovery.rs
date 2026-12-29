@@ -4,7 +4,7 @@
 //! and then routed by their complete `(raft_group_id, replica_id)` identity so
 //! reused log indexes from different replica lifetimes can never collide
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use raft::types::{ConfState, HardState};
 use wal::{
@@ -52,9 +52,13 @@ pub struct RecoveredRaftReplica {
 }
 
 impl RecoveredRaftReplica {
-    fn new(identity: RaftReplicaIdentity) -> Self {
+    fn new(identity: RaftReplicaIdentity, pruned_prefix: bool) -> Self {
         Self {
-            log_view: RaftReplicaLogView::new(identity),
+            log_view: if pruned_prefix {
+                RaftReplicaLogView::after_pruned_prefix(identity)
+            } else {
+                RaftReplicaLogView::new(identity)
+            },
             conf_state: None,
             hard_state: None,
             hard_state_lsn: None,
@@ -148,9 +152,22 @@ pub struct RecoveredRaftStorage {
     replicas: BTreeMap<RaftReplicaIdentity, RecoveredRaftReplica>,
     scanned_records: usize,
     last_scanned_lsn: Option<Lsn>,
+    pruned_prefix: bool,
+    incomplete: BTreeSet<RaftReplicaIdentity>,
 }
 
 impl RecoveredRaftStorage {
+    pub fn after_pruned_prefix() -> Self {
+        Self {
+            pruned_prefix: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn incomplete_replicas(&self) -> &BTreeSet<RaftReplicaIdentity> {
+        &self.incomplete
+    }
+
     /// return the number of distinct recovered replica lifetimes
     pub fn len(&self) -> usize {
         self.replicas.len()
@@ -184,7 +201,7 @@ impl RecoveredRaftStorage {
     fn replica_mut(&mut self, identity: RaftReplicaIdentity) -> &mut RecoveredRaftReplica {
         self.replicas
             .entry(identity)
-            .or_insert_with(|| RecoveredRaftReplica::new(identity))
+            .or_insert_with(|| RecoveredRaftReplica::new(identity, self.pruned_prefix))
     }
 
     /// Route one physical WAL record into its Raft-owned recovery state.
@@ -227,10 +244,11 @@ impl RecoveredRaftStorage {
                 let hard_state = RaftHardStateRecord::decode(&record.payload)?;
                 let identity = hard_state.identity;
                 let hard_state = hard_state.to_core()?;
+                let pruned_prefix = self.pruned_prefix;
                 let replica = self.replica_mut(identity);
                 validate_hard_state_successor(replica.hard_state.as_ref(), &hard_state)?;
                 let last_log_index = replica.log_view.last_index().unwrap_or(0);
-                if hard_state.commit > last_log_index {
+                if hard_state.commit > last_log_index && !pruned_prefix {
                     return Err(
                         RaftStorageRecoveryError::HardStateCommitBeyondRecoveredLog {
                             identity,
@@ -319,7 +337,15 @@ impl RecoveredRaftStorage {
         &mut self,
         initial_configurations: &BTreeMap<RaftReplicaIdentity, ConfState>,
     ) -> Result<(), RaftStorageRecoveryError> {
+        if self.pruned_prefix {
+            self.incomplete = self
+                .replicas
+                .extract_if(.., |_, replica| !replica.log_view.is_complete())
+                .map(|(identity, _)| identity)
+                .collect();
+        }
         for (identity, replica) in &mut self.replicas {
+            replica.log_view.finish_recovery();
             replica.normalize_hard_state_term();
             let mut conf_state = replica
                 .conf_state

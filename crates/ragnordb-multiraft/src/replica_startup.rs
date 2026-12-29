@@ -23,8 +23,7 @@ use ragnordb_tablet::{
     command::{TabletCommandApplyError, TabletStateMachine},
     snapshot::{
         FileTabletSnapshotStore, TabletSnapshotInstallError, TabletSnapshotInstallTarget,
-        TabletSnapshotPointer, TabletSnapshotStoreError,
-        restore_verified_snapshot_for_replica_with_memtable_budget,
+        TabletSnapshotPointer, TabletSnapshotStoreError, restore_stored_snapshot,
     },
 };
 use wal::lsn::Lsn;
@@ -314,7 +313,8 @@ fn restore_local_state<'a>(
     let (tablet, frontier) = match flushed {
         Some(flushed) => flushed,
         None => {
-            let restored = restore_verified_snapshot_for_replica_with_memtable_budget(
+            let restored = restore_stored_snapshot(
+                snapshot_store,
                 &image,
                 target,
                 local_replica_id,

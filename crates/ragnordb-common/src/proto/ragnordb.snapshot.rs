@@ -139,4 +139,13 @@ pub struct TabletSnapshotPayload {
     pub locks: ::prost::alloc::vec::Vec<LockEntry>,
     #[prost(message, repeated, tag = "6")]
     pub writes: ::prost::alloc::vec::Vec<WriteEntry>,
+    #[prost(message, repeated, tag = "7")]
+    pub tables: ::prost::alloc::vec::Vec<TableFile>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct TableFile {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(uint64, tag = "2")]
+    pub bytes: u64,
 }

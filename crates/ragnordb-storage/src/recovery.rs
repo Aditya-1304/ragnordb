@@ -116,6 +116,7 @@ pub struct RecoveryCheckpointSelector {
     pending_pointers: BTreeMap<u64, PendingSnapshotPointer>,
     selected: Option<RecoveryCheckpointCandidate>,
     last_observed_lsn: Option<Lsn>,
+    orphan_marker: Option<Lsn>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +211,10 @@ impl RecoveryCheckpointSelector {
     }
 
     fn observe_marker(&mut self, lsn: Lsn, marker: &CheckpointMarker) -> Result<()> {
+        if self.selected.is_none() && self.pending_pointers.is_empty() {
+            self.orphan_marker = Some(lsn);
+            return Ok(());
+        }
         let pending = self
             .pending_pointers
             .get(&marker.snapshot_id)
@@ -238,6 +243,7 @@ impl RecoveryCheckpointSelector {
             .remove(&marker.snapshot_id)
             .expect("pending pointer was validated above");
 
+        self.orphan_marker = None;
         self.selected = Some(RecoveryCheckpointCandidate {
             pointer_lsn: pending.lsn,
             marker_lsn: lsn,
@@ -1010,6 +1016,12 @@ where
         selector.observe_record(&record)?;
     }
 
+    if let Some(lsn) = selector.orphan_marker {
+        return Err(Error::CorruptData(format!(
+            "CheckpointMarker at WAL LSN {} has no preceding SnapshotPointer",
+            lsn.as_u64()
+        )));
+    }
     Ok(selector.into_selected())
 }
 

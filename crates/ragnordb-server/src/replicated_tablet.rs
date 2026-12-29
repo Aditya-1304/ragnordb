@@ -91,6 +91,7 @@ use ragnordb_tablet::{
     snapshot::{
         AppliedTabletFrontier, FileTabletSnapshotStore, TabletSnapshotConfState,
         TabletSnapshotImage, TabletSnapshotInstallTarget, TabletSnapshotPointer,
+        generate_table_snapshot,
     },
 };
 use tracing::warn;
@@ -1756,6 +1757,7 @@ struct SnapshotPolicy {
     interval_bytes: u64,
     min_elapsed: Duration,
     applied_bytes: Arc<AtomicU64>,
+    configuration_seen: Arc<Mutex<(u64, u64)>>,
 }
 
 impl SnapshotPolicy {
@@ -1768,6 +1770,17 @@ impl SnapshotPolicy {
         last_snapshot_at.elapsed() >= self.min_elapsed
             && (applied_index.saturating_sub(snapshot_index) >= self.interval_entries
                 || self.applied_bytes.load(Ordering::Relaxed) >= self.interval_bytes)
+    }
+
+    fn configuration_since(&self, version: u64, applied_index: u64) -> u64 {
+        let mut seen = self
+            .configuration_seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seen.0 != version {
+            *seen = (version, applied_index);
+        }
+        seen.1
     }
 
     fn reset(&self) {
@@ -2563,6 +2576,7 @@ impl ReplicatedTabletRuntime {
             interval_bytes: config.snapshot_interval_bytes,
             min_elapsed: Duration::from_millis(config.snapshot_min_elapsed_ms),
             applied_bytes: Arc::new(AtomicU64::new(0)),
+            configuration_seen: Arc::default(),
         };
 
         let handle = Arc::new(ReplicatedTabletHandle {
@@ -2786,6 +2800,7 @@ impl ReplicatedTabletRuntime {
             interval_bytes: config.snapshot_interval_bytes,
             min_elapsed: Duration::from_millis(config.snapshot_min_elapsed_ms),
             applied_bytes: Arc::new(AtomicU64::new(0)),
+            configuration_seen: Arc::default(),
         };
         let handle = Arc::new(ReplicatedTabletHandle {
             requests: request_tx,
@@ -4473,7 +4488,15 @@ where
             ready_loop.raft().leader_id().map(|id| id.get()),
             &identity,
         );
-        if serving_leader {
+        if serving_leader
+            || (!is_leader
+                && expected_snapshot_install.is_none()
+                && pending_snapshot_install.is_none()
+                && ready_loop
+                    .raft()
+                    .conf_state()
+                    .contains(ready_loop.raft().id()))
+        {
             match maybe_publish_snapshot(
                 &mut ready_loop,
                 &mut tablet,
@@ -4503,6 +4526,10 @@ where
                 }
                 Err(error) => return Err(error.to_string()),
             }
+        }
+        match ready_loop.reclaim_wal().map_err(classify_ready_error) {
+            Ok(()) | Err(HostedGroupError::Retryable(_)) => {}
+            Err(error) => return Err(error.to_string()),
         }
         publish_status(
             &ready_loop,
@@ -6940,15 +6967,7 @@ where
         if !snapshot_policy.is_due(frontier.index, *last_snapshot_index, *last_snapshot_at) {
             return Ok(());
         }
-        let table_bytes = tablet.state_machine().tablet().storage().table_bytes();
-        if table_bytes > store.max_file_bytes() {
-            tracing::warn!(
-                table_bytes,
-                limit = store.max_file_bytes(),
-                raft_group_id = identity.target.raft_group_id.0,
-                "tablet exceeds max_snapshot_file_bytes; its Raft log is not compacted"
-            );
-            *last_snapshot_at = Instant::now();
+        if snapshot_endpoint.is_sending() {
             return Ok(());
         }
 
@@ -6979,23 +6998,55 @@ where
         let local_replica_id = ReplicaId(ready_loop.raft().id().get());
         let conf_state = tablet_snapshot_conf_state(ready_loop.raft().conf_state())
             .map_err(|error| HostedGroupError::Group(error.to_string()))?;
-        let snapshot_id = store
-            .allocate_snapshot_id(
-                identity.target.raft_group_id,
+        let snapshot_id = |index: u64| index << 16 | local_replica_id.0 & 0xffff;
+        let group_error = |error: String| HostedGroupError::Group(error);
+        let (image, frontier) = if tablet.state_machine().tablet().storage().table_bytes()
+            > store.max_file_bytes()
+        {
+            let raft = ready_loop.raft();
+            let since = snapshot_policy
+                .configuration_since(raft.conf_state().version, frontier.index)
+                .max(*last_snapshot_index + 1);
+            let staged = store.stage_tables();
+            let Some(checkpoint) = tablet
+                .state_machine_mut()
+                .checkpoint_tables(staged.path(), since)
+                .map_err(|error| group_error(error.to_string()))?
+            else {
+                return Ok(());
+            };
+            let removed = raft
+                .last_removed_replica()
+                .map(|(id, index, term, version)| (ReplicaId::from_raft(id), index, term, version));
+            let image = generate_table_snapshot(
+                tablet.state_machine(),
+                cluster_id,
                 local_replica_id,
-                identity.target.tablet_id,
+                snapshot_id(checkpoint.applied_index),
+                conf_state,
+                &checkpoint,
+                removed,
             )
-            .map_err(|error| HostedGroupError::Group(error.to_string()))?;
-        let image = generate_tablet_snapshot_from_ready_loop(
-            work,
-            ready_loop,
-            tablet.state_machine(),
-            cluster_id,
-            local_replica_id,
-            snapshot_id,
-            conf_state,
-        )
-        .map_err(classify_snapshot_integration_error)?;
+            .map_err(|error| group_error(error.to_string()))?;
+            store
+                .publish_tables(staged, &image.metadata)
+                .map_err(|error| group_error(error.to_string()))?;
+            let frontier =
+                AppliedTabletFrontier::new(checkpoint.applied_index, checkpoint.applied_term);
+            (image, frontier)
+        } else {
+            let image = generate_tablet_snapshot_from_ready_loop(
+                work,
+                ready_loop,
+                tablet.state_machine(),
+                cluster_id,
+                local_replica_id,
+                snapshot_id(frontier.index),
+                conf_state,
+            )
+            .map_err(classify_snapshot_integration_error)?;
+            (image, frontier)
+        };
         let pointer = match store.publish(&image) {
             Err(
                 error @ ragnordb_tablet::snapshot::TabletSnapshotStoreError::SnapshotFileTooLarge {

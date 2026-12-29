@@ -236,6 +236,11 @@ fn view_rejects_a_snapshot_boundary_term_mismatch() {
     view.replay(entry(identity, 5, 3, b"entry"), Lsn::new(50))
         .unwrap();
 
+    let mut uncommitted = view.clone();
+    uncommitted.install_snapshot(5, 4, Lsn::new(60)).unwrap();
+    assert!(uncommitted.is_empty());
+
+    view.advance_commit(5).unwrap();
     let error = view.install_snapshot(5, 4, Lsn::new(60)).unwrap_err();
 
     assert_eq!(

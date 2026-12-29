@@ -9,7 +9,10 @@ use raft::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use wal::{
     error::{BatchAppendFailure, WalError},
@@ -32,6 +35,10 @@ use ragnordb_common::{
     durability::{DurabilityFailureKind, DurabilityGate},
     wal_registry::SharedWalRecordType,
 };
+
+pub(crate) const RELOCATION_LAG_BYTES: u64 = 256 * 1024 * 1024;
+const RECLAIM_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
+const RELOCATION_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// permanent user record identities reserved for Raft storage in shared A-WAL
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +112,10 @@ pub trait RaftWal {
     fn prune_before(&mut self, _floor: Lsn) -> Result<usize, String> {
         Ok(0)
     }
+
+    fn tail(&self) -> Lsn {
+        Lsn::ZERO
+    }
 }
 
 impl<D, C> RaftWal for WalHandle<D, C>
@@ -132,6 +143,10 @@ where
         WalHandle::set_min_retention_lsn(self, floor).map_err(|error| error.to_string())?;
         WalHandle::truncate_segments_before(self, floor).map_err(|error| error.to_string())
     }
+
+    fn tail(&self) -> Lsn {
+        WalHandle::durable_lsn(self)
+    }
 }
 
 /// Node-wide owner of the single serialized Raft persistence boundary.
@@ -140,6 +155,7 @@ where
 /// outcome permanently fences all handles until restart and shared recovery.
 pub struct NodeRaftWal<W> {
     state: Arc<Mutex<NodeRaftWalState<W>>>,
+    tail: Arc<AtomicU64>,
 }
 
 struct NodeRaftWalState<W> {
@@ -150,6 +166,7 @@ struct NodeRaftWalState<W> {
     retention_floors: BTreeMap<RaftReplicaIdentity, Option<Lsn>>,
     retention_registry_sealed: bool,
     last_pruned_floor: Lsn,
+    tail: Arc<AtomicU64>,
 }
 
 /// Refresh the node-wide recovery fence from every authority that can observe
@@ -177,7 +194,9 @@ fn refresh_recovery_fence<W>(state: &mut NodeRaftWalState<W>) -> bool {
 
 impl<W> NodeRaftWal<W> {
     pub fn new(wal: W) -> Self {
+        let tail = Arc::new(AtomicU64::new(0));
         Self {
+            tail: Arc::clone(&tail),
             state: Arc::new(Mutex::new(NodeRaftWalState {
                 wal,
                 recovery_required: false,
@@ -186,6 +205,7 @@ impl<W> NodeRaftWal<W> {
                 retention_floors: BTreeMap::new(),
                 retention_registry_sealed: false,
                 last_pruned_floor: Lsn::ZERO,
+                tail,
             })),
         }
     }
@@ -253,6 +273,7 @@ impl<W> NodeRaftWal<W> {
         state.retention_floors.entry(identity).or_insert(None);
         Ok(NodeRaftWalHandle {
             state: Arc::clone(&self.state),
+            tail: Arc::clone(&self.tail),
             owner: Some(identity),
         })
     }
@@ -292,6 +313,7 @@ impl<W> NodeRaftWal<W> {
         state.retention_floors.insert(identity, None);
         Ok(NodeRaftWalHandle {
             state: Arc::clone(&self.state),
+            tail: Arc::clone(&self.tail),
             owner: Some(identity),
         })
     }
@@ -355,12 +377,14 @@ impl<W> Clone for NodeRaftWal<W> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            tail: Arc::clone(&self.tail),
         }
     }
 }
 
 pub struct NodeRaftWalHandle<W> {
     state: Arc<Mutex<NodeRaftWalState<W>>>,
+    tail: Arc<AtomicU64>,
     owner: Option<RaftReplicaIdentity>,
 }
 
@@ -368,6 +392,7 @@ impl<W> Clone for NodeRaftWalHandle<W> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            tail: Arc::clone(&self.tail),
             owner: self.owner,
         }
     }
@@ -481,6 +506,10 @@ impl<W: RaftWal> RaftWal for NodeRaftWalHandle<W> {
 
         prune_to_slowest_floor(&mut state)
     }
+
+    fn tail(&self) -> Lsn {
+        Lsn::new(self.tail.load(Ordering::Acquire))
+    }
 }
 
 fn append_batch_and_sync_locked<W: RaftWal>(
@@ -494,6 +523,11 @@ fn append_batch_and_sync_locked<W: RaftWal>(
     }
 
     let result = state.wal.append_batch_and_sync(records);
+    if let Ok(result) = &result {
+        state
+            .tail
+            .store(result.final_end_lsn.as_u64(), Ordering::Release);
+    }
     if matches!(result, Err(BatchAppendFailure::OutcomeUnknown { .. }))
         || result
             .as_ref()
@@ -582,6 +616,7 @@ pub struct RaftWalStorage<W> {
     recovery_required: bool,
     snapshot: Option<RaftSnapshotPointerRecord>,
     snapshot_pointer_lsn: Option<Lsn>,
+    reclaimed_at: Option<Lsn>,
 }
 
 impl<W: RaftWal> RaftWalStorage<W> {
@@ -598,6 +633,7 @@ impl<W: RaftWal> RaftWalStorage<W> {
             recovery_required: false,
             snapshot: None,
             snapshot_pointer_lsn: None,
+            reclaimed_at: None,
         }
     }
 
@@ -654,6 +690,65 @@ impl<W: RaftWal> RaftWalStorage<W> {
     /// release the WAL prefix below a snapshot boundary after every local
     /// group has supplied its durable retention floor.
     pub fn release_retention(&mut self, floor: Lsn) -> Result<usize, String> {
+        self.wal.prune_before(floor)
+    }
+
+    pub(crate) fn retention_lag(&self) -> u64 {
+        let tail = self.wal.tail();
+        tail.as_u64()
+            .saturating_sub(self.minimum_recovery_lsn().unwrap_or(tail).as_u64())
+    }
+
+    pub(crate) fn reclaim_due(&self) -> bool {
+        let tail = self.wal.tail().as_u64();
+        tail > 0
+            && self
+                .reclaimed_at
+                .is_none_or(|at| tail >= at.as_u64().saturating_add(RECLAIM_INTERVAL_BYTES))
+    }
+
+    pub(crate) fn relocate_if_lagging(&mut self) -> Result<(), RaftPersistenceError> {
+        let lag = self.retention_lag();
+        if lag < RELOCATION_LAG_BYTES || lag / 4 < self.log_view.retained_bytes() {
+            return Ok(());
+        }
+        let Some(hard_state) = self.hard_state.clone() else {
+            return Ok(());
+        };
+        let conf_state = self.conf_state.clone();
+        let entries = self
+            .log_view
+            .entries()
+            .map(|entry| entry.record.to_core())
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut snapshot = self.snapshot.clone();
+        let mut chunk = Vec::new();
+        let mut bytes = 0;
+        for entry in entries {
+            bytes += entry.encoded_len;
+            chunk.push(entry);
+            if bytes >= RELOCATION_CHUNK_BYTES {
+                bytes = 0;
+                self.persist(RaftPersistenceBatch {
+                    snapshot: snapshot.take(),
+                    entries: std::mem::take(&mut chunk),
+                    hard_state: Some(hard_state.clone()),
+                })?;
+            }
+        }
+        self.persist(RaftPersistenceBatch {
+            snapshot,
+            entries: chunk,
+            hard_state: Some(hard_state),
+        })?;
+        self.conf_state = conf_state;
+        Ok(())
+    }
+
+    pub(crate) fn publish_retention(&mut self) -> Result<usize, String> {
+        let tail = self.wal.tail();
+        let floor = self.minimum_recovery_lsn().unwrap_or(tail);
+        self.reclaimed_at = Some(tail);
         self.wal.prune_before(floor)
     }
 
@@ -1029,6 +1124,7 @@ impl<W: RaftWal> RaftWalStorage<W> {
             recovery_required: false,
             snapshot: recovered.snapshot().cloned(),
             snapshot_pointer_lsn: recovered.snapshot_pointer_lsn(),
+            reclaimed_at: None,
         })
     }
 }

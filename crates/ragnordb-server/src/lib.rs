@@ -51,6 +51,8 @@ use transaction_lifecycle::{
     clean_intents_once, run_gc_safe_point_loop, run_transaction_heartbeat_loop,
 };
 
+const CHECKPOINT_POLL: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 pub struct Server {
     config: NodeConfig,
@@ -327,6 +329,24 @@ impl Server {
                 }
             });
         }
+
+        let checkpoint_shutdown = background_shutdown.clone();
+        let checkpoint_database = database.clone();
+        background_tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(CHECKPOINT_POLL);
+            loop {
+                tokio::select! {
+                    _ = checkpoint_shutdown.cancelled() => return,
+                    _ = ticker.tick() => {
+                        if let Err(error) =
+                            LocalDatabase::checkpoint_if_due(&checkpoint_database).await
+                        {
+                            warn!(error = %error, "database checkpoint failed");
+                        }
+                    }
+                }
+            }
+        });
 
         let admin_task = tokio::spawn(async move {
             admin::serve_admin(admin_listener, admin_state, admin_task_shutdown).await

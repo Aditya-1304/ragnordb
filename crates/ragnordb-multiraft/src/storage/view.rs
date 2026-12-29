@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use wal::lsn::Lsn;
 
-use super::codec::{RaftLogEntryCodecError, RaftLogEntryRecord, RaftReplicaIdentity};
+use super::codec::{
+    DurableRaftEntryPayload, RaftLogEntryCodecError, RaftLogEntryRecord, RaftReplicaIdentity,
+};
 
 /// one logical Raft entry and the physical shared-WAL location that supplied it
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct RaftReplicaLogView {
     snapshot_index: u64,
     snapshot_term: u64,
     committed_index: u64,
+    pruned_prefix: bool,
 }
 
 impl RaftReplicaLogView {
@@ -51,7 +54,35 @@ impl RaftReplicaLogView {
             snapshot_index: 0,
             snapshot_term: 0,
             committed_index: 0,
+            pruned_prefix: false,
         }
+    }
+
+    pub(crate) fn after_pruned_prefix(identity: RaftReplicaIdentity) -> Self {
+        Self {
+            pruned_prefix: true,
+            ..Self::new(identity)
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.first_index()
+            .is_none_or(|first| first == self.snapshot_index + 1)
+            && self.committed_index <= self.last_index().unwrap_or(0)
+    }
+
+    pub(crate) fn finish_recovery(&mut self) {
+        self.pruned_prefix = false;
+    }
+
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|entry| match &entry.record.payload {
+                DurableRaftEntryPayload::Normal(bytes) => bytes.len() as u64,
+                DurableRaftEntryPayload::Configuration(_) => 0,
+            })
+            .sum()
     }
 
     /// return the immutable identity that owns every entry in this view.
@@ -147,6 +178,7 @@ impl RaftReplicaLogView {
 
         if let Some(entry) = self.entries.get(&index)
             && entry.record.term != term
+            && index <= self.committed_index
         {
             return Err(RaftLogViewError::SnapshotBoundaryTermMismatch {
                 index,
@@ -162,6 +194,13 @@ impl RaftReplicaLogView {
                 previous: previous_lsn,
                 received: lsn,
             });
+        }
+        if self
+            .entries
+            .get(&index)
+            .is_some_and(|entry| entry.record.term != term)
+        {
+            self.entries.clear();
         }
         self.entries = self.entries.split_off(&index.saturating_add(1));
         self.snapshot_index = index;
@@ -199,7 +238,7 @@ impl RaftReplicaLogView {
     /// reclamation pass cannot remove a record still needed to recover the
     /// replica before its new snapshot pointer is durable
     pub fn first_retained_lsn(&self) -> Option<Lsn> {
-        self.entries.values().next().map(|entry| entry.lsn)
+        self.entries.values().map(|entry| entry.lsn).min()
     }
 
     /// apply one decoded WAL record using V1 suffix-overwrite rules
@@ -236,6 +275,10 @@ impl RaftReplicaLogView {
                 index,
                 snapshot_index: self.snapshot_index,
             });
+        }
+
+        if self.pruned_prefix && self.first_index().is_some_and(|first| index < first) {
+            self.entries.clear();
         }
 
         if let Some(existing) = self.entries.get(&index) {
@@ -293,14 +336,16 @@ impl RaftReplicaLogView {
             return Ok(RaftLogReplayOutcome::ReplacedSuffix { removed_entries });
         }
 
-        if self.entries.is_empty() && self.snapshot_index == 0 && index != 1 {
+        let unanchored = self.pruned_prefix && self.entries.is_empty();
+
+        if self.entries.is_empty() && self.snapshot_index == 0 && index != 1 && !unanchored {
             return Err(RaftLogViewError::MissingLogPrefix {
                 expected_first_index: 1,
                 received_first_index: index,
             });
         }
 
-        if let Some(last_index) = self.last_index() {
+        if !unanchored && let Some(last_index) = self.last_index() {
             let expected_index = last_index
                 .checked_add(1)
                 .ok_or(RaftLogViewError::LogIndexExhausted { last_index })?;

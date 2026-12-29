@@ -39,6 +39,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     ops::Bound::{self, Excluded, Included, Unbounded},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,7 +49,7 @@ use crate::{
     lsm::{
         ActiveCommandMetadata, CommandGenerationMetadata, DEFAULT_TABLET_IMMUTABLE_HARD_COUNT,
         DEFAULT_TABLET_IMMUTABLE_SOFT_COUNT, MemoryClass, MemoryReservation, MemtablePressure,
-        NodeMemtableBudget, RecoveryFrontier,
+        NodeMemtableBudget, RecoveryFrontier, TableCheckpoint, TabletStorageIdentity,
         internal_key::{RecordNamespace, row_prefix},
         memory::MemtableCharge,
         sstable::{Table, TabletFilesOwner, load_generation},
@@ -609,6 +610,14 @@ pub trait MvccBackend: MvccReadGeneration {
         0
     }
 
+    fn checkpoint_tables(
+        &mut self,
+        _target: &Path,
+        _minimum_index: u64,
+    ) -> Result<Option<TableCheckpoint>> {
+        Ok(None)
+    }
+
     /// Return current memtable pressure when this backend is budgeted.
     fn memtable_pressure(&self) -> Option<MemtablePressure> {
         None
@@ -1065,6 +1074,14 @@ pub trait MvccStorage {
         0
     }
 
+    fn checkpoint_tables(
+        &mut self,
+        _target: &Path,
+        _minimum_index: u64,
+    ) -> Result<Option<TableCheckpoint>> {
+        Ok(None)
+    }
+
     /// Current managed-memory pressure for the tablet, if memtable-backed.
     fn memtable_pressure(&self) -> Option<MemtablePressure> {
         None
@@ -1497,6 +1514,24 @@ impl MemtableMvcc {
         storage.backend.attach_files(files);
         storage.backend.command_generation_mode = true;
         Ok(Some((storage, metadata)))
+    }
+
+    pub fn open_checkpoint(
+        budget: NodeMemtableBudget,
+        max_active_bytes: usize,
+        identity: TabletStorageIdentity,
+        checkpoint: &TableCheckpoint,
+        source: &Path,
+    ) -> Result<(Self, CommandGenerationMetadata)> {
+        let store = budget
+            .table_store()
+            .cloned()
+            .ok_or_else(|| Error::Configuration("node has no table store".to_string()))?;
+        let (files, metadata) = store.adopt(identity, checkpoint, source)?;
+        let mut storage = Self::with_memtable_budget(budget, max_active_bytes)?;
+        storage.backend.attach_files(files);
+        storage.backend.command_generation_mode = true;
+        Ok((storage, metadata))
     }
 
     pub fn discard_tables(&self) {
@@ -2963,6 +2998,14 @@ impl<B: MvccBackend> MvccStorage for MvccEngine<B> {
 
     fn table_bytes(&self) -> u64 {
         self.backend.table_bytes()
+    }
+
+    fn checkpoint_tables(
+        &mut self,
+        target: &Path,
+        minimum_index: u64,
+    ) -> Result<Option<TableCheckpoint>> {
+        self.backend.checkpoint_tables(target, minimum_index)
     }
 
     fn memtable_pressure(&self) -> Option<MemtablePressure> {
@@ -4759,6 +4802,21 @@ impl MvccBackend for MemtableMvccBackend {
 
     fn table_bytes(&self) -> u64 {
         self.tables.iter().map(|table| table.bytes).sum()
+    }
+
+    fn checkpoint_tables(
+        &mut self,
+        target: &Path,
+        minimum_index: u64,
+    ) -> Result<Option<TableCheckpoint>> {
+        let checkpoint = match &self.files {
+            Some(files) => files.checkpoint(target, minimum_index)?,
+            None => None,
+        };
+        if checkpoint.is_none() && self.immutable_memtables.is_empty() {
+            self.freeze_active_memtable()?;
+        }
+        Ok(checkpoint)
     }
 
     fn memtable_pressure(&self) -> Option<MemtablePressure> {

@@ -703,6 +703,17 @@ impl<S: MvccStorage> TabletStateMachine<S> {
         Ok(recovered)
     }
 
+    pub fn checkpoint_tables(
+        &mut self,
+        target: &std::path::Path,
+        minimum_index: u64,
+    ) -> ragnordb_common::Result<Option<ragnordb_storage::lsm::TableCheckpoint>> {
+        self.backend
+            .tablet
+            .storage
+            .checkpoint_tables(target, minimum_index)
+    }
+
     pub fn poll_flushed(&mut self) -> ragnordb_common::Result<()> {
         self.backend.tablet.storage.poll_flushed()
     }

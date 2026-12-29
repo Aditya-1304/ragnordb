@@ -309,7 +309,15 @@ impl TabletSnapshotTransfer {
         work: &SnapshotWorkController,
         max_chunk_bytes: u64,
     ) -> Result<TabletSnapshotSender, TabletSnapshotIntegrationError> {
-        TabletSnapshotSender::new(work, self.image, max_chunk_bytes)
+        self.into_admitted_sender(work.acquire(SnapshotWorkKind::Send)?, max_chunk_bytes)
+    }
+
+    pub fn into_admitted_sender(
+        self,
+        permit: SnapshotWorkPermit,
+        max_chunk_bytes: u64,
+    ) -> Result<TabletSnapshotSender, TabletSnapshotIntegrationError> {
+        TabletSnapshotSender::new(permit, self.image, max_chunk_bytes)
     }
 
     /// convert only an already verified local image into the core Raft value
@@ -338,8 +346,8 @@ pub struct TabletSnapshotSender {
 }
 
 impl TabletSnapshotSender {
-    pub fn new(
-        work: &SnapshotWorkController,
+    fn new(
+        permit: SnapshotWorkPermit,
         image: TabletSnapshotImage,
         max_chunk_bytes: u64,
     ) -> Result<Self, TabletSnapshotIntegrationError> {
@@ -349,7 +357,6 @@ impl TabletSnapshotSender {
             return Err(SnapshotWorkError::ZeroChunkSize.into());
         }
 
-        let permit = work.acquire(SnapshotWorkKind::Send)?;
         permit.set_total_bytes(image.data.len() as u64);
 
         Ok(Self {

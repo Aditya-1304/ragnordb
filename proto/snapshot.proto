@@ -96,4 +96,10 @@ message TabletSnapshotPayload {
     repeated DefaultValueEntry default_values = 4;
     repeated LockEntry locks = 5;
     repeated WriteEntry writes = 6;
+    repeated TableFile tables = 7;
+}
+
+message TableFile {
+    uint64 id = 1;
+    uint64 bytes = 2;
 }

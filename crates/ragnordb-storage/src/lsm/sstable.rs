@@ -265,6 +265,13 @@ impl TableWriter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCheckpoint {
+    pub applied_index: u64,
+    pub applied_term: u64,
+    pub tables: Vec<(u64, u64)>,
+}
+
 pub(crate) struct Table {
     id: u64,
     path: PathBuf,
@@ -945,9 +952,48 @@ impl TableStore {
         };
         Ok(Some((self.files(identity, state), metadata)))
     }
+
+    pub(crate) fn adopt(
+        self: &Arc<Self>,
+        identity: TabletStorageIdentity,
+        checkpoint: &TableCheckpoint,
+        source: &Path,
+    ) -> Result<(TabletFilesOwner, CommandGenerationMetadata)> {
+        let frontier = RecoveryFrontier::ReplicatedTablet {
+            raft_group_id: identity.raft_group_id,
+            replica_id: identity.replica_id,
+            applied_index: checkpoint.applied_index,
+            applied_term: checkpoint.applied_term,
+        };
+        let owner = self.files(
+            identity,
+            FilesState {
+                frontier: Some(frontier),
+                ..FilesState::default()
+            },
+        );
+        let directory = &owner.0.directory;
+        fs::create_dir_all(directory).map_err(storage)?;
+        for (id, bytes) in &checkpoint.tables {
+            let adopted = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let path = table_path(directory, adopted);
+            fs::hard_link(table_path(source, *id), &path).map_err(storage)?;
+            let table = Table::open(path.clone(), adopted).inspect_err(|_| {
+                let _ = fs::remove_file(&path);
+            })?;
+            let complete = table.bytes == *bytes;
+            lock(&owner.0.state).tables.push(Arc::new(table));
+            if !complete {
+                return Err(corrupt("checkpoint table has another length"));
+            }
+        }
+        sync_dir(directory).map_err(storage)?;
+        let metadata = load_metadata(&lock(&owner.0.state).tables, identity, frontier)?;
+        Ok((owner, metadata))
+    }
 }
 
-fn table_path(directory: &Path, id: u64) -> PathBuf {
+pub fn table_path(directory: &Path, id: u64) -> PathBuf {
     directory.join(format!("{id:016x}.sst"))
 }
 
@@ -1185,6 +1231,41 @@ impl TabletFilesOwner {
         state.frontier = generation.frontier;
         state.version += 1;
         Ok(())
+    }
+
+    pub(crate) fn checkpoint(
+        &self,
+        target: &Path,
+        minimum_index: u64,
+    ) -> Result<Option<TableCheckpoint>> {
+        let _publication = lock(&self.0.publication);
+        let (tables, frontier) = {
+            let state = lock(&self.0.state);
+            if !state.published || state.closed {
+                return Ok(None);
+            }
+            (state.tables.clone(), state.frontier)
+        };
+        let Some(RecoveryFrontier::ReplicatedTablet {
+            applied_index,
+            applied_term,
+            ..
+        }) = frontier
+        else {
+            return Ok(None);
+        };
+        if applied_index < minimum_index {
+            return Ok(None);
+        }
+        fs::create_dir(target).map_err(storage)?;
+        for table in &tables {
+            fs::hard_link(&table.path, table_path(target, table.id)).map_err(storage)?;
+        }
+        Ok(Some(TableCheckpoint {
+            applied_index,
+            applied_term,
+            tables: tables.iter().map(|table| (table.id, table.bytes)).collect(),
+        }))
     }
 
     pub(crate) fn update_since(&self, version: u64) -> Option<FilesUpdate> {

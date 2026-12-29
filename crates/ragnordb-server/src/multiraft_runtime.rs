@@ -19,12 +19,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use raft::types::Snapshot;
 use ragnordb_catalog::{Catalog, MetadataApplyOutcome, MetadataState};
 use ragnordb_common::{
     Error, Result,
     ids::{
         ClientRequestId, CommandKind, LogicalCommandId, NodeId, RaftGroupId, ReplicaId, RequestId,
-        Timestamp,
+        TabletId, Timestamp,
     },
     metadata_codec::{
         CreateTableRequest, DesiredReplica, DesiredReplicaPlacement, DesiredReplicaRole,
@@ -45,7 +46,8 @@ use ragnordb_multiraft::{
         MetadataReconcileAction, MetadataReconcileActionKind, MetadataRuntimeHandle,
         bootstrap_metadata_group, recover_metadata_group,
     },
-    snapshot::SnapshotWorkController,
+    runtime::SnapshotCourier,
+    snapshot::{SnapshotWorkController, TabletSnapshotTransfer},
     storage::{
         codec::RaftReplicaIdentity,
         persistence::{NodeRaftWal, NodeRaftWalHandle, RaftWal},
@@ -55,8 +57,10 @@ use ragnordb_multiraft::{
 };
 
 use ragnordb_exec::{MetadataTableCreator, MetadataTableTopology, SharedMetadataTableCreator};
-use ragnordb_tablet::snapshot::FileTabletSnapshotStore;
-use ragnordb_tablet::snapshot::TabletSnapshotInstallTarget;
+use ragnordb_tablet::snapshot::{
+    AppliedTabletFrontier, FileTabletSnapshotStore, TabletSnapshotConfState, TabletSnapshotImage,
+    TabletSnapshotInstallTarget, TabletSnapshotMetadata, TabletSnapshotMetadataInput,
+};
 use ragnordb_txn::TimestampAllocator;
 
 use wal::{io::directory::FsSegmentDirectory, wal::WalHandle};
@@ -84,7 +88,7 @@ use crate::{
         MetadataRpcClient, ReplicaJoinAdmission, ReplicaJoinAdmissionResult, ReplicaJoinRpcClient,
         RpcState, SharedTabletHandleRegistry, TabletRpcClient, spawn_dispatcher,
     },
-    snapshot_transport::{NodeSnapshotEndpoint, NodeSnapshotTransport},
+    snapshot_transport::{GroupSnapshotEndpoint, NodeSnapshotEndpoint, NodeSnapshotTransport},
 };
 
 type LocalWal = WalHandle<FsSegmentDirectory, ()>;
@@ -2462,6 +2466,79 @@ fn metadata_tablet_bootstrap(
     .map_err(|source| Error::Configuration(source.to_string()))
 }
 
+struct MetadataSnapshotCourier {
+    endpoint: GroupSnapshotEndpoint,
+    cluster_id: String,
+    replica_to_node: BTreeMap<ReplicaId, NodeId>,
+}
+
+impl MetadataSnapshotCourier {
+    fn try_send(&self, target: ReplicaId, snapshot: &Snapshot<Vec<u8>>) -> Result<()> {
+        let failed = |reason: String| Error::TabletUnavailable { reason };
+        let node = *self
+            .replica_to_node
+            .get(&target)
+            .ok_or_else(|| failed(format!("metadata replica {} has no node", target.0)))?;
+        let ids = |replicas: &BTreeSet<raft::types::NodeId>| {
+            replicas
+                .iter()
+                .map(|replica| ReplicaId(replica.get()))
+                .collect::<Vec<_>>()
+        };
+        let conf_state = TabletSnapshotConfState::new(
+            snapshot.conf_state.version,
+            ids(&snapshot.conf_state.voters),
+            ids(&snapshot.conf_state.learners),
+            ids(&snapshot.conf_state.outgoing_voters),
+        )
+        .map_err(|error| failed(error.to_string()))?;
+        let metadata = TabletSnapshotMetadata::for_payload(
+            TabletSnapshotMetadataInput {
+                cluster_id: self.cluster_id.clone(),
+                raft_group_id: METADATA_RAFT_GROUP_ID,
+                replica_id: target,
+                tablet_id: TabletId(u64::MAX),
+                tablet_epoch: 1,
+                snapshot_id: snapshot.snapshot_id,
+                applied_frontier: AppliedTabletFrontier::new(
+                    snapshot.last_included_index,
+                    snapshot.last_included_term,
+                ),
+                conf_state,
+            },
+            &snapshot.data,
+        )
+        .map_err(|error| failed(error.to_string()))?;
+        let image = TabletSnapshotImage::new(metadata, snapshot.data.clone())
+            .map_err(|error| failed(error.to_string()))?;
+        self.endpoint
+            .send(node, target, image)
+            .map_err(|error| failed(error.to_string()))
+    }
+}
+
+impl SnapshotCourier for MetadataSnapshotCourier {
+    fn send(&self, target: raft::types::NodeId, snapshot: &Snapshot<Vec<u8>>) {
+        if let Err(error) = self.try_send(ReplicaId(target.get()), snapshot) {
+            tracing::warn!(%error, "metadata snapshot could not be sent");
+        }
+    }
+
+    fn receive(&mut self) -> Option<Snapshot<Vec<u8>>> {
+        let received = self.endpoint.inbound.try_recv().ok()?;
+        if received.metadata.cluster_id != self.cluster_id {
+            return None;
+        }
+        received
+            .session
+            .finish()
+            .and_then(TabletSnapshotTransfer::from_image)
+            .map(TabletSnapshotTransfer::into_core_snapshot)
+            .map_err(|error| tracing::warn!(%error, "metadata snapshot was rejected"))
+            .ok()
+    }
+}
+
 /// Client-side proposal boundary for metadata-owned control-plane operations.
 ///
 /// The SQL executor never allocates a table identity and never writes through
@@ -3548,6 +3625,17 @@ impl MultiRaftRuntime {
             config.data_dir.join("replica-join-registry.json"),
             &cluster_id,
         )?;
+        for identity in recovered.incomplete_replicas() {
+            let record = registry.record(LocalReplicaKey {
+                raft_group_id: identity.raft_group_id,
+                replica_id: identity.replica_id,
+            })?;
+            if !record.is_some_and(|record| record.lifecycle == ReplicaLifecycle::Tombstoned) {
+                return Err(Error::RecoveryFailed {
+                    reason: format!("the retained WAL cannot reconstruct replica {identity:?}"),
+                });
+            }
+        }
         registry.validate_recovered_lifetimes(recovered.replicas().map(|(identity, _)| {
             LocalReplicaKey {
                 raft_group_id: identity.raft_group_id,
@@ -3664,6 +3752,20 @@ impl MultiRaftRuntime {
 
         let metadata_snapshot_root = config.data_dir.join("metadata-raft-snapshots");
 
+        let metadata_courier = Box::new(MetadataSnapshotCourier {
+            endpoint: snapshot_transport
+                .register_group(
+                    METADATA_RAFT_GROUP_ID,
+                    metadata_replica_id,
+                    snapshot_store.clone(),
+                )
+                .map_err(|source| {
+                    Error::Configuration(format!("register metadata snapshot route: {source}"))
+                })?,
+            cluster_id: cluster_id.clone(),
+            replica_to_node: metadata_bootstrap.replica_to_node.clone(),
+        });
+
         let (metadata_group, metadata_handle) = match recovered.replica(metadata_identity) {
             Some(recovered_replica) => recover_metadata_group(
                 &metadata_bootstrap,
@@ -3674,6 +3776,7 @@ impl MultiRaftRuntime {
                 metadata_snapshot_root,
                 METADATA_ELECTION_TIMEOUT_TICKS,
                 METADATA_HEARTBEAT_INTERVAL_TICKS,
+                Some(metadata_courier),
             )
             .map_err(|source| Error::RecoveryFailed {
                 reason: format!("recover metadata Raft group: {source}"),
@@ -3686,6 +3789,7 @@ impl MultiRaftRuntime {
                 metadata_snapshot_root,
                 METADATA_ELECTION_TIMEOUT_TICKS,
                 METADATA_HEARTBEAT_INTERVAL_TICKS,
+                Some(metadata_courier),
             )
             .map_err(|source| Error::RecoveryFailed {
                 reason: format!("bootstrap metadata Raft group: {source}"),

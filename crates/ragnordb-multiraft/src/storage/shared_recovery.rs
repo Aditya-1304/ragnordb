@@ -56,12 +56,19 @@ pub fn recover_shared_storage_from_state<S: RaftWalRecoverySource>(
     database_replay_from_lsn: Lsn,
     initial_configurations: &BTreeMap<RaftReplicaIdentity, ConfState>,
 ) -> Result<RecoveredNodeStorage, SharedStorageRecoveryError> {
-    let mut raft = RecoveredRaftStorage::default();
+    let mut raft = None;
 
     while let Some(record) = source
         .next_record()
         .map_err(RaftStorageRecoveryError::from)?
     {
+        let raft = raft.get_or_insert_with(|| {
+            if record.lsn == Lsn::ZERO {
+                RecoveredRaftStorage::default()
+            } else {
+                RecoveredRaftStorage::after_pruned_prefix()
+            }
+        });
         if record.lsn >= database_replay_from_lsn
             && let Some(database_record) =
                 decode_recovery_record(record.lsn, record.record_type, &record.payload)?
@@ -72,6 +79,7 @@ pub fn recover_shared_storage_from_state<S: RaftWalRecoverySource>(
         raft.observe_record(record)?;
     }
 
+    let mut raft = raft.unwrap_or_default();
     raft.finish_configurations(initial_configurations)?;
 
     Ok(RecoveredNodeStorage { database, raft })

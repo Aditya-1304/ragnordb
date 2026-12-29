@@ -24,4 +24,4 @@ pub use memory::{
     DEFAULT_TABLET_IMMUTABLE_SOFT_BYTES, DEFAULT_TABLET_IMMUTABLE_SOFT_COUNT, MemoryClass,
     MemoryReservation, MemtablePressure, NodeMemtableBudget,
 };
-pub use sstable::TableStore;
+pub use sstable::{TableCheckpoint, TableStore, table_path};

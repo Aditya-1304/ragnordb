@@ -36,7 +36,7 @@ use crate::{
     host::{HostedRaftGroup, ReadyLoopHostedGroup},
     runtime::{
         AppliedRaftFrontier, FileRaftSnapshotStore, RaftReadyLoop, RaftReadyStateMachine,
-        RaftSnapshotStore, ReadyLoopError,
+        RaftSnapshotStore, ReadyLoopError, SnapshotCourier,
     },
     storage::{
         adapter::RaftStorageAdapters,
@@ -317,6 +317,10 @@ impl RaftReadyStateMachine for HostedMetadataStateMachine {
 
         Ok(())
     }
+
+    fn encode_snapshot(&self) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.inner.encode_snapshot().map(Some)
+    }
 }
 
 /// Construct a genuinely new metadata replica from an already durable
@@ -332,6 +336,7 @@ pub fn bootstrap_metadata_group<W>(
     snapshot_root: PathBuf,
     election_timeout: u64,
     heartbeat_interval: u64,
+    courier: Option<Box<dyn SnapshotCourier>>,
 ) -> Result<(Box<dyn HostedRaftGroup>, MetadataRuntimeHandle), MetadataReplicaStartupError>
 where
     W: RaftWal + Send + 'static,
@@ -377,7 +382,8 @@ where
     // step, or proposal. Because the group is not driven until after
     // MultiRaftHost::activate(), initial Ready durability remains ordered behind
     // complete local replica registration.
-    let group = ReadyLoopHostedGroup::new(ready_loop, state_machine, snapshot_store);
+    let group = ReadyLoopHostedGroup::new(ready_loop, state_machine, snapshot_store)
+        .with_snapshot_courier(courier);
 
     Ok((Box::new(group), runtime))
 }
@@ -398,6 +404,7 @@ pub fn recover_metadata_group<W>(
     snapshot_root: PathBuf,
     election_timeout: u64,
     heartbeat_interval: u64,
+    courier: Option<Box<dyn SnapshotCourier>>,
 ) -> Result<(Box<dyn HostedRaftGroup>, MetadataRuntimeHandle), MetadataReplicaStartupError>
 where
     W: RaftWal + Send + 'static,
@@ -426,6 +433,8 @@ where
 
     let mut applied_index = 0_u64;
 
+    let mut core_snapshot = None;
+
     if let Some(pointer) = recovered.snapshot() {
         let snapshot = snapshot_store
             .load_verified(pointer)
@@ -439,6 +448,8 @@ where
             snapshot.last_included_index,
             snapshot.last_included_term,
         ));
+
+        core_snapshot = Some((pointer, snapshot));
     } else if recovered.progress().truncated_through_index != 0 {
         return Err(
             MetadataReplicaStartupError::MissingSnapshotForCompactedLog {
@@ -510,6 +521,10 @@ where
 
     let mut ready_loop = RaftReadyLoop::new(raft, persistence);
 
+    if let Some((pointer, snapshot)) = core_snapshot {
+        ready_loop.restore_persisted_snapshot(pointer, snapshot)?;
+    }
+
     if let Some(frontier) = applied_frontier {
         ready_loop.advance_applied_frontier(frontier)?;
     }
@@ -518,7 +533,8 @@ where
 
     let state_machine = HostedMetadataStateMachine::new(state_machine, runtime.clone());
 
-    let group = ReadyLoopHostedGroup::new(ready_loop, state_machine, snapshot_store);
+    let group = ReadyLoopHostedGroup::new(ready_loop, state_machine, snapshot_store)
+        .with_snapshot_courier(courier);
 
     Ok((Box::new(group), runtime))
 }

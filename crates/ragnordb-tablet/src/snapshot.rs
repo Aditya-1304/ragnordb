@@ -11,7 +11,7 @@ use crate::{
 };
 
 use ragnordb_storage::{
-    lsm::{NodeMemtableBudget, RecoveryFrontier, TabletStorageIdentity},
+    lsm::{NodeMemtableBudget, RecoveryFrontier, TableCheckpoint, TabletStorageIdentity},
     mvcc::{InMemoryMvcc, MemtableMvcc, MvccReadGeneration, MvccStorage},
 };
 
@@ -46,6 +46,7 @@ const TEMP_FILE_PREFIX: &str = ".ragnordb-tablet-snapshot-tmp-";
 
 /// current payload format for a tablet state image
 pub const TABLET_SNAPSHOT_PAYLOAD_VERSION: u32 = 1;
+pub const TABLE_SNAPSHOT_PAYLOAD_VERSION: u32 = 2;
 
 /// the exact Raft boundary through which the tablet state machine has applied
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +178,7 @@ pub fn generate_local_snapshot_with_removal_proof<S: MvccStorage>(
         default_values,
         locks,
         writes,
+        tables: Vec::new(),
     }
     .encode_to_vec();
 
@@ -196,6 +198,51 @@ pub fn generate_local_snapshot_with_removal_proof<S: MvccStorage>(
     metadata.last_removed_replica = last_removed_replica;
     metadata.validate()?;
 
+    TabletSnapshotImage::new(metadata, payload).map_err(TabletSnapshotGenerationError::Metadata)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_table_snapshot<S: MvccStorage>(
+    state_machine: &TabletStateMachine<S>,
+    cluster_id: impl Into<String>,
+    replica_id: ReplicaId,
+    snapshot_id: u64,
+    conf_state: TabletSnapshotConfState,
+    checkpoint: &TableCheckpoint,
+    last_removed_replica: Option<(ReplicaId, u64, u64, u64)>,
+) -> Result<TabletSnapshotImage, TabletSnapshotGenerationError> {
+    let payload = snapshot_proto::TabletSnapshotPayload {
+        format_version: TABLE_SNAPSHOT_PAYLOAD_VERSION,
+        table_id: Some(state_machine.tablet().table_id().to_proto()),
+        tables: checkpoint
+            .tables
+            .iter()
+            .map(|(id, bytes)| snapshot_proto::TableFile {
+                id: *id,
+                bytes: *bytes,
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mut metadata = TabletSnapshotMetadata::for_payload(
+        TabletSnapshotMetadataInput {
+            cluster_id: cluster_id.into(),
+            raft_group_id: state_machine.raft_group_id(),
+            replica_id,
+            tablet_id: state_machine.tablet().id(),
+            tablet_epoch: state_machine.epoch(),
+            snapshot_id,
+            applied_frontier: AppliedTabletFrontier::new(
+                checkpoint.applied_index,
+                checkpoint.applied_term,
+            ),
+            conf_state,
+        },
+        &payload,
+    )?;
+    metadata.last_removed_replica = last_removed_replica;
+    metadata.validate()?;
     TabletSnapshotImage::new(metadata, payload).map_err(TabletSnapshotGenerationError::Metadata)
 }
 
@@ -648,6 +695,36 @@ impl TabletSnapshotImage {
 
         Ok(Self { metadata, data })
     }
+
+    pub fn tables(&self) -> Result<Vec<(u64, u64)>, TabletSnapshotInstallError> {
+        let payload = snapshot_proto::TabletSnapshotPayload::decode(self.data.as_slice())
+            .map_err(|error| TabletSnapshotInstallError::PayloadDecode(error.to_string()))?;
+        if payload.format_version != TABLE_SNAPSHOT_PAYLOAD_VERSION {
+            return Err(TabletSnapshotInstallError::UnsupportedPayloadVersion(
+                payload.format_version,
+            ));
+        }
+        Ok(payload
+            .tables
+            .iter()
+            .map(|table| (table.id, table.bytes))
+            .collect())
+    }
+}
+
+#[derive(Debug)]
+pub struct StagedTables(PathBuf);
+
+impl StagedTables {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagedTables {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Durable pointer to one atomically published tablet snapshot file.
@@ -697,8 +774,12 @@ impl FileTabletSnapshotStore {
                     || file_name.starts_with(".incoming-tablet-snapshot."))
                     && file_name.ends_with(".tmp"));
 
-            if managed_temporary_file && entry.file_type().map_err(io_error)?.is_file() {
-                fs::remove_file(entry.path()).map_err(io_error)?;
+            if managed_temporary_file {
+                if entry.file_type().map_err(io_error)?.is_dir() {
+                    fs::remove_dir_all(entry.path()).map_err(io_error)?;
+                } else {
+                    fs::remove_file(entry.path()).map_err(io_error)?;
+                }
                 removed_temporary_file = true;
             }
         }
@@ -719,6 +800,30 @@ impl FileTabletSnapshotStore {
 
     pub fn max_file_bytes(&self) -> u64 {
         self.max_file_bytes
+    }
+
+    pub fn tables_path(&self, metadata: &TabletSnapshotMetadata) -> PathBuf {
+        self.root
+            .join(Self::file_name(metadata))
+            .with_extension("tables")
+    }
+
+    pub fn stage_tables(&self) -> StagedTables {
+        StagedTables(self.temporary_path("tables"))
+    }
+
+    pub fn publish_tables(
+        &self,
+        staged: StagedTables,
+        metadata: &TabletSnapshotMetadata,
+    ) -> io::Result<()> {
+        let path = self.tables_path(metadata);
+        if path.exists() {
+            return Ok(());
+        }
+        File::open(&staged.0)?.sync_all()?;
+        fs::rename(&staged.0, path)?;
+        File::open(&self.root)?.sync_all()
     }
 
     /// Durably reserve the next monotonic snapshot identity for one replica
@@ -1039,20 +1144,23 @@ impl FileTabletSnapshotStore {
         let mut removed = 0;
         for entry in fs::read_dir(&self.root).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
-            if !entry.file_type().map_err(io_error)?.is_file() {
-                continue;
-            }
+            let is_directory = entry.file_type().map_err(io_error)?.is_dir();
+            let suffix = if is_directory { ".tables" } else { ".snapshot" };
             let file_name = entry.file_name();
             let file_name = file_name.to_string_lossy();
             let Some(snapshot_id) = file_name
                 .strip_prefix(&prefix)
-                .and_then(|value| value.strip_suffix(".snapshot"))
+                .and_then(|value| value.strip_suffix(suffix))
                 .and_then(|value| value.parse::<u64>().ok())
             else {
                 continue;
             };
             if snapshot_id < current.metadata.snapshot_id {
-                fs::remove_file(entry.path()).map_err(io_error)?;
+                if is_directory {
+                    fs::remove_dir_all(entry.path()).map_err(io_error)?;
+                } else {
+                    fs::remove_file(entry.path()).map_err(io_error)?;
+                }
                 removed += 1;
             }
         }
@@ -1093,11 +1201,15 @@ impl FileTabletSnapshotStore {
         let mut removed = 0;
         for entry in fs::read_dir(&self.root).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
-            if !entry.file_type().map_err(io_error)?.is_file() {
-                continue;
-            }
             let file_name = entry.file_name();
             let file_name = file_name.to_string_lossy();
+            if entry.file_type().map_err(io_error)?.is_dir() {
+                if file_name.starts_with(&prefix) && file_name.ends_with(".tables") {
+                    fs::remove_dir_all(entry.path()).map_err(io_error)?;
+                    removed += 1;
+                }
+                continue;
+            }
             let is_snapshot = file_name
                 .strip_prefix(&prefix)
                 .and_then(|value| value.strip_suffix(".snapshot"))
@@ -1450,7 +1562,14 @@ pub fn prepare_incoming_snapshot_with_memtable_budget(
     max_active_bytes: usize,
 ) -> Result<PreparedTabletSnapshotInstall<MemtableMvcc>, TabletSnapshotInstallError> {
     prepare_incoming_snapshot_inner(store, receiver, target, move |image, target| {
-        restore_verified_snapshot_with_memtable_budget(image, target, budget, max_active_bytes)
+        restore_stored_snapshot(
+            store,
+            image,
+            target,
+            target.replica_id,
+            budget,
+            max_active_bytes,
+        )
     })
 }
 
@@ -1574,6 +1693,56 @@ pub fn restore_verified_snapshot_for_replica_with_memtable_budget(
                 .map_err(|error| TabletSnapshotInstallError::MvccRestore(error.to_string()))
         },
     )
+}
+
+pub fn restore_stored_snapshot(
+    store: &FileTabletSnapshotStore,
+    image: &TabletSnapshotImage,
+    target: &TabletSnapshotInstallTarget,
+    local_replica_id: ReplicaId,
+    budget: NodeMemtableBudget,
+    max_active_bytes: usize,
+) -> Result<RestoredTabletSnapshot<MemtableMvcc>, TabletSnapshotInstallError> {
+    let source = store.tables_path(&image.metadata);
+    if !source.exists() {
+        return restore_verified_snapshot_for_replica_with_memtable_budget(
+            image,
+            target,
+            local_replica_id,
+            budget,
+            max_active_bytes,
+        );
+    }
+    validate_install_target(&image.metadata, target)?;
+    let frontier = AppliedTabletFrontier::new(
+        image.metadata.last_included_index,
+        image.metadata.last_included_term,
+    );
+    let (storage, metadata) = MemtableMvcc::open_checkpoint(
+        budget,
+        max_active_bytes,
+        TabletStorageIdentity {
+            tablet_id: target.tablet_id,
+            table_id: target.table_id,
+            raft_group_id: target.raft_group_id,
+            replica_id: local_replica_id,
+        },
+        &TableCheckpoint {
+            applied_index: frontier.index,
+            applied_term: frontier.term,
+            tables: image.tables()?,
+        },
+        &source,
+    )
+    .map_err(|error| TabletSnapshotInstallError::MvccRestore(error.to_string()))?;
+    let tablet = Tablet::with_storage(target.tablet_id, target.table_id, storage)
+        .map_err(|error| TabletSnapshotInstallError::TabletRestore(error.to_string()))?;
+    let state_machine = TabletStateMachine::recover(tablet, target.tablet_epoch, metadata)
+        .map_err(|error| TabletSnapshotInstallError::StateMachineRestore(error.to_string()))?;
+    Ok(RestoredTabletSnapshot {
+        state_machine,
+        frontier,
+    })
 }
 
 fn restore_verified_snapshot_for_replica_inner<S, F>(
