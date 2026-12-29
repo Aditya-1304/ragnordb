@@ -51,7 +51,8 @@ use raft::{
 use crate::storage::{
     codec::{RAFT_SNAPSHOT_POINTER_RECORD_VERSION, RaftReplicaIdentity, RaftSnapshotPointerRecord},
     persistence::{
-        RaftPersistedBatch, RaftPersistenceBatch, RaftPersistenceError, RaftWal, RaftWalStorage,
+        RELOCATION_LAG_BYTES, RaftPersistedBatch, RaftPersistenceBatch, RaftPersistenceError,
+        RaftWal, RaftWalStorage,
     },
 };
 use wal::{error::BatchAppendFailure, types::RecordType, wal::BatchAppendResult};
@@ -287,6 +288,16 @@ pub trait RaftSnapshotStore {
         &mut self,
         pointer: &RaftSnapshotPointerRecord,
     ) -> Result<Snapshot<Vec<u8>>, Self::Error>;
+
+    fn prune_older(&mut self, _pointer: &RaftSnapshotPointerRecord) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+pub trait SnapshotCourier: Send {
+    fn send(&self, target: raft::types::NodeId, snapshot: &Snapshot<Vec<u8>>);
+
+    fn receive(&mut self) -> Option<Snapshot<Vec<u8>>>;
 }
 
 /// application state-machine boundary for ordered committed-entry execution
@@ -296,6 +307,10 @@ pub trait RaftReadyStateMachine {
     fn restore_snapshot(&mut self, snapshot: &Snapshot<Vec<u8>>) -> Result<(), Self::Error>;
 
     fn apply(&mut self, index: LogIndex, command: &[u8]) -> Result<(), Self::Error>;
+
+    fn encode_snapshot(&self) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(None)
+    }
 }
 
 /// failure while restoring or applying one already durable Ready generation
@@ -451,6 +466,26 @@ impl RaftSnapshotStore for FileRaftSnapshotStore {
 
         self.load_verified(&pointer)?;
         Ok(pointer)
+    }
+
+    fn prune_older(&mut self, pointer: &RaftSnapshotPointerRecord) -> Result<(), Self::Error> {
+        let group = format!(
+            "raft-{}-{}-",
+            pointer.identity.raft_group_id.0, pointer.identity.replica_id.0
+        );
+        for file in fs::read_dir(&self.root)? {
+            let file = file?;
+            let older = file
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&group)?.strip_suffix(".snapshot"))
+                .and_then(|id| id.parse::<u64>().ok())
+                .is_some_and(|id| id < pointer.snapshot_id);
+            if older {
+                fs::remove_file(file.path())?;
+            }
+        }
+        Ok(())
     }
 
     fn load_verified(
@@ -727,6 +762,126 @@ where
 
     pub(crate) fn has_pending_apply(&self) -> bool {
         !self.pending_apply.is_empty()
+    }
+
+    pub fn reclaim_wal(&mut self) -> Result<(), ReadyLoopError> {
+        self.ensure_active()?;
+        if self.has_pending_work() || !self.persistence.reclaim_due() {
+            return Ok(());
+        }
+        if let Err(error) = self.persistence.relocate_if_lagging() {
+            return Err(self.persistence_failure(error));
+        }
+        self.persistence
+            .publish_retention()
+            .map(|_| ())
+            .map_err(|error| {
+                self.state = RuntimeState::RecoveryRequired;
+                ReadyLoopError::Retention(error)
+            })
+    }
+
+    fn persistence_failure(&mut self, error: RaftPersistenceError) -> ReadyLoopError {
+        match error {
+            RaftPersistenceError::OutcomeUnknown { .. }
+            | RaftPersistenceError::RecoveryRequired
+            | RaftPersistenceError::NotStaged {
+                recovery_required: true,
+                ..
+            }
+            | RaftPersistenceError::PostSyncInvariant(_)
+            | RaftPersistenceError::InternalInvariant(_) => {
+                self.state = RuntimeState::RecoveryRequired;
+                ReadyLoopError::RecoveryRequired
+            }
+            error @ RaftPersistenceError::NotStaged { .. } => {
+                ReadyLoopError::RetryablePersistence(error)
+            }
+            error => {
+                self.quarantine();
+                ReadyLoopError::PersistenceRejected(error)
+            }
+        }
+    }
+
+    pub(crate) fn compact_log<SM, SF>(
+        &mut self,
+        state_machine: &SM,
+        snapshot_store: &mut SF,
+        interval: u64,
+    ) -> Result<(), ReadyApplyError>
+    where
+        SM: RaftReadyStateMachine,
+        SF: RaftSnapshotStore,
+    {
+        if self.has_pending_work() {
+            return Ok(());
+        }
+        let Some(frontier) = self.applied_frontier else {
+            return Ok(());
+        };
+        let retained = frontier.index
+            - self
+                .persistence
+                .snapshot()
+                .map_or(0, |pointer| pointer.last_included_index);
+        let peers_caught_up = self
+            .raft
+            .conf_state()
+            .voters
+            .iter()
+            .filter_map(|peer| self.raft.progress(*peer))
+            .all(|progress| progress.match_index >= frontier.index);
+        let required = if peers_caught_up {
+            interval
+        } else {
+            interval * 4
+        };
+        if retained == 0
+            || (retained < required
+                && !(self.persistence.reclaim_due()
+                    && self.persistence.retention_lag() >= RELOCATION_LAG_BYTES))
+        {
+            return Ok(());
+        }
+        let Some(data) = state_machine
+            .encode_snapshot()
+            .map_err(|error| ReadyApplyError::SnapshotStore(error.to_string()))?
+        else {
+            return Ok(());
+        };
+        let snapshot = Snapshot {
+            snapshot_id: frontier.index,
+            last_included_index: frontier.index,
+            last_included_term: frontier.term,
+            conf_state: self.raft.conf_state().clone(),
+            last_removed_replica: None,
+            size_bytes: data.len() as u64,
+            checksum: *blake3::hash(&data).as_bytes(),
+            data,
+        };
+        let identity = self.persistence.log_view().identity();
+        let pointer = snapshot_store
+            .publish(identity, &snapshot)
+            .map_err(|error| ReadyApplyError::SnapshotStore(error.to_string()))?;
+        let mut hard_state = self.raft.hard_state();
+        hard_state.commit = hard_state.commit.max(frontier.index);
+        self.persist_external_snapshot_boundary(pointer.clone(), hard_state)?;
+        self.restore_persisted_snapshot(&pointer, snapshot)?;
+        snapshot_store
+            .prune_older(&pointer)
+            .map_err(|error| ReadyApplyError::SnapshotStore(error.to_string()))
+    }
+
+    pub(crate) fn offer_snapshot(
+        &mut self,
+        snapshot: Snapshot<Vec<u8>>,
+    ) -> Result<(), ReadyLoopError> {
+        self.ensure_active()?;
+        match self.raft.complete_snapshot_install(snapshot) {
+            Err(SnapshotInstallError::RecoveryRequired) => Err(ReadyLoopError::RecoveryRequired),
+            _ => Ok(()),
+        }
     }
 
     /// Release storage retention through the group lifecycle owner.
@@ -1362,27 +1517,7 @@ where
 
         let persisted = match self.persistence.persist(batch) {
             Ok(persisted) => persisted,
-            Err(RaftPersistenceError::OutcomeUnknown { .. })
-            | Err(RaftPersistenceError::RecoveryRequired)
-            | Err(RaftPersistenceError::NotStaged {
-                recovery_required: true,
-                ..
-            })
-            | Err(RaftPersistenceError::PostSyncInvariant(_))
-            | Err(RaftPersistenceError::InternalInvariant(_)) => {
-                self.state = RuntimeState::RecoveryRequired;
-                return Err(ReadyLoopError::RecoveryRequired);
-            }
-            Err(
-                error @ RaftPersistenceError::NotStaged {
-                    recovery_required: false,
-                    ..
-                },
-            ) => return Err(ReadyLoopError::RetryablePersistence(error)),
-            Err(error) => {
-                self.quarantine();
-                return Err(ReadyLoopError::PersistenceRejected(error));
-            }
+            Err(error) => return Err(self.persistence_failure(error)),
         };
 
         if persisted.record_count != 2 || persisted.end_lsn.is_none() {
@@ -1428,6 +1563,10 @@ where
         }
 
         self.raft.restore_snapshot(snapshot);
+        let frontier = self
+            .applied_frontier
+            .filter(|applied| applied.index > frontier.index)
+            .unwrap_or(frontier);
         self.raft.advance_applied(frontier.index).map_err(|error| {
             self.quarantine();
             ReadyLoopError::Advance(error)
@@ -1570,6 +1709,7 @@ where
             .advance_applied(frontier.index)
             .map_err(ReadyLoopError::Advance)?;
         self.applied_frontier = Some(frontier);
+        self.proposal_timings = self.proposal_timings.split_off(&(frontier.index + 1));
         Ok(())
     }
 
@@ -1832,7 +1972,14 @@ where
             return Err(ReadyApplyError::Ready(ReadyLoopError::Advance(error)));
         }
 
-        self.applied_frontier = pending.applied_frontier;
+        self.applied_frontier = self
+            .applied_frontier
+            .filter(|applied| {
+                pending
+                    .applied_frontier
+                    .is_none_or(|frontier| applied.index > frontier.index)
+            })
+            .or(pending.applied_frontier);
         let read_states = pending.ready.read_states.clone();
         let apply_dependent_messages = pending.apply_dependent_messages;
         if self.pending_apply.is_empty() {
