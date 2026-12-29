@@ -746,23 +746,14 @@ impl DistributedTransactionCoordinator {
         // metadata lookup fails partway through, the caller retains the old,
         // coherent routing view instead of a partially refreshed transaction.
         let mut refreshed_routes = Vec::with_capacity(participant_plans.len());
-        let mut any_route_changed = false;
         let mut primary_route = None;
         for participant_plan in participant_plans {
             let logical_mutation_id = participant_plan.command_id.logical_mutation_id();
             let route = refresher.refresh_participant_route(logical_mutation_id, previous_route)?;
-            any_route_changed |= route != previous_route;
             if logical_mutation_id.as_key() == self.primary_key() {
                 primary_route = Some(route);
             }
             refreshed_routes.push((logical_mutation_id.as_key().to_vec(), route));
-        }
-
-        if !any_route_changed {
-            return Err(Error::TabletUnavailable {
-                reason: "participant route refresh returned the unchanged route for every key"
-                    .to_string(),
-            });
         }
 
         for (key, route) in refreshed_routes {
@@ -1204,12 +1195,6 @@ impl DistributedTransactionCoordinator {
                             plan.command_id.logical_mutation_id(),
                             plan.route,
                         )?;
-                        if refreshed_route == plan.route {
-                            return Err(Error::TabletUnavailable {
-                                reason: "participant route refresh returned the unchanged route"
-                                    .to_string(),
-                            });
-                        }
                         self.set_participant_route(key.clone(), refreshed_route)?;
                         refreshes += 1;
                     }

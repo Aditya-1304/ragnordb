@@ -320,11 +320,6 @@ impl TransactionStatusLocation {
 
                     let refreshed_route =
                         resolver.resolve_status_route(self.primary_key(), Some(route))?;
-                    if refreshed_route == route {
-                        return Err(Error::TabletUnavailable {
-                            reason: "status route refresh returned the unchanged route".to_string(),
-                        });
-                    }
                     self.route = Some(refreshed_route);
                     refreshes += 1;
                 }

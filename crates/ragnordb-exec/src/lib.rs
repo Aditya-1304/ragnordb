@@ -165,20 +165,30 @@ impl ParticipantRouteRefresher for GatewayParticipantRouteRefresher {
     fn refresh_participant_route(
         &mut self,
         logical_mutation_id: &ragnordb_txn::LogicalMutationId,
-        _previous_route: ParticipantRoute,
+        previous_route: ParticipantRoute,
     ) -> Result<ParticipantRoute> {
-        self.check_active()?;
         let row_key = decode_row_key(logical_mutation_id.as_key())?;
-        let route = self
-            .gateway
-            .lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
-        self.check_active()?;
-        route
-            .validate()
-            .map_err(|error| Error::CorruptData(error.to_string()))?;
-        participant_route(&route)
+        let deadline = Instant::now() + UNCHANGED_ROUTE_WAIT;
+        loop {
+            self.check_active()?;
+            let route = self
+                .gateway
+                .lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
+            self.check_active()?;
+            route
+                .validate()
+                .map_err(|error| Error::CorruptData(error.to_string()))?;
+            let refreshed = participant_route(&route)?;
+            if refreshed != previous_route || Instant::now() >= deadline {
+                return Ok(refreshed);
+            }
+            std::thread::sleep(UNCHANGED_ROUTE_RETRY);
+        }
     }
 }
+
+const UNCHANGED_ROUTE_WAIT: Duration = Duration::from_millis(200);
+const UNCHANGED_ROUTE_RETRY: Duration = Duration::from_millis(10);
 
 impl GatewayTransactionDispatcher {
     fn new(
