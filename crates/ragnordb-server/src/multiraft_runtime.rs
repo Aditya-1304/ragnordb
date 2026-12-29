@@ -3542,6 +3542,7 @@ impl MultiRaftRuntime {
                 reason: format!("bootstrap metadata Raft group: {source}"),
             })?,
         };
+        reactors.set_metadata(metadata_handle.clone());
 
         if recovered.replica(metadata_identity).is_some() {
             host.register_recovered_group(metadata_group)

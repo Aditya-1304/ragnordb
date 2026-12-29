@@ -6,6 +6,7 @@ pub mod host;
 pub mod membership;
 pub mod meta;
 pub mod proposal;
+mod read_fence;
 pub mod replica_startup;
 pub mod runtime;
 pub mod snapshot;

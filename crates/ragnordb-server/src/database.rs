@@ -595,14 +595,11 @@ impl DatabaseServices {
         };
         if local_target {
             request_context.check_active()?;
-            let commit_timestamp = self.allocate_commit_timestamp(transaction.start_ts())?;
-            // Timestamp reservation may wait for a durable oracle refill. The
-            // lease must still be safe after that wait and before commit begins.
-            request_context.check_active()?;
             let mut executor = self
                 .executor
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let commit_timestamp = self.allocate_commit_timestamp(transaction.start_ts())?;
             // Once the local commit method is entered, it owns the authoritative
             // durability outcome and must not be interrupted by later fencing.
             request_context.check_active()?;
@@ -658,12 +655,20 @@ impl DatabaseServices {
                 );
                 result
             } else {
-                let commit_timestamp = self.allocate_commit_timestamp(transaction.start_ts())?;
-                executor.commit_remote_transaction_outcome_with_timestamp(
-                    transaction,
-                    commit_timestamp,
-                    request_context,
-                )
+                let mut floor = transaction.start_ts();
+                loop {
+                    let commit_timestamp = self.allocate_commit_timestamp(floor)?;
+                    match executor.commit_remote_transaction_outcome_with_timestamp(
+                        &transaction,
+                        commit_timestamp,
+                        request_context,
+                    ) {
+                        Err(Error::CommitTimestampTooOld { floor: required }) => {
+                            floor = floor.max(required);
+                        }
+                        result => break result,
+                    }
+                }
             }
         }
     }

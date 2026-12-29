@@ -173,7 +173,9 @@ pub fn execution_stats(result: &ExecutionResult) -> ExecutionStats {
 /// deliberately replaced with a safe client-facing message.
 pub fn internal_error_response(error: &Error) -> JsonValue {
     match error {
-        Error::WriteConflict(_) => error_response("WRITE_CONFLICT", &error.to_string(), true),
+        Error::WriteConflict(_) | Error::CommitTimestampTooOld { .. } => {
+            error_response("WRITE_CONFLICT", &error.to_string(), true)
+        }
 
         Error::SnapshotTooOld { .. } => {
             error_response("SNAPSHOT_TOO_OLD", &error.to_string(), false)

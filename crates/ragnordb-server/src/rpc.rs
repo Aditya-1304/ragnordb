@@ -47,7 +47,7 @@ use ragnordb_tablet::{ScanSpan, TabletRouter};
 
 use crate::bootstrap::METADATA_RAFT_GROUP_ID;
 use crate::multiraft_runtime::{HostWake, MetadataHostRequest};
-use crate::replicated_tablet::{ReplicatedTabletHandle, ReplicatedTabletStatus};
+use crate::replicated_tablet::{ReadSpan, ReplicatedTabletHandle, ReplicatedTabletStatus};
 use crate::replicated_tablet::{TabletRpcCompletion, TabletRpcCompletionSink};
 
 /// Group-qualified handles published by the lifecycle owner after a tablet
@@ -1704,7 +1704,10 @@ impl TabletRpcClient {
     ) -> Result<Option<Vec<u8>>> {
         if target == self.transport.local_node_id() {
             let handle = self.local_handle(group_id)?;
-            handle.read_barrier_until(deadline)?;
+            handle.read_barrier_until(
+                deadline,
+                Some(ReadSpan::point(&request.row_key, request.read_timestamp)?),
+            )?;
             return handle.read_point_until(request, deadline);
         }
 
@@ -1738,7 +1741,7 @@ impl TabletRpcClient {
     ) -> Result<Option<TxnStatusRecord>> {
         if target == self.transport.local_node_id() {
             let handle = self.local_handle(group_id)?;
-            handle.read_barrier_until(deadline)?;
+            handle.read_barrier_until(deadline, None)?;
             return handle.transaction_status_until(request, deadline);
         }
 
@@ -1793,7 +1796,10 @@ impl TabletRpcClient {
     ) -> Result<TabletPointReadInspection> {
         if target == self.transport.local_node_id() {
             let handle = self.local_handle(group_id)?;
-            handle.read_barrier_until(deadline)?;
+            handle.read_barrier_until(
+                deadline,
+                Some(ReadSpan::point(&request.row_key, request.read_timestamp)?),
+            )?;
             return handle.point_inspection_until(request, deadline);
         }
 
@@ -1836,7 +1842,7 @@ impl TabletRpcClient {
     ) -> Result<TabletScanBatch> {
         if target == self.transport.local_node_id() {
             let handle = self.local_handle(group_id)?;
-            handle.read_barrier_until(deadline)?;
+            handle.read_barrier_until(deadline, ReadSpan::scan(&request))?;
             return handle.scan_page_until(request, deadline);
         }
 
@@ -3790,6 +3796,7 @@ fn error_response(request_id: RequestId, error: Error) -> TabletCommandResponse 
         Error::RequestIdExpired { .. } => ("REQUEST_ID_EXPIRED", false, None),
         Error::ClientSessionExpired { .. } => ("CLIENT_SESSION_EXPIRED", false, None),
         Error::WriteConflict(_) => ("WRITE_CONFLICT", false, None),
+        Error::CommitTimestampTooOld { .. } => ("COMMIT_TIMESTAMP_TOO_OLD", false, None),
         Error::SnapshotTooOld { .. } => ("SNAPSHOT_TOO_OLD", false, None),
         Error::RecoveryRequired { .. } => ("RECOVERY_REQUIRED", false, None),
         Error::InvalidArgument(_) => ("INVALID_ARGUMENT", false, None),
@@ -3801,7 +3808,10 @@ fn error_response(request_id: RequestId, error: Error) -> TabletCommandResponse 
         error_message: error.to_string(),
         error_code: error_code.to_string(),
         retryable,
-        result_data: Vec::new(),
+        result_data: match &error {
+            Error::CommitTimestampTooOld { floor } => floor.0.to_le_bytes().to_vec(),
+            _ => Vec::new(),
+        },
         found: false,
         leader_replica_id,
         current_tablet_epoch: match &error {
@@ -3860,6 +3870,13 @@ fn response_error(response: TabletCommandResponse) -> Error {
     }
     if response.error_code == "WRITE_CONFLICT" {
         return Error::WriteConflict(response.error_message);
+    }
+    if response.error_code == "COMMIT_TIMESTAMP_TOO_OLD"
+        && let Ok(floor) = response.result_data.as_slice().try_into()
+    {
+        return Error::CommitTimestampTooOld {
+            floor: Timestamp(u64::from_le_bytes(floor)),
+        };
     }
     if response.error_code == "SNAPSHOT_TOO_OLD" {
         return Error::SnapshotTooOld {

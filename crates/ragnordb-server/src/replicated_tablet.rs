@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -39,7 +39,7 @@ use ragnordb_common::{
     },
     durability::DurabilityGate,
     encoding::{decode_row, encode_row},
-    ids::{RaftGroupId, ReplicaId, RequestId, TableId, TabletId, TxnId},
+    ids::{RaftGroupId, ReplicaId, RequestId, TableId, TabletId, Timestamp, TxnId},
     raft_bootstrap::RaftGroupBootstrap,
     rpc_codec::{
         TabletCommandRequest, TabletOutcomeQueryRequest, TabletPointInspectionRequest,
@@ -53,6 +53,7 @@ use ragnordb_multiraft::{
         HostedGroupError, HostedGroupTurn, HostedRaftGroup, MultiRaftGroupStatus, MultiRaftRole,
         MultiRaftTurnBudget, RaftMessageEnvelope, classify_ready_error,
     },
+    meta::MetadataRuntimeHandle,
     proposal::{ProposalCompletion, ProposalRegistry, ProposalTicket},
     replica_startup::{
         bootstrap_joining_tablet_replica, bootstrap_tablet_replica, recover_joining_tablet_replica,
@@ -142,9 +143,10 @@ const MAX_PENDING_READ_BARRIER_WAITERS: usize = 1_024;
 /// tablet snapshot contract. Keeping these values together prevents a reactor
 /// for a metadata-created tablet from accidentally publishing legacy group
 /// identifiers in proposals, snapshots, or replicated SQL storage.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct TabletRuntimeIdentity {
     target: TabletSnapshotInstallTarget,
+    metadata: Option<MetadataRuntimeHandle>,
     /// Whether follower apply must materialize a derived SQL mirror. Metadata
     /// tablets are authoritative in their Raft state machine and are read via
     /// the gateway, so they deliberately set this to false.
@@ -156,13 +158,19 @@ impl TabletRuntimeIdentity {
     fn new(target: TabletSnapshotInstallTarget) -> Self {
         Self {
             target,
+            metadata: None,
             sql_mirror_enabled: true,
         }
     }
 
-    fn with_sql_mirror(target: TabletSnapshotInstallTarget, sql_mirror_enabled: bool) -> Self {
+    fn with_sql_mirror(
+        target: TabletSnapshotInstallTarget,
+        sql_mirror_enabled: bool,
+        metadata: Option<MetadataRuntimeHandle>,
+    ) -> Self {
         Self {
             target,
+            metadata,
             sql_mirror_enabled,
         }
     }
@@ -331,6 +339,31 @@ enum HostRequest {
     },
 }
 
+#[derive(Clone)]
+pub(crate) struct ReadSpan {
+    key: Option<Vec<u8>>,
+    timestamp: Timestamp,
+}
+
+impl ReadSpan {
+    pub(crate) fn point(
+        row_key: &ragnordb_common::ids::RowKey,
+        timestamp: Timestamp,
+    ) -> Result<Self> {
+        Ok(Self {
+            key: Some(encode_row_key(row_key)?),
+            timestamp,
+        })
+    }
+
+    pub(crate) fn scan(request: &TabletScanRequest) -> Option<Self> {
+        (!request.intent_only).then_some(Self {
+            key: None,
+            timestamp: request.read_timestamp,
+        })
+    }
+}
+
 struct PendingReadBarrierWaiter {
     reply: ClientReply,
     deadline: Instant,
@@ -339,6 +372,7 @@ struct PendingReadBarrierWaiter {
 struct PendingReadBarrier {
     context: Vec<u8>,
     term: u64,
+    required_index: u64,
     fallback_at: Instant,
     waiters: Vec<PendingReadBarrierWaiter>,
 }
@@ -736,7 +770,7 @@ fn classify_snapshot_integration_error(error: TabletSnapshotIntegrationError) ->
 enum ClientReply {
     Commit(mpsc::SyncSender<Result<DurableWalExtent>>),
     Catalog(mpsc::SyncSender<Result<CatalogLogExtent>>),
-    Barrier(mpsc::SyncSender<Result<()>>),
+    Barrier(mpsc::SyncSender<Result<()>>, Option<ReadSpan>),
     Command(mpsc::SyncSender<Result<TabletCommandApplyOutcome>>),
     RpcCommand {
         token: u64,
@@ -941,6 +975,7 @@ pub(crate) struct FixedReactorSet {
     shutdown: Arc<AtomicBool>,
     ownerships: Arc<Mutex<BTreeMap<RaftReplicaIdentity, ReactorOwnership>>>,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    metadata: OnceLock<MetadataRuntimeHandle>,
 }
 
 impl FixedReactorSet {
@@ -977,6 +1012,7 @@ impl FixedReactorSet {
             shutdown: Arc::clone(&shutdown),
             ownerships: Arc::new(Mutex::new(BTreeMap::new())),
             workers: Mutex::new(Vec::with_capacity(count)),
+            metadata: OnceLock::new(),
         });
 
         for (reactor_id, receiver) in receivers.into_iter().enumerate() {
@@ -997,6 +1033,10 @@ impl FixedReactorSet {
         }
 
         Ok(reactors)
+    }
+
+    pub(crate) fn set_metadata(&self, metadata: MetadataRuntimeHandle) {
+        let _ = self.metadata.set(metadata);
     }
 
     fn assign(&self) -> Result<ReactorAssignment> {
@@ -1659,13 +1699,17 @@ impl ReplicatedTabletHandle {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| Error::InvalidArgument("read barrier deadline overflowed".into()))?;
-        self.read_barrier_until(deadline)
+        self.read_barrier_until(deadline, None)
     }
 
     /// Establish an applied current-term ordering point without resetting the
     /// caller's deadline. ReadIndex admission and the fallback barrier share
     /// this exact deadline with the subsequent tablet read.
-    pub(crate) fn read_barrier_until(&self, deadline: Instant) -> Result<()> {
+    pub(crate) fn read_barrier_until(
+        &self,
+        deadline: Instant,
+        span: Option<ReadSpan>,
+    ) -> Result<()> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::ProposalUnavailable {
@@ -1675,7 +1719,7 @@ impl ReplicatedTabletHandle {
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
             .try_send(HostRequest::Barrier {
-                reply: ClientReply::Barrier(reply),
+                reply: ClientReply::Barrier(reply, span),
                 deadline,
             })
             .map_err(|error| Error::ProposalUnavailable {
@@ -2366,7 +2410,11 @@ impl ReplicatedTabletRuntime {
             .map_err(|source| Error::Configuration(source.to_string()))?;
         let assignment = reactors.assign()?;
 
-        let runtime_identity = TabletRuntimeIdentity::with_sql_mirror(target, install_sql_mirror);
+        let runtime_identity = TabletRuntimeIdentity::with_sql_mirror(
+            target,
+            install_sql_mirror,
+            reactors.metadata.get().cloned(),
+        );
 
         let mut bootstrap_store = FileBootstrapStore::open(config.data_dir.join("raft-bootstrap"))
             .map_err(|source| Error::RecoveryFailed {
@@ -2643,7 +2691,8 @@ impl ReplicatedTabletRuntime {
             durability_gate,
         });
         let worker_shutdown = shutdown.clone();
-        let runtime_identity = TabletRuntimeIdentity::with_sql_mirror(target, false);
+        let runtime_identity =
+            TabletRuntimeIdentity::with_sql_mirror(target, false, reactors.metadata.get().cloned());
         let owner: Box<dyn ReactorGroup> =
             if let Some(recovered_replica) = recovered.replica(identity) {
                 let recovered = recover_joining_tablet_replica(
@@ -4875,6 +4924,39 @@ fn reserve_memtable_admission(
         })
 }
 
+fn commit_fence_error(
+    tablet: &TabletCommandApplier<impl MvccStorage>,
+    envelope: &TabletCommandEnvelope,
+    reply: &ClientReply,
+) -> Option<Error> {
+    let TabletCommand::SingleShardCommit(command) = &envelope.command else {
+        return None;
+    };
+    if matches!(reply, ClientReply::Commit(_)) {
+        return None;
+    }
+    let floor = tablet.commit_floor(command.writes.iter().map(|write| write.key.as_slice()));
+    (command.commit_timestamp <= floor
+        && envelope
+            .logical_command_id
+            .as_ref()
+            .is_none_or(|id| tablet.state_machine().logical_command_outcome(id).is_none()))
+    .then_some(Error::CommitTimestampTooOld { floor })
+}
+
+fn record_commit_position(
+    tablet: &TabletCommandApplier<impl MvccStorage>,
+    envelope: &TabletCommandEnvelope,
+    index: u64,
+) {
+    if let TabletCommand::SingleShardCommit(command) = &envelope.command {
+        tablet.record_commit(
+            command.writes.iter().map(|write| write.key.as_slice()),
+            index,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admit_prepared_command<W, LS, SS>(
     prepared: PreparedCommandRequest,
@@ -4925,6 +5007,10 @@ fn admit_prepared_command<W, LS, SS>(
             return;
         }
     };
+    if let Some(error) = commit_fence_error(tablet, &envelope, &reply) {
+        send_client_error(reply, error);
+        return;
+    }
     record_semantic_batch(1, bytes.len(), batch_started_at);
     let admission = match reserve_memtable_admission(
         tablet,
@@ -4958,6 +5044,7 @@ fn admit_prepared_command<W, LS, SS>(
         index,
     };
     tablet.retain_memtable_admission(position, admission);
+    record_commit_position(tablet, &envelope, index);
     match registry.register(request_id, position, deadline) {
         Ok(ticket) => clients.push(PendingClient { ticket, reply }),
         Err(source) => send_client_error(
@@ -5001,6 +5088,11 @@ fn admit_prepared_batch<W, LS, SS>(
                         reason: "an identical request is already awaiting tablet apply".to_string(),
                     },
                 );
+                None
+            } else if let Some(error) =
+                commit_fence_error(tablet, &request.envelope, &request.reply)
+            {
+                send_client_error(request.reply, error);
                 None
             } else {
                 Some(request)
@@ -5161,6 +5253,7 @@ fn admit_prepared_batch<W, LS, SS>(
     tablet.retain_memtable_admission(position, admission);
 
     for request in prepared {
+        record_commit_position(tablet, &request.envelope, index);
         let request_id = request.envelope.request_id.clone();
         match registry.register(request_id, position, request.deadline) {
             Ok(ticket) => clients.push(PendingClient {
@@ -5513,6 +5606,27 @@ fn admit_read_barrier<W, LS, SS>(
         return;
     }
 
+    let span = match &reply {
+        ClientReply::Barrier(_, span) => Ok(span.clone()),
+        ClientReply::RpcReadPoint { request, .. } => {
+            ReadSpan::point(&request.row_key, request.read_timestamp).map(Some)
+        }
+        ClientReply::RpcPointInspection { request, .. } => {
+            ReadSpan::point(&request.row_key, request.read_timestamp).map(Some)
+        }
+        ClientReply::RpcScan { request, .. } => Ok(ReadSpan::scan(request)),
+        _ => Ok(None),
+    };
+    let required_index = match span {
+        Ok(span) => span.map_or(0, |span| {
+            tablet.fence_read(span.key.as_deref(), span.timestamp)
+        }),
+        Err(error) => {
+            send_client_error(reply, error);
+            return;
+        }
+    };
+
     let term = ready_loop.raft().hard_state().current_term;
     let fallback_at = deadline
         .checked_sub(READ_INDEX_FALLBACK_GRACE)
@@ -5534,6 +5648,7 @@ fn admit_read_barrier<W, LS, SS>(
         .find(|pending| pending.term == term)
     {
         pending.fallback_at = pending.fallback_at.min(fallback_at);
+        pending.required_index = pending.required_index.max(required_index);
         pending
             .waiters
             .push(PendingReadBarrierWaiter { reply, deadline });
@@ -5559,6 +5674,7 @@ fn admit_read_barrier<W, LS, SS>(
         Ok(()) => pending_read_barriers.push(PendingReadBarrier {
             context,
             term,
+            required_index,
             fallback_at,
             waiters: vec![PendingReadBarrierWaiter { reply, deadline }],
         }),
@@ -5626,7 +5742,7 @@ fn complete_read_barrier_reply(
     deadline: Instant,
 ) {
     match reply {
-        ClientReply::Barrier(sender) => {
+        ClientReply::Barrier(sender, _) => {
             let _ = sender.send(barrier_result);
         }
         ClientReply::RpcReadPoint {
@@ -5762,7 +5878,11 @@ fn process_pending_read_states<W, LS, SS>(
             continue;
         }
 
-        if applied_index < state.index {
+        if applied_index
+            < state
+                .index
+                .max(pending_read_barriers[position].required_index)
+        {
             read_states.push(state);
             continue;
         }
@@ -6638,6 +6758,9 @@ where
         pending_read_states,
     )?;
 
+    tablet.activate_read_fence(identity.metadata.as_ref().map_or(Timestamp(0), |metadata| {
+        metadata.state_snapshot().timestamp_reserved_until()
+    }));
     let request_id = internal_barrier_allocator
         .candidate(term, tablet, identity.target.raft_group_id)
         .map_err(|error| HostedGroupError::Group(error.to_string()))?;
@@ -7476,7 +7599,7 @@ fn forward_completion(
                     position.index.saturating_add(1),
                 )));
             }
-            ClientReply::Barrier(sender) => {
+            ClientReply::Barrier(sender, _) => {
                 let _ = sender.send(Ok(()));
             }
             ClientReply::Catalog(sender) => {
@@ -7666,7 +7789,7 @@ fn send_client_error(reply: ClientReply, error: Error) {
         ClientReply::Commit(sender) => {
             let _ = sender.send(Err(error));
         }
-        ClientReply::Barrier(sender) => {
+        ClientReply::Barrier(sender, _) => {
             let _ = sender.send(Err(error));
         }
         ClientReply::Catalog(sender) => {
@@ -8570,7 +8693,7 @@ mod tests {
             ByteBoundedMailbox::pair(2, Arc::new(MailboxBudget::new(1_024)), wake);
         let (reply, _response) = mpsc::sync_channel(1);
         let item = HostRequest::Barrier {
-            reply: ClientReply::Barrier(reply),
+            reply: ClientReply::Barrier(reply, None),
             deadline: Instant::now() + Duration::from_secs(1),
         };
         let item_bytes = item.mailbox_bytes().max(MAILBOX_ITEM_OVERHEAD);
@@ -8882,7 +9005,7 @@ mod tests {
         let (queued_reply, _queued_response) = mpsc::sync_channel(1);
         request_tx
             .send(HostRequest::Barrier {
-                reply: ClientReply::Barrier(queued_reply),
+                reply: ClientReply::Barrier(queued_reply, None),
                 deadline: Instant::now() + Duration::from_secs(1),
             })
             .expect("the saturation fixture must fill the request queue");
@@ -8900,7 +9023,7 @@ mod tests {
         let (result_tx, result_rx) = mpsc::channel();
         let caller = thread::spawn(move || {
             result_tx
-                .send(handle.read_barrier_until(deadline))
+                .send(handle.read_barrier_until(deadline, None))
                 .expect("the deadline result must be observable");
         });
 
@@ -8937,7 +9060,7 @@ mod tests {
         let (queued_reply, _queued_response) = mpsc::sync_channel(1);
         request_tx
             .send(HostRequest::Barrier {
-                reply: ClientReply::Barrier(queued_reply),
+                reply: ClientReply::Barrier(queued_reply, None),
                 deadline: Instant::now() + Duration::from_secs(1),
             })
             .expect("the saturation fixture must fill the request queue");
@@ -8952,7 +9075,7 @@ mod tests {
         };
         let deadline = Instant::now();
 
-        let barrier = handle.read_barrier_until(deadline);
+        let barrier = handle.read_barrier_until(deadline, None);
         let point = handle.read_point_until(
             TabletReadRequest {
                 request_id: RequestId {
@@ -9572,10 +9695,11 @@ mod tests {
         let mut pending = vec![PendingReadBarrier {
             context: b"coalesced".to_vec(),
             term: 7,
+            required_index: 0,
             fallback_at: deadline,
             waiters: (0..MAX_PENDING_READ_BARRIER_WAITERS)
                 .map(|_| PendingReadBarrierWaiter {
-                    reply: ClientReply::Barrier(reply.clone()),
+                    reply: ClientReply::Barrier(reply.clone(), None),
                     deadline,
                 })
                 .collect(),

@@ -15,7 +15,7 @@ use ragnordb_common::{
         TabletCommandBatchEnvelope, TabletCommandBatchEnvelopeError, TabletCommandEnvelope,
         TabletCommandEnvelopeError,
     },
-    ids::RequestId,
+    ids::{RequestId, Timestamp},
 };
 use ragnordb_storage::lsm::MemoryReservation;
 use ragnordb_storage::mvcc::{InMemoryMvcc, MvccStorage};
@@ -23,7 +23,10 @@ use ragnordb_tablet::command::{
     TabletCommandApplyError, TabletCommandApplyOutcome, TabletStateMachine,
 };
 
-use crate::proposal::{ProposalPosition, ProposalRegistry, ProposalRegistryError};
+use crate::{
+    proposal::{ProposalPosition, ProposalRegistry, ProposalRegistryError},
+    read_fence::ReadFence,
+};
 
 /// result produced after one committed tablet command has applied successfully
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +128,7 @@ pub enum TabletApplyError {
 pub struct TabletCommandApplier<S = InMemoryMvcc> {
     state_machine: TabletStateMachine<S>,
     pending_memtable_reservations: Arc<Mutex<HashMap<(u64, u64), MemoryReservation>>>,
+    read_fence: Mutex<ReadFence>,
 }
 
 impl<S: MvccStorage> TabletCommandApplier<S> {
@@ -133,7 +137,30 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
         Self {
             state_machine,
             pending_memtable_reservations: Arc::new(Mutex::new(HashMap::new())),
+            read_fence: Mutex::default(),
         }
+    }
+
+    fn read_fence(&self) -> std::sync::MutexGuard<'_, ReadFence> {
+        self.read_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn activate_read_fence(&self, floor: Timestamp) {
+        self.read_fence().activate(floor);
+    }
+
+    pub fn fence_read(&self, key: Option<&[u8]>, timestamp: Timestamp) -> u64 {
+        self.read_fence().read(key, timestamp)
+    }
+
+    pub fn commit_floor<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) -> Timestamp {
+        self.read_fence().commit_floor(keys)
+    }
+
+    pub fn record_commit<'a>(&self, keys: impl Iterator<Item = &'a [u8]>, index: u64) {
+        self.read_fence().record_commit(keys, index);
     }
 
     /// Retain a proposal's exact capacity lease until its Raft position applies

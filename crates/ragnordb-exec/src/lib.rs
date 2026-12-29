@@ -2238,7 +2238,7 @@ impl LocalExecutor {
     /// submits the typed command using the session's stable request identity.
     pub fn commit_remote_transaction_outcome_with_timestamp(
         &self,
-        transaction: Transaction,
+        transaction: &Transaction,
         commit_timestamp: Timestamp,
         request_context: &mut TabletRequestContext,
     ) -> Result<SingleNodeCommitOutcome> {
@@ -3004,128 +3004,20 @@ impl LocalExecutor {
             return Ok(outcome);
         }
 
-        let gateway = self.tablet_gateway.clone().ok_or_else(|| {
-            Error::UnsupportedSql(format!(
-                "tablet {} for table {} is not installed on this SQL gateway",
-                tablet_id.0, table_id.0
-            ))
-        })?;
-        let first_key = transaction
-            .write_set()
-            .keys()
-            .next()
-            .expect("non-empty transaction has a first write key");
-        let first_row_key = decode_row_key(first_key)?;
-        let route = gateway
-            .lookup_tablet_route(first_row_key.table_id, &first_row_key.primary_key_bytes)?;
-        route
-            .validate()
-            .map_err(|error| Error::CorruptData(error.to_string()))?;
-        if route.tablet_id != tablet_id {
-            return Err(Error::CorruptData(format!(
-                "gateway route selected tablet {}, but SQL plan selected tablet {}",
-                route.tablet_id.0, tablet_id.0
-            )));
-        }
-
-        let command_construction_started = Instant::now();
-        let mut writes = Vec::with_capacity(transaction.write_set().len());
-        for (encoded_key, mutation) in transaction.write_set() {
-            let row_key = decode_row_key(encoded_key)?;
-            if row_key.table_id != table_id || self.route_row_key(&row_key)? != tablet_id {
-                return Err(Error::UnsupportedSql(
-                    "a remote single-tablet commit contains a foreign routed key".to_string(),
-                ));
-            }
-
-            let (op, row) = match mutation {
-                Mutation::Put(encoded_row) => (WriteKind::Put, Some(decode_row(encoded_row)?)),
-                Mutation::Delete => (WriteKind::Delete, None),
-            };
-            writes.push(WriteEntry {
-                key: encoded_key.clone(),
-                row,
-                op,
-            });
-        }
-
-        let commit_timestamp =
-            timestamp_allocator.finalize_commit_timestamp(transaction.start_ts())?;
-        let command = TabletCommand::SingleShardCommit(SingleShardCommitCommand {
-            txn_id: transaction.id(),
-            start_timestamp: transaction.start_ts(),
-            commit_timestamp,
-            writes,
-        });
-        metrics::histogram!("ragnordb_single_shard_command_construction_seconds")
-            .record(command_construction_started.elapsed().as_secs_f64());
-        let request_id = request_context.next_command_request_id(route.raft_group_id)?;
-        let logical_command_id =
-            request_context.next_logical_command_id(CommandKind::SingleShardCommit)?;
-        let submit_timeout = request_context.remaining_timeout()?;
-        let outcome = match gateway.submit_command_with_identity_and_ack(
-            &route,
-            request_id.clone(),
-            logical_command_id,
-            request_context.acknowledged_through(),
-            command,
-            submit_timeout,
-        ) {
-            Ok(outcome) => outcome,
-            Err(Error::RequestOutcomeUnknown { identity }) => {
-                let query_timeout = match request_context.remaining_timeout() {
-                    Ok(timeout) => timeout,
-                    Err(_) => return Err(Error::RequestOutcomeUnknown { identity }),
-                };
-
-                match gateway.query_original_outcome(
-                    &route,
-                    request_id,
-                    logical_command_id,
-                    query_timeout,
-                ) {
-                    Ok(Some(CachedTabletCommandOutcome::Applied(result))) => {
-                        TabletCommandApplyOutcome {
-                            result: result.into(),
-                            deduplicated: true,
-                        }
-                    }
-                    Ok(Some(CachedTabletCommandOutcome::Rejected(rejection))) => {
-                        return Err(match rejection.kind {
-                            CachedTabletCommandRejectionKind::WriteConflict => {
-                                Error::WriteConflict(rejection.reason)
-                            }
-                            CachedTabletCommandRejectionKind::InvalidCommand
-                            | CachedTabletCommandRejectionKind::UnsupportedCommand => {
-                                Error::InvalidArgument(rejection.reason)
-                            }
-                        });
-                    }
-                    Ok(None) => return Err(Error::RequestOutcomeUnknown { identity }),
-                    Err(query_error) => {
-                        return Err(Error::RequestOutcomeUnknown {
-                            identity: format!("{identity}; outcome lookup failed: {query_error}"),
-                        });
-                    }
+        let mut floor = transaction.start_ts();
+        loop {
+            let commit_timestamp = timestamp_allocator.finalize_commit_timestamp(floor)?;
+            match self.commit_remote_transaction_outcome_with_timestamp(
+                &transaction,
+                commit_timestamp,
+                request_context,
+            ) {
+                Err(Error::CommitTimestampTooOld { floor: required }) if floor < required => {
+                    floor = required;
                 }
+                result => return result,
             }
-            Err(error) => return Err(error),
-        };
-        if !matches!(
-            outcome.result,
-            ragnordb_tablet::command::TabletCommandApplyResult::SingleShardCommit
-        ) {
-            return Err(Error::CorruptData(
-                "remote tablet returned a non-commit outcome for a commit command".to_string(),
-            ));
         }
-
-        Ok(SingleNodeCommitOutcome {
-            transaction_id: transaction.id(),
-            commit_timestamp: Some(commit_timestamp),
-            committed_writes: transaction.len(),
-            wal_extent: None,
-        })
     }
 
     /// Abort an uncommitted transaction by discarding its buffered mutations.

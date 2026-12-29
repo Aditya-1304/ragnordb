@@ -162,6 +162,7 @@ impl DurabilityGate {
             | Error::ClientSessionExpired { .. }
             | Error::ProposalUnavailable { .. }
             | Error::WriteConflict(_)
+            | Error::CommitTimestampTooOld { .. }
             | Error::SqlParse(_)
             | Error::UnsupportedSql(_)
             | Error::SchemaMismatch(_)

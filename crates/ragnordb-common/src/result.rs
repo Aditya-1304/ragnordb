@@ -57,6 +57,9 @@ pub enum Error {
     #[error("write conflict: {0}")]
     WriteConflict(String),
 
+    #[error("commit timestamp must exceed {}", floor.0)]
+    CommitTimestampTooOld { floor: crate::ids::Timestamp },
+
     /// The requested MVCC snapshot predates the cluster's published history
     /// boundary and cannot be served without silently omitting versions.
     #[error("snapshot too old: {reason}")]
@@ -279,7 +282,9 @@ impl Error {
             | Self::CommitOutcomeUnknown { .. }
             | Self::CatalogOutcomeUnknown { .. }
             | Self::CheckpointOutcomeUnknown { .. } => RetryAction::QueryOriginalOutcome,
-            Self::WriteConflict(_) => RetryAction::RestartTransaction,
+            Self::WriteConflict(_) | Self::CommitTimestampTooOld { .. } => {
+                RetryAction::RestartTransaction
+            }
             Self::RequestIdExpired { .. }
             | Self::ClientSessionExpired { .. }
             | Self::ConstraintViolation(_)
