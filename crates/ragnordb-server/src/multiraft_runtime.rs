@@ -76,7 +76,9 @@ use crate::{
         DurableFrontier, InitialReplicaConfiguration, LocalReplicaKey, LocalReplicaRecord,
         LocalReplicaRegistry, ReplicaLifecycle,
     },
-    replicated_tablet::{FixedReactorSet, ReplicatedTabletHandle, ReplicatedTabletRuntime},
+    replicated_tablet::{
+        FixedReactorSet, ReplicatedTabletHandle, ReplicatedTabletRuntime, run_fence_floor_worker,
+    },
     rpc::{
         MetadataRpcClient, ReplicaJoinAdmission, ReplicaJoinAdmissionResult, ReplicaJoinRpcClient,
         RpcState, SharedTabletHandleRegistry, TabletRpcClient, spawn_dispatcher,
@@ -240,6 +242,7 @@ struct TimestampAuthority {
     term: u64,
     next: u64,
     until: u64,
+    activated: bool,
     next_context: u64,
     waiting: Vec<TimestampWaiter>,
     reserving: Option<(u64, Vec<TimestampWaiter>)>,
@@ -273,6 +276,7 @@ impl TimestampAuthority {
                     .flat_map(|(_, w)| w),
             );
             (self.term, self.next, self.until, self.reserved) = (status.term, 0, 0, None);
+            self.activated = false;
         }
         if !leading {
             for waiter in self.waiting.drain(..) {
@@ -292,7 +296,6 @@ impl TimestampAuthority {
             } = outcome
             {
                 (self.next, self.until) = (reserved_from.0, reserved_until.0);
-                let _ = host.activate_read_index(METADATA_RAFT_GROUP_ID, self.term);
             }
             self.grant(waiters, safe_point);
         }
@@ -317,24 +320,30 @@ impl TimestampAuthority {
                 && (1..=TIMESTAMP_BLOCK).contains(&waiter.count)
                 && waiter.after.0 < u64::MAX / 2
         });
-        if self.waiting.is_empty() {
+        if self.waiting.is_empty() || state.cluster_id().is_none() {
             return;
         }
 
         let after = self.waiting.iter().map(|w| w.after.0).max().unwrap_or(0);
         let wanted = self.waiting.iter().map(|w| w.count).sum::<u64>();
         if self.next.max(after + 1).max(safe_point + 1) + wanted <= self.until + 1 {
+            if !self.activated {
+                self.activated = host
+                    .activate_read_index(METADATA_RAFT_GROUP_ID, self.term)
+                    .is_ok();
+            }
             self.next_context += 1;
-            if host
-                .read_index(
-                    METADATA_RAFT_GROUP_ID,
-                    self.next_context.to_be_bytes().to_vec(),
-                )
-                .is_ok()
-            {
-                self.confirming
-                    .insert(self.next_context, (now, std::mem::take(&mut self.waiting)));
-                return;
+            match host.read_index(
+                METADATA_RAFT_GROUP_ID,
+                self.next_context.to_be_bytes().to_vec(),
+            ) {
+                Ok(()) => {
+                    self.confirming
+                        .insert(self.next_context, (now, std::mem::take(&mut self.waiting)));
+                    return;
+                }
+                Err(MultiRaftHostError::GroupRetryable { .. }) => return,
+                Err(_) => {}
             }
         }
         if self.reserving.is_none() {
@@ -2563,33 +2572,32 @@ impl MetadataProposalClient {
         timeout: Duration,
     ) -> Result<Timestamp> {
         let deadline = Instant::now() + timeout;
-        let mut last_error = None;
+        let mut target = NodeId(self.timestamp_leader.load(Ordering::Relaxed));
         loop {
-            let leader = NodeId(self.timestamp_leader.load(Ordering::Relaxed));
-            for target in std::iter::once(leader).chain(self.metadata_nodes.iter().copied()) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(last_error.unwrap_or_else(|| Error::ProposalUnavailable {
-                        reason: "timestamp allocation deadline elapsed".to_string(),
-                    }));
-                }
-                let attempt = remaining.min(TIMESTAMP_ATTEMPT_TIMEOUT);
-                let result = if target == self.local_node_id {
-                    self.allocate_local_timestamps(after, count, attempt)
-                } else {
-                    self.metadata_rpc
-                        .allocate_timestamps(target, after, count, attempt)
-                };
-                match result {
-                    Ok(first) => {
-                        self.timestamp_leader.store(target.0, Ordering::Relaxed);
-                        return Ok(first);
-                    }
-                    Err(error) if metadata_error_can_forward(&error) => last_error = Some(error),
-                    Err(error) => return Err(error),
-                }
+            let attempt = deadline
+                .saturating_duration_since(Instant::now())
+                .min(TIMESTAMP_ATTEMPT_TIMEOUT);
+            let result = if target == self.local_node_id {
+                self.allocate_local_timestamps(after, count, attempt)
+            } else {
+                self.metadata_rpc
+                    .allocate_timestamps(target, after, count, attempt)
+            };
+            let error = match result {
+                Err(error) if metadata_error_can_forward(&error) => error,
+                result => return result,
+            };
+            let next = self
+                .metadata_nodes
+                .iter()
+                .position(|node| *node == target)
+                .map_or(0, |index| (index + 1) % self.metadata_nodes.len());
+            target = self.metadata_nodes[next];
+            self.timestamp_leader.store(target.0, Ordering::Relaxed);
+            if Instant::now() >= deadline {
+                return Err(error);
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -3680,7 +3688,7 @@ impl MultiRaftRuntime {
                 reason: format!("bootstrap metadata Raft group: {source}"),
             })?,
         };
-        reactors.set_metadata(metadata_handle.clone());
+        let fence_floor_requests = reactors.enable_fence_floors();
 
         if recovered.replica(metadata_identity).is_some() {
             host.register_recovered_group(metadata_group)
@@ -3820,6 +3828,21 @@ impl MultiRaftRuntime {
             host_wake.clone(),
         );
         tablet_lifecycle.install_metadata_control(metadata_proposal.clone());
+        let fence_floor_allocator = metadata_proposal.clone();
+        thread::Builder::new()
+            .name("ragnordb-fence-floor".to_string())
+            .spawn(move || {
+                run_fence_floor_worker(fence_floor_requests, || {
+                    fence_floor_allocator.allocate_timestamps(
+                        Timestamp(0),
+                        1,
+                        TIMESTAMP_ATTEMPT_TIMEOUT,
+                    )
+                })
+            })
+            .map_err(|source| {
+                Error::Configuration(format!("spawn fence floor worker: {source}"))
+            })?;
         let metadata_creator: SharedMetadataTableCreator = Arc::new(metadata_proposal.clone());
 
         let worker_shutdown = Arc::clone(&shutdown);

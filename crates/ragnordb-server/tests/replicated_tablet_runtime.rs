@@ -2384,11 +2384,16 @@ async fn stale_routed_tablet_leader_fails_over_after_runtime_drop() {
         .lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)
         .unwrap();
     stale_mutation_route.tablet_epoch += 1;
+    let start_timestamp = nodes[0]
+        .runtime
+        .metadata_control()
+        .allocate_timestamps(Timestamp(0), 2, Duration::from_secs(5))
+        .unwrap();
     let mutation_row_key = make_row_key(row_key.table_id, &[Value::Int(43)]).unwrap();
     let mutation = TabletCommand::SingleShardCommit(SingleShardCommitCommand {
         txn_id: TxnId(901),
-        start_timestamp: Timestamp(1_000),
-        commit_timestamp: Timestamp(1_001),
+        start_timestamp,
+        commit_timestamp: Timestamp(start_timestamp.0 + 1),
         writes: vec![WriteEntry {
             key: ragnordb_storage::key::encode_row_key(&mutation_row_key).unwrap(),
             row: Some(Row {

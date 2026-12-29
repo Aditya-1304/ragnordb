@@ -53,7 +53,6 @@ use ragnordb_multiraft::{
         HostedGroupError, HostedGroupTurn, HostedRaftGroup, MultiRaftGroupStatus, MultiRaftRole,
         MultiRaftTurnBudget, RaftMessageEnvelope, classify_ready_error,
     },
-    meta::MetadataRuntimeHandle,
     proposal::{ProposalCompletion, ProposalRegistry, ProposalTicket},
     replica_startup::{
         bootstrap_joining_tablet_replica, bootstrap_tablet_replica, recover_joining_tablet_replica,
@@ -146,7 +145,7 @@ const MAX_PENDING_READ_BARRIER_WAITERS: usize = 1_024;
 #[derive(Clone)]
 struct TabletRuntimeIdentity {
     target: TabletSnapshotInstallTarget,
-    metadata: Option<MetadataRuntimeHandle>,
+    fence_floor: Option<FenceFloorSource>,
     /// Whether follower apply must materialize a derived SQL mirror. Metadata
     /// tablets are authoritative in their Raft state machine and are read via
     /// the gateway, so they deliberately set this to false.
@@ -158,7 +157,7 @@ impl TabletRuntimeIdentity {
     fn new(target: TabletSnapshotInstallTarget) -> Self {
         Self {
             target,
-            metadata: None,
+            fence_floor: None,
             sql_mirror_enabled: true,
         }
     }
@@ -166,12 +165,76 @@ impl TabletRuntimeIdentity {
     fn with_sql_mirror(
         target: TabletSnapshotInstallTarget,
         sql_mirror_enabled: bool,
-        metadata: Option<MetadataRuntimeHandle>,
+        fence_floor: Option<FenceFloorSource>,
     ) -> Self {
         Self {
             target,
-            metadata,
+            fence_floor,
             sql_mirror_enabled,
+        }
+    }
+}
+
+type FenceFloor = Arc<OnceLock<Timestamp>>;
+
+pub(crate) struct FenceFloorRequest {
+    floor: FenceFloor,
+    wake: ReactorWake,
+    identity: RaftReplicaIdentity,
+}
+
+#[derive(Clone)]
+struct FenceFloorSource {
+    requests: mpsc::Sender<FenceFloorRequest>,
+    wake: ReactorWake,
+    identity: RaftReplicaIdentity,
+    pending: Arc<Mutex<Option<(u64, FenceFloor)>>>,
+}
+
+impl FenceFloorSource {
+    fn poll(&self, term: u64) -> Option<Timestamp> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.as_ref().is_none_or(|(asked, _)| *asked != term) {
+            let floor = Arc::new(OnceLock::new());
+            let _ = self.requests.send(FenceFloorRequest {
+                floor: floor.clone(),
+                wake: self.wake.clone(),
+                identity: self.identity,
+            });
+            *pending = Some((term, floor));
+        }
+        pending.as_ref().and_then(|(_, floor)| floor.get().copied())
+    }
+}
+
+pub(crate) fn run_fence_floor_worker(
+    requests: Receiver<FenceFloorRequest>,
+    allocate: impl Fn() -> Result<Timestamp>,
+) {
+    while let Ok(first) = requests.recv() {
+        let mut batch = vec![first];
+        batch.extend(requests.try_iter());
+        loop {
+            batch.retain(|request| Arc::strong_count(&request.floor) > 1);
+            if batch.is_empty() {
+                break;
+            }
+            match allocate() {
+                Ok(floor) => {
+                    for request in batch {
+                        let _ = request.floor.set(floor);
+                        request.wake.wake_group(request.identity);
+                    }
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(error = %error, "tablet fence floor is not available yet");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
         }
     }
 }
@@ -1003,7 +1066,7 @@ pub(crate) struct FixedReactorSet {
     shutdown: Arc<AtomicBool>,
     ownerships: Arc<Mutex<BTreeMap<RaftReplicaIdentity, ReactorOwnership>>>,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
-    metadata: OnceLock<MetadataRuntimeHandle>,
+    fence_floors: OnceLock<mpsc::Sender<FenceFloorRequest>>,
 }
 
 impl FixedReactorSet {
@@ -1040,7 +1103,7 @@ impl FixedReactorSet {
             shutdown: Arc::clone(&shutdown),
             ownerships: Arc::new(Mutex::new(BTreeMap::new())),
             workers: Mutex::new(Vec::with_capacity(count)),
-            metadata: OnceLock::new(),
+            fence_floors: OnceLock::new(),
         });
 
         for (reactor_id, receiver) in receivers.into_iter().enumerate() {
@@ -1063,8 +1126,23 @@ impl FixedReactorSet {
         Ok(reactors)
     }
 
-    pub(crate) fn set_metadata(&self, metadata: MetadataRuntimeHandle) {
-        let _ = self.metadata.set(metadata);
+    pub(crate) fn enable_fence_floors(&self) -> Receiver<FenceFloorRequest> {
+        let (sender, receiver) = mpsc::channel();
+        let _ = self.fence_floors.set(sender);
+        receiver
+    }
+
+    fn fence_floor_source(
+        &self,
+        wake: &ReactorWake,
+        identity: RaftReplicaIdentity,
+    ) -> Option<FenceFloorSource> {
+        self.fence_floors.get().map(|requests| FenceFloorSource {
+            requests: requests.clone(),
+            wake: wake.clone(),
+            identity,
+            pending: Arc::default(),
+        })
     }
 
     fn assign(&self) -> Result<ReactorAssignment> {
@@ -2441,7 +2519,7 @@ impl ReplicatedTabletRuntime {
         let runtime_identity = TabletRuntimeIdentity::with_sql_mirror(
             target,
             install_sql_mirror,
-            reactors.metadata.get().cloned(),
+            reactors.fence_floor_source(&assignment.wake, raft_identity),
         );
 
         let mut bootstrap_store = FileBootstrapStore::open(config.data_dir.join("raft-bootstrap"))
@@ -2719,8 +2797,11 @@ impl ReplicatedTabletRuntime {
             durability_gate,
         });
         let worker_shutdown = shutdown.clone();
-        let runtime_identity =
-            TabletRuntimeIdentity::with_sql_mirror(target, false, reactors.metadata.get().cloned());
+        let runtime_identity = TabletRuntimeIdentity::with_sql_mirror(
+            target,
+            false,
+            reactors.fence_floor_source(&assignment.wake, identity),
+        );
         let owner: Box<dyn ReactorGroup> =
             if let Some(recovered_replica) = recovered.replica(identity) {
                 let recovered = recover_joining_tablet_replica(
@@ -6752,6 +6833,14 @@ where
         return Ok(());
     }
 
+    let fence_floor = match &identity.fence_floor {
+        Some(source) => match source.poll(term) {
+            Some(floor) => floor,
+            None => return Ok(()),
+        },
+        None => Timestamp(0),
+    };
+
     let _ = drain_ready(
         ready_loop,
         tablet,
@@ -6766,9 +6855,7 @@ where
         pending_read_states,
     )?;
 
-    tablet.activate_read_fence(identity.metadata.as_ref().map_or(Timestamp(0), |metadata| {
-        metadata.state_snapshot().timestamp_reserved_until()
-    }));
+    tablet.activate_read_fence(fence_floor);
     let request_id = internal_barrier_allocator
         .candidate(term, tablet, identity.target.raft_group_id)
         .map_err(|error| HostedGroupError::Group(error.to_string()))?;
