@@ -805,7 +805,29 @@ enum ClientReply {
 
 struct PendingClient {
     ticket: ProposalTicket<TabletCommandApplyOutcome, TabletCommandApplyError>,
+    logical_command_id: Option<ragnordb_common::ids::LogicalCommandId>,
     reply: ClientReply,
+    followers: Vec<ClientReply>,
+}
+
+fn join_pending_request(
+    clients: &mut [PendingClient],
+    envelope: &TabletCommandEnvelope,
+    reply: ClientReply,
+) {
+    match clients.iter_mut().find(|client| {
+        client.ticket.request_id() == &envelope.request_id
+            && envelope.logical_command_id.is_some()
+            && client.logical_command_id == envelope.logical_command_id
+    }) {
+        Some(client) => client.followers.push(reply),
+        None => send_client_error(
+            reply,
+            Error::ProposalUnavailable {
+                reason: "a request with this ID is already awaiting tablet apply".to_string(),
+            },
+        ),
+    }
 }
 
 /// One command prepared for admission but not yet assigned a Raft position.
@@ -827,6 +849,12 @@ enum PendingTabletRequest {
 }
 
 impl PreparedCommandRequest {
+    fn duplicates(&self, other: &Self) -> bool {
+        self.envelope.request_id == other.envelope.request_id
+            || (self.envelope.logical_command_id.is_some()
+                && self.envelope.logical_command_id == other.envelope.logical_command_id)
+    }
+
     fn compatible_with(&self, first: &Self) -> bool {
         self.envelope.tablet_id == first.envelope.tablet_id
             && self.envelope.expected_epoch == first.envelope.expected_epoch
@@ -4017,6 +4045,7 @@ where
                                 break;
                             };
                             if !next.compatible_with(&batch[0])
+                                || batch.iter().any(|queued| next.duplicates(queued))
                                 || next.deadline <= Instant::now() + TABLET_BATCH_DEADLINE_GRACE
                             {
                                 pending_requests.push_front(PendingTabletRequest::Prepared(next));
@@ -4992,12 +5021,7 @@ fn admit_prepared_command<W, LS, SS>(
 
     let request_id = envelope.request_id.clone();
     if registry.is_pending(&request_id) {
-        send_client_error(
-            reply,
-            Error::ProposalUnavailable {
-                reason: "an identical request is already awaiting tablet apply".to_string(),
-            },
-        );
+        join_pending_request(clients, &envelope, reply);
         return;
     }
     let bytes = match envelope.encode() {
@@ -5046,7 +5070,12 @@ fn admit_prepared_command<W, LS, SS>(
     tablet.retain_memtable_admission(position, admission);
     record_commit_position(tablet, &envelope, index);
     match registry.register(request_id, position, deadline) {
-        Ok(ticket) => clients.push(PendingClient { ticket, reply }),
+        Ok(ticket) => clients.push(PendingClient {
+            ticket,
+            logical_command_id: envelope.logical_command_id,
+            reply,
+            followers: Vec::new(),
+        }),
         Err(source) => send_client_error(
             reply,
             Error::ProposalUnavailable {
@@ -5082,12 +5111,7 @@ fn admit_prepared_batch<W, LS, SS>(
                 return None;
             }
             if registry.is_pending(&request.envelope.request_id) {
-                send_client_error(
-                    request.reply,
-                    Error::ProposalUnavailable {
-                        reason: "an identical request is already awaiting tablet apply".to_string(),
-                    },
-                );
+                join_pending_request(clients, &request.envelope, request.reply);
                 None
             } else if let Some(error) =
                 commit_fence_error(tablet, &request.envelope, &request.reply)
@@ -5174,24 +5198,6 @@ fn admit_prepared_batch<W, LS, SS>(
 
     record_semantic_batch(prepared.len(), bytes.len(), batch_started_at);
 
-    // ProposalRegistry can reject only duplicate request identities here.
-    // Reject duplicates before Raft admission so every accepted entry keeps
-    // one owner for its retained capacity lease.
-    if prepared.iter().enumerate().any(|(index, request)| {
-        prepared[..index]
-            .iter()
-            .any(|prior| prior.envelope.request_id == request.envelope.request_id)
-    }) {
-        for request in prepared {
-            send_client_error(
-                request.reply,
-                Error::ProposalUnavailable {
-                    reason: "a tablet command batch contains a duplicate request ID".to_string(),
-                },
-            );
-        }
-        return;
-    }
     let batch_delta_upper_bound = prepared
         .iter()
         .map(|request| request.delta_upper_bound)
@@ -5258,7 +5264,9 @@ fn admit_prepared_batch<W, LS, SS>(
         match registry.register(request_id, position, request.deadline) {
             Ok(ticket) => clients.push(PendingClient {
                 ticket,
+                logical_command_id: request.envelope.logical_command_id,
                 reply: request.reply,
+                followers: Vec::new(),
             }),
             Err(source) => send_client_error(
                 request.reply,
@@ -5497,12 +5505,7 @@ fn admit_request<W, LS, SS>(
     };
     let request_id = envelope.request_id.clone();
     if registry.is_pending(&request_id) {
-        send_client_error(
-            reply,
-            Error::ProposalUnavailable {
-                reason: "an identical request is already awaiting tablet apply".to_string(),
-            },
-        );
+        join_pending_request(clients, &envelope, reply);
         return;
     }
     let bytes = match envelope.encode() {
@@ -5553,7 +5556,12 @@ fn admit_request<W, LS, SS>(
     };
     tablet.retain_memtable_admission(position, admission);
     match registry.register(request_id, position, deadline) {
-        Ok(ticket) => clients.push(PendingClient { ticket, reply }),
+        Ok(ticket) => clients.push(PendingClient {
+            ticket,
+            logical_command_id: envelope.logical_command_id,
+            reply,
+            followers: Vec::new(),
+        }),
         Err(source) => send_client_error(
             reply,
             Error::ProposalUnavailable {
@@ -7554,27 +7562,40 @@ fn forward_completions(
         match client.ticket.try_recv() {
             Ok(completion) => {
                 let reply_started = Instant::now();
-                forward_completion(
-                    client.reply,
-                    completion,
-                    tablet,
-                    database,
-                    serving_leader,
-                    leader_replica_id,
-                    identity,
-                );
+                let mut shared = completion.clone();
+                if let ProposalCompletion::Applied { result, .. } = &mut shared {
+                    result.deduplicated = true;
+                }
+                let followers = client.followers.into_iter().map(|r| (r, shared.clone()));
+                for (reply, completion) in
+                    std::iter::once((client.reply, completion)).chain(followers)
+                {
+                    forward_completion(
+                        reply,
+                        completion,
+                        tablet,
+                        database,
+                        serving_leader,
+                        leader_replica_id,
+                        identity,
+                    );
+                }
                 crate::metrics::histogram_record(
                     "ragnordb_tablet_apply_to_reply_seconds",
                     reply_started.elapsed().as_secs_f64(),
                 );
             }
             Err(mpsc::TryRecvError::Empty) => pending.push(client),
-            Err(mpsc::TryRecvError::Disconnected) => send_client_error(
-                client.reply,
-                Error::ProposalUnavailable {
-                    reason: "proposal completion channel closed".to_string(),
-                },
-            ),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                for reply in std::iter::once(client.reply).chain(client.followers) {
+                    send_client_error(
+                        reply,
+                        Error::ProposalUnavailable {
+                            reason: "proposal completion channel closed".to_string(),
+                        },
+                    );
+                }
+            }
         }
     }
     *clients = pending;
