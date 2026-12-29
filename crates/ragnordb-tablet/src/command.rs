@@ -21,7 +21,7 @@ use ragnordb_common::{
         TabletStateMachineSnapshot, TabletStateMachineSnapshotError,
     },
     encoding::encode_row,
-    ids::{LogicalCommandId, RaftGroupId, ReplicaId, TabletId},
+    ids::{ClientRequestId, CommandKind, LogicalCommandId, RaftGroupId, ReplicaId, TabletId},
 };
 use ragnordb_storage::{
     key::decode_row_key,
@@ -837,15 +837,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 id.client_request_id.client_id,
                 id.client_request_id.session_epoch,
             );
-            let pruned = self
-                .logical_command_deduplication
-                .keys()
-                .filter(|existing| {
-                    let request = existing.client_request_id;
-                    (request.client_id, request.session_epoch) == session
-                        && request.request_sequence <= acknowledged_through
-                })
-                .count();
+            let pruned = self.outcomes_through(session, acknowledged_through).count();
             for _ in 0..pruned {
                 add_delta_record_bound(&mut size, 64, 0)?;
             }
@@ -1612,9 +1604,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             acknowledged_through,
         });
         let mut retained_ids = self
-            .logical_command_deduplication
-            .keys()
-            .copied()
+            .outcomes_through(session, acknowledged_through)
             .collect::<BTreeSet<_>>();
         if let Some(staged) = &self.staged_command_delta {
             for edit in &staged.logical_outcome_edits {
@@ -1639,6 +1629,30 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             }
         }
         Ok(())
+    }
+
+    fn outcomes_through(
+        &self,
+        (client_id, session_epoch): (u128, u64),
+        acknowledged_through: u64,
+    ) -> impl Iterator<Item = LogicalCommandId> + '_ {
+        let first = LogicalCommandId {
+            client_request_id: ClientRequestId {
+                client_id,
+                session_epoch,
+                request_sequence: 0,
+            },
+            command_ordinal: 0,
+            kind: CommandKind::Read,
+        };
+        let last = ClientRequestId {
+            request_sequence: acknowledged_through,
+            ..first.client_request_id
+        };
+        self.logical_command_deduplication
+            .range(first..)
+            .map(|(id, _)| *id)
+            .take_while(move |id| id.client_request_id <= last)
     }
 
     fn retry_floor(&self, session: (u128, u64)) -> Option<u64> {

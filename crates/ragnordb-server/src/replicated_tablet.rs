@@ -4982,31 +4982,27 @@ fn reserve_memtable_admission(
         .storage()
         .memtable_pressure();
     if let Some(pressure) = pressure {
-        let pending_slots = tablet.pending_memtable_admission_count();
-        let next_count = pressure
-            .immutable_memtable_count
-            .checked_add(pending_slots)
-            .and_then(|count| count.checked_add(1));
-        let reserved_immutable_bytes = pending_slots
-            .checked_add(1)
-            .and_then(|slots| slots.checked_mul(pressure.active_limit_bytes));
-        let next_bytes = reserved_immutable_bytes
-            .and_then(|reserved| pressure.immutable_memtable_bytes.checked_add(reserved));
-        let (count_limit, byte_limit, node_stalled) = match class {
-            ragnordb_storage::lsm::MemoryClass::User => (
-                pressure.immutable_memtable_hard_count_limit,
-                pressure.immutable_memtable_hard_limit_bytes,
-                pressure.user_admission_throttled(),
-            ),
-            ragnordb_storage::lsm::MemoryClass::Progress => (
-                pressure.immutable_memtable_hard_count_limit,
-                pressure.immutable_memtable_hard_limit_bytes,
-                false,
-            ),
-        };
-        if node_stalled
-            || next_count.is_none_or(|count| count > count_limit)
-            || next_bytes.is_none_or(|bytes| bytes > byte_limit)
+        // Two consecutive generations always hold more than one active limit
+        // together, which bounds how many freezes the admitted bytes can cause.
+        let admitted = pressure
+            .active_bytes
+            .saturating_add(tablet.pending_memtable_admission_bytes())
+            .saturating_add(bytes);
+        let freezes = (admitted.saturating_sub(1) / pressure.active_limit_bytes)
+            .saturating_mul(2)
+            .min(tablet.pending_memtable_admission_count() + 1);
+        let frozen_bytes = freezes
+            .saturating_mul(pressure.active_limit_bytes)
+            .min(admitted);
+        let stalled = class == ragnordb_storage::lsm::MemoryClass::User
+            && pressure.user_admission_throttled();
+        if stalled
+            || pressure.immutable_memtable_count.saturating_add(freezes)
+                > pressure.immutable_memtable_hard_count_limit
+            || pressure
+                .immutable_memtable_bytes
+                .saturating_add(frozen_bytes)
+                > pressure.immutable_memtable_hard_limit_bytes
         {
             return Err(Error::ProposalUnavailable {
                 reason: match class {
@@ -8361,30 +8357,30 @@ mod tests {
         .unwrap();
         let applier = TabletCommandApplier::new(state_machine);
 
-        for index in 1..=4 {
+        for index in 1..=7 {
             let lease =
                 reserve_memtable_admission(&applier, 128, ragnordb_storage::lsm::MemoryClass::User)
                     .unwrap()
                     .unwrap();
             applier.retain_memtable_admission(ProposalPosition { term: 1, index }, Some(lease));
         }
-        assert_eq!(applier.pending_memtable_admission_count(), 4);
+        assert_eq!(applier.pending_memtable_admission_count(), 7);
         assert!(
             reserve_memtable_admission(&applier, 128, ragnordb_storage::lsm::MemoryClass::User,)
                 .is_err()
         );
-        assert_eq!(budget.user_used_bytes(), 512);
+        assert_eq!(budget.user_used_bytes(), 7 * 128);
 
         applier.release_memtable_admissions_through(2);
-        assert_eq!(applier.pending_memtable_admission_count(), 2);
-        for index in 5..=6 {
+        assert_eq!(applier.pending_memtable_admission_count(), 5);
+        for index in 8..=9 {
             let lease =
                 reserve_memtable_admission(&applier, 128, ragnordb_storage::lsm::MemoryClass::User)
                     .unwrap()
                     .unwrap();
             applier.retain_memtable_admission(ProposalPosition { term: 2, index }, Some(lease));
         }
-        assert_eq!(applier.pending_memtable_admission_count(), 4);
+        assert_eq!(applier.pending_memtable_admission_count(), 7);
         assert!(
             reserve_memtable_admission(&applier, 128, ragnordb_storage::lsm::MemoryClass::User,)
                 .is_err()

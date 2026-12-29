@@ -193,6 +193,15 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
             .len()
     }
 
+    pub fn pending_memtable_admission_bytes(&self) -> usize {
+        self.pending_memtable_reservations
+            .lock()
+            .expect("tablet admission reservation lock poisoned")
+            .values()
+            .map(MemoryReservation::bytes)
+            .sum()
+    }
+
     /// Drop proposal leases whose positions are covered by the applied prefix.
     /// This releases reservations for entries overwritten by a later leader.
     pub fn release_memtable_admissions_through(&self, applied_index: u64) {

@@ -1237,6 +1237,7 @@ impl TabletRequestContext {
         self.deadline = deadline;
         self.cancelled = cancelled;
         self.configured_timeout_ms = configured_timeout_ms;
+        self.gc_protection_required = false;
 
         self.check_active()
     }

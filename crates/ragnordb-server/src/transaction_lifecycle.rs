@@ -447,14 +447,12 @@ impl GcProtectionTracker {
                 let previous_deadline_ms = state
                     .published_deadline_ms
                     .expect("published floor must have a lease deadline");
-                if floor > previous_floor {
+                if floor > previous_floor || !self.lease_healthy.load(Ordering::Acquire) {
                     GcProtectionPublication::Update {
-                        floor,
+                        floor: floor.max(previous_floor),
                         deadline_ms: next_deadline_ms.max(previous_deadline_ms),
                     }
-                } else if !self.lease_healthy.load(Ordering::Acquire)
-                    || previous_deadline_ms <= renew_before_ms
-                {
+                } else if previous_deadline_ms <= renew_before_ms {
                     GcProtectionPublication::Renew {
                         deadline_ms: next_deadline_ms,
                     }
@@ -774,26 +772,43 @@ impl TransactionRuntime {
         now_ms: u64,
         timeout: Duration,
     ) -> Result<()> {
+        let register = |floor, deadline_ms| {
+            self.metadata_control.register_gc_protection(
+                self.owner_id,
+                AGGREGATE_GC_PROTECTION_ID,
+                floor,
+                deadline_ms,
+                now_ms,
+                timeout,
+            )
+        };
+        let update = |floor, deadline_ms| {
+            self.metadata_control.update_gc_protection(
+                self.owner_id,
+                AGGREGATE_GC_PROTECTION_ID,
+                floor,
+                deadline_ms,
+                now_ms,
+                timeout,
+            )
+        };
         let outcome = match publication {
             GcProtectionPublication::Register { floor, deadline_ms } => {
-                self.metadata_control.register_gc_protection(
-                    self.owner_id,
-                    AGGREGATE_GC_PROTECTION_ID,
-                    floor,
-                    deadline_ms,
-                    now_ms,
-                    timeout,
-                )?
+                match register(floor, deadline_ms)? {
+                    MetadataApplyOutcome::Rejected(
+                        MetadataRejection::GcProtectionRegistrationConflict { .. }
+                        | MetadataRejection::GcProtectionIdentityConflict { .. },
+                    ) => update(floor, deadline_ms)?,
+                    outcome => outcome,
+                }
             }
             GcProtectionPublication::Update { floor, deadline_ms } => {
-                self.metadata_control.update_gc_protection(
-                    self.owner_id,
-                    AGGREGATE_GC_PROTECTION_ID,
-                    floor,
-                    deadline_ms,
-                    now_ms,
-                    timeout,
-                )?
+                match update(floor, deadline_ms)? {
+                    MetadataApplyOutcome::Rejected(MetadataRejection::UnknownGcProtection {
+                        ..
+                    }) => register(floor, deadline_ms)?,
+                    outcome => outcome,
+                }
             }
             GcProtectionPublication::Renew { deadline_ms } => {
                 self.metadata_control.renew_gc_protection(
@@ -1863,6 +1878,17 @@ fn heartbeat_one(
     let request_id = status_read_request(txn_id, route.raft_group_id);
     let Some(current) = gateway.transaction_status(&route, request_id, txn_id, timeout)? else {
         metrics::record_heartbeat_failure();
+        if cached_status
+            .lease_deadline_ms
+            .is_some_and(|deadline_ms| deadline_ms <= unix_time_millis())
+        {
+            release_recovered_transaction_ownership(
+                &runtime.lifecycle,
+                &runtime.gc_protection_tracker,
+                txn_id,
+            );
+            return Ok(false);
+        }
         return Err(Error::TabletUnavailable {
             reason: format!(
                 "transaction status for recovery-owned transaction {} is unavailable",
@@ -2076,6 +2102,7 @@ pub fn clean_intents_once(
 
     let mut report = IntentCleanupReport::default();
     let mut expired_transactions = BTreeSet::new();
+    let mut first_error = None;
     for (table_id, route) in &routes {
         if shutdown.is_cancelled() {
             report.truncated = true;
@@ -2109,7 +2136,10 @@ pub fn clean_intents_once(
                     report.truncated = true;
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    break;
+                }
             };
             report.pages_scanned = report.pages_scanned.saturating_add(1);
             for intent in &batch.intents {
@@ -2118,14 +2148,16 @@ pub fn clean_intents_once(
                     break;
                 }
                 report.intents_scanned = report.intents_scanned.saturating_add(1);
-                clean_one_intent(
+                if let Err(error) = clean_one_intent(
                     gateway,
                     *table_id,
                     intent,
                     policy.timeout,
                     &mut report,
                     &mut expired_transactions,
-                )?;
+                ) {
+                    first_error.get_or_insert(error);
+                }
             }
             if shutdown.is_cancelled() {
                 break;
@@ -2157,7 +2189,7 @@ pub fn clean_intents_once(
     if route_page_has_more {
         report.truncated = true;
     }
-    Ok(report)
+    first_error.map_or(Ok(report), Err)
 }
 
 fn clean_one_intent(
@@ -3154,7 +3186,8 @@ mod tests {
                     |_| Ok(()),
                 )
                 .unwrap(),
-            Some(GcProtectionPublication::Renew {
+            Some(GcProtectionPublication::Update {
+                floor: Timestamp(10),
                 deadline_ms: renewed_deadline_ms,
             }),
         );

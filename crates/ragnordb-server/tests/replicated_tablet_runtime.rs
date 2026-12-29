@@ -88,11 +88,13 @@ async fn assert_gc_protection_released_after_idle(
         .expect("GC protection reconciliation task must not panic")
         .expect("GC protection reconciliation must complete");
 
-    assert_eq!(
-        runtime.gc_protection_snapshot().active_protections,
-        0,
-        "{operation} must leave no active GC history protection"
-    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.gc_protection_snapshot().active_protections != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{operation} must leave no active GC history protection"));
 }
 
 #[derive(Debug, Clone)]

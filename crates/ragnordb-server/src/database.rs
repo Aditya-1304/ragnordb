@@ -704,6 +704,21 @@ impl DatabaseServices {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<QueryStreamSummary> {
+        let result = self.stream_select(session, sql, sink, max_rows, max_bytes);
+        if let Err(error) = &result {
+            self.durability_gate.observe_error(error);
+        }
+        result
+    }
+
+    fn stream_select(
+        &self,
+        session: &mut SqlSession,
+        sql: &str,
+        sink: &mut dyn QueryResultSink,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<QueryStreamSummary> {
         let gc_protection_lease_state = self
             .transaction_runtime
             .as_ref()

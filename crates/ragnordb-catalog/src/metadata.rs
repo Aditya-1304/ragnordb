@@ -1673,7 +1673,8 @@ impl MetadataState {
                     .map(|replica| replica.replica_id.0)
                     .max()
             })
-            .unwrap_or(self.allocator.max_replica_id);
+            .unwrap_or(0)
+            .max(self.allocator.max_replica_id);
 
         MetadataApplyOutcome::TableCreated(MetadataTableCreated {
             table_id,

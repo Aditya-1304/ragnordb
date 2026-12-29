@@ -4,20 +4,20 @@
 //! aggregate adds the replicated transaction decision, retry state, and exact
 //! Raft boundary so a tablet backend can validate and publish one transition.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use ragnordb_common::{
     Error, Result,
     codec::TxnStatusRecord,
     command_codec::CachedTabletCommandOutcome,
     encoding::decode_row,
-    ids::{LogicalCommandId, RaftGroupId, ReplicaId, TableId, TabletId},
+    ids::{LogicalCommandId, RaftGroupId, ReplicaId, TableId, TabletId, TxnId},
 };
 
 use crate::{
     key::decode_row_key,
     lsm::RecoveryFrontier,
-    mvcc::{MvccDelta, MvccRecordEdit},
+    mvcc::{MEMTABLE_INDEX_ENTRY_OVERHEAD_BYTES, MvccDelta, MvccRecordEdit},
 };
 
 /// Maximum V1 encoded command-delta payload accepted by tablet storage.
@@ -102,47 +102,204 @@ pub struct CommandGenerationMetadata {
     pub frontier: RecoveryFrontier,
 }
 
-impl CommandGenerationMetadata {
-    /// Fold a validated transition into this generation's sparse metadata
-    /// projection, retaining only the latest edit for each logical identity.
-    pub(crate) fn absorb(&mut self, transition: Self) {
-        debug_assert_eq!(self.storage_identity, transition.storage_identity);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CommandMetadataKey {
+    TxnStatus(TxnId),
+    LogicalOutcome(LogicalCommandId),
+    LegacyOutcome(u128),
+    RetryFloor(u128, u64),
+}
 
-        for edit in transition.transaction_status_edits {
-            let TxnStatusEdit::Put { txn_id, .. } = &edit;
-            self.transaction_status_edits.retain(|existing| {
-                !matches!(existing, TxnStatusEdit::Put { txn_id: old_id, .. } if old_id == txn_id)
-            });
-            self.transaction_status_edits.push(edit);
+trait CommandMetadataEdit {
+    fn entry(&self) -> (CommandMetadataKey, usize);
+}
+
+const fn metadata_record_charge(key_bytes: usize, value_bytes: usize) -> usize {
+    MEMTABLE_INDEX_ENTRY_OVERHEAD_BYTES + key_bytes + value_bytes
+}
+
+fn outcome_charge(outcome: &CachedTabletCommandOutcome) -> usize {
+    size_of_val(outcome)
+        + match outcome {
+            CachedTabletCommandOutcome::Applied(_) => 0,
+            CachedTabletCommandOutcome::Rejected(rejection) => rejection.reason.len(),
         }
-        for edit in transition.logical_outcome_edits {
-            let id = match &edit {
-                LogicalOutcomeEdit::Put { id, .. } | LogicalOutcomeEdit::Delete { id } => id,
-            };
-            self.logical_outcome_edits.retain(|existing| {
-                !matches!(existing, LogicalOutcomeEdit::Put { id: old_id, .. } | LogicalOutcomeEdit::Delete { id: old_id } if old_id == id)
-            });
-            self.logical_outcome_edits.push(edit);
+}
+
+impl CommandMetadataEdit for TxnStatusEdit {
+    fn entry(&self) -> (CommandMetadataKey, usize) {
+        let Self::Put { txn_id, status } = self;
+        let payload = size_of_val(status)
+            + status.primary_key.len()
+            + status.participant_tablet_ids.len() * size_of::<u64>();
+        (
+            CommandMetadataKey::TxnStatus(*txn_id),
+            metadata_record_charge(size_of::<TxnId>(), payload),
+        )
+    }
+}
+
+impl CommandMetadataEdit for LogicalOutcomeEdit {
+    fn entry(&self) -> (CommandMetadataKey, usize) {
+        let (id, payload) = match self {
+            Self::Put { id, outcome } => (id, outcome_charge(outcome)),
+            Self::Delete { id } => (id, 0),
+        };
+        (
+            CommandMetadataKey::LogicalOutcome(*id),
+            metadata_record_charge(size_of_val(id), payload),
+        )
+    }
+}
+
+impl CommandMetadataEdit for LegacyOutcomeEdit {
+    fn entry(&self) -> (CommandMetadataKey, usize) {
+        let Self::Put {
+            client_id, outcome, ..
+        } = self;
+        (
+            CommandMetadataKey::LegacyOutcome(*client_id),
+            metadata_record_charge(size_of::<u128>(), outcome_charge(outcome)),
+        )
+    }
+}
+
+impl CommandMetadataEdit for RetryFloorEdit {
+    fn entry(&self) -> (CommandMetadataKey, usize) {
+        let Self::Advance {
+            client_id,
+            session_epoch,
+            ..
+        } = self;
+        (
+            CommandMetadataKey::RetryFloor(*client_id, *session_epoch),
+            metadata_record_charge(size_of::<(u128, u64)>(), size_of::<u64>()),
+        )
+    }
+}
+
+impl CommandGenerationMetadata {
+    fn entries(&self) -> HashMap<CommandMetadataKey, usize> {
+        let statuses = self.transaction_status_edits.iter().map(|e| e.entry());
+        let logical = self.logical_outcome_edits.iter().map(|e| e.entry());
+        let legacy = self.legacy_outcome_edits.iter().map(|e| e.entry());
+        let floors = self.retry_floor_edits.iter().map(|e| e.entry());
+        statuses
+            .chain(logical)
+            .chain(legacy)
+            .chain(floors)
+            .collect()
+    }
+
+    pub(crate) fn charge(&self) -> usize {
+        Self::BASE_CHARGE + self.entries().values().sum::<usize>()
+    }
+
+    const BASE_CHARGE: usize = metadata_record_charge(0, size_of::<Self>());
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveCommandMetadata {
+    metadata: CommandGenerationMetadata,
+    slots: HashMap<CommandMetadataKey, (usize, usize)>,
+    charge: usize,
+}
+
+impl ActiveCommandMetadata {
+    pub(crate) fn new(first: CommandGenerationMetadata) -> Self {
+        let mut active = Self {
+            metadata: CommandGenerationMetadata {
+                storage_identity: first.storage_identity,
+                transaction_status_edits: Vec::new(),
+                logical_outcome_edits: Vec::new(),
+                legacy_outcome_edits: Vec::new(),
+                retry_floor_edits: Vec::new(),
+                frontier: first.frontier,
+            },
+            slots: HashMap::new(),
+            charge: CommandGenerationMetadata::BASE_CHARGE,
+        };
+        active.absorb(first);
+        active
+    }
+
+    pub(crate) fn metadata(&self) -> &CommandGenerationMetadata {
+        &self.metadata
+    }
+
+    pub(crate) fn into_metadata(self) -> CommandGenerationMetadata {
+        self.metadata
+    }
+
+    pub(crate) fn charge(&self) -> usize {
+        self.charge
+    }
+
+    pub(crate) fn projected_charge(&self, incoming: &CommandGenerationMetadata) -> usize {
+        incoming
+            .entries()
+            .iter()
+            .fold(self.charge, |total, (key, charge)| {
+                total + charge - self.slots.get(key).map_or(0, |(_, previous)| *previous)
+            })
+    }
+
+    pub(crate) fn absorb(&mut self, transition: CommandGenerationMetadata) {
+        debug_assert_eq!(self.metadata.storage_identity, transition.storage_identity);
+        let Self {
+            metadata,
+            slots,
+            charge,
+        } = self;
+        upsert(
+            slots,
+            charge,
+            &mut metadata.transaction_status_edits,
+            transition.transaction_status_edits,
+        );
+        upsert(
+            slots,
+            charge,
+            &mut metadata.logical_outcome_edits,
+            transition.logical_outcome_edits,
+        );
+        upsert(
+            slots,
+            charge,
+            &mut metadata.legacy_outcome_edits,
+            transition.legacy_outcome_edits,
+        );
+        upsert(
+            slots,
+            charge,
+            &mut metadata.retry_floor_edits,
+            transition.retry_floor_edits,
+        );
+        metadata.frontier = transition.frontier;
+    }
+}
+
+fn upsert<E: CommandMetadataEdit>(
+    slots: &mut HashMap<CommandMetadataKey, (usize, usize)>,
+    total: &mut usize,
+    edits: &mut Vec<E>,
+    incoming: Vec<E>,
+) {
+    for edit in incoming {
+        let (key, charge) = edit.entry();
+        *total += charge;
+        match slots.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let (index, previous) = slot.get_mut();
+                *total -= *previous;
+                *previous = charge;
+                edits[*index] = edit;
+            }
+            Entry::Vacant(slot) => {
+                slot.insert((edits.len(), charge));
+                edits.push(edit);
+            }
         }
-        for edit in transition.legacy_outcome_edits {
-            let LegacyOutcomeEdit::Put { client_id, .. } = &edit;
-            self.legacy_outcome_edits.retain(|existing| {
-                !matches!(existing, LegacyOutcomeEdit::Put { client_id: old_id, .. } if old_id == client_id)
-            });
-            self.legacy_outcome_edits.push(edit);
-        }
-        for edit in transition.retry_floor_edits {
-            let RetryFloorEdit::Advance {
-                client_id,
-                session_epoch,
-                ..
-            } = &edit;
-            self.retry_floor_edits.retain(|existing| {
-                !matches!(existing, RetryFloorEdit::Advance { client_id: old_client, session_epoch: old_epoch, .. } if old_client == client_id && old_epoch == session_epoch)
-            });
-            self.retry_floor_edits.push(edit);
-        }
-        self.frontier = transition.frontier;
     }
 }
 

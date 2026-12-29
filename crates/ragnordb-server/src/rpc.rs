@@ -3565,19 +3565,14 @@ fn dispatch_message(
             let Some(attempt_id) = response.rpc_attempt_id else {
                 return;
             };
-            let pending_response = rpc_state
+            let mut pending_guard = rpc_state
                 .pending
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let pending_response = pending_guard
                 .get(&attempt_id)
                 .is_some_and(|pending| pending.target == source)
-                .then(|| {
-                    rpc_state
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&attempt_id)
-                })
+                .then(|| pending_guard.remove(&attempt_id))
                 .flatten();
             if let Some(pending_response) = pending_response {
                 let _ = pending_response

@@ -2227,7 +2227,7 @@ async fn handle_connection(
                             message.diagnostics.transport_received_at = Some(Instant::now());
                             record_cross_node_receive(&message);
                         }
-                        queue_raft_message(&inbound, message, item.wire_bytes)?;
+                        drop_when_full(queue_raft_message(&inbound, message, item.wire_bytes))?;
                     }
                     Ok(())
                 }
@@ -2248,7 +2248,7 @@ async fn handle_connection(
             }
         })();
 
-        if let Err(error) = result {
+        if let Err(error) = drop_when_full(result) {
             tracing::debug!(error = %error, "MultiRaft evented connection rejected a frame");
             return;
         }
@@ -2258,6 +2258,16 @@ async fn handle_connection(
         }
 
         read_buffer = payload;
+    }
+}
+
+fn drop_when_full(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            metrics::counter!("ragnordb_multiraft_inbound_dropped_total").increment(1);
+            Ok(())
+        }
+        result => result,
     }
 }
 

@@ -409,6 +409,7 @@ struct TabletLifecycleManager {
     writers: BTreeMap<RaftReplicaIdentity, NodeRaftWalHandle<LocalWal>>,
     tablet_handles: SharedTabletHandleRegistry,
     pending_retirements: BTreeSet<(RaftGroupId, ReplicaId)>,
+    cleaned_retirements: BTreeSet<RaftReplicaIdentity>,
     drain_jobs: DrainJobRegistry,
     metadata_control: Option<MetadataProposalClient>,
     pending_drain_proposals: Arc<Mutex<BTreeSet<(RaftGroupId, ReplicaId, u8)>>>,
@@ -456,6 +457,7 @@ impl TabletLifecycleManager {
             writers: BTreeMap::new(),
             tablet_handles,
             pending_retirements: BTreeSet::new(),
+            cleaned_retirements: BTreeSet::new(),
             drain_jobs,
             metadata_control: None,
             pending_drain_proposals: Arc::new(Mutex::new(BTreeSet::new())),
@@ -2000,7 +2002,7 @@ impl TabletLifecycleManager {
                 self.registry.mark_tombstoned(key)?;
             }
 
-            if active {
+            if active && !self.cleaned_retirements.contains(&identity) {
                 // This helper also covers the restart case where cleanup had
                 // already removed the in-memory reactor and WAL handle.
                 self.ensure_tombstone_writer(host, identity, true)?;
@@ -2016,6 +2018,7 @@ impl TabletLifecycleManager {
                         JoiningReplicaLifecycle::Retired,
                     )?;
                 }
+                self.cleaned_retirements.insert(identity);
             }
         }
         Ok(())

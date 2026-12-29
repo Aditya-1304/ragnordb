@@ -45,7 +45,7 @@ use std::{
 use crate::{
     key::decode_row_key,
     lsm::{
-        CommandGenerationMetadata, DEFAULT_TABLET_IMMUTABLE_HARD_COUNT,
+        ActiveCommandMetadata, CommandGenerationMetadata, DEFAULT_TABLET_IMMUTABLE_HARD_COUNT,
         DEFAULT_TABLET_IMMUTABLE_SOFT_COUNT, MemoryClass, MemoryReservation, MemtablePressure,
         NodeMemtableBudget, RecoveryFrontier, memory::MemtableCharge,
     },
@@ -1184,7 +1184,7 @@ pub struct MemtableMvccBackend {
     /// Monotonic identity assigned before each successful immutable freeze.
     next_immutable_generation_id: u64,
     /// Ordered command metadata belonging to the active MVCC generation.
-    active_command_metadata: Option<CommandGenerationMetadata>,
+    active_command_metadata: Option<ActiveCommandMetadata>,
     /// Metadata for the command currently being published through the tablet
     /// owner. It is consumed only after the MVCC edits have passed validation.
     pending_command_metadata: Option<CommandGenerationMetadata>,
@@ -1292,7 +1292,7 @@ impl ImmutableMemtableGeneration {
 
 /// Fixed managed-byte allowance for each ordered memtable record and index
 /// entry. Encoded key/value bytes are charged in addition to this allowance.
-const MEMTABLE_INDEX_ENTRY_OVERHEAD_BYTES: usize = 128;
+pub(crate) const MEMTABLE_INDEX_ENTRY_OVERHEAD_BYTES: usize = 128;
 
 fn immutable_memtable_limits(active_bytes: usize) -> Result<(usize, usize)> {
     let soft = active_bytes
@@ -3574,7 +3574,10 @@ impl MemtableMvccBackend {
             writes: std::mem::take(&mut self.writes),
             default_tombstones: std::mem::take(&mut self.default_tombstones),
             lock_tombstones: std::mem::take(&mut self.lock_tombstones),
-            command_metadata: std::mem::take(&mut self.active_command_metadata),
+            command_metadata: self
+                .active_command_metadata
+                .take()
+                .map(ActiveCommandMetadata::into_metadata),
             frontier: None,
             _charge: charge,
         });
@@ -3851,26 +3854,13 @@ impl MemtableMvccBackend {
         } else {
             self.projected_memtable_bytes(delta)?
         };
-        let current_metadata_bytes = self
-            .active_command_metadata
-            .as_ref()
-            .map(command_generation_metadata_charge)
-            .transpose()?
-            .unwrap_or(0);
-        let next_metadata_bytes = match incoming_metadata {
-            Some(incoming) if after_freeze => command_generation_metadata_charge(incoming)?,
-            Some(incoming) => {
-                let mut merged = self
-                    .active_command_metadata
-                    .clone()
-                    .unwrap_or_else(|| incoming.clone());
-                if self.active_command_metadata.is_some() {
-                    merged.absorb(incoming.clone());
-                }
-                command_generation_metadata_charge(&merged)?
-            }
-            None if after_freeze => 0,
-            None => current_metadata_bytes,
+        let active = self.active_command_metadata.as_ref();
+        let current_metadata_bytes = active.map_or(0, ActiveCommandMetadata::charge);
+        let next_metadata_bytes = match (incoming_metadata, active) {
+            (Some(incoming), Some(active)) if !after_freeze => active.projected_charge(incoming),
+            (Some(incoming), _) => incoming.charge(),
+            (None, _) if after_freeze => 0,
+            (None, _) => current_metadata_bytes,
         };
         if !after_freeze {
             projected = projected
@@ -3954,7 +3944,10 @@ impl MemtableMvccBackend {
             .ok_or_else(|| Error::TabletUnavailable {
                 reason: "immutable memtable generation identity overflowed".to_string(),
             })?;
-        let command_metadata = std::mem::take(&mut self.active_command_metadata);
+        let command_metadata = self
+            .active_command_metadata
+            .take()
+            .map(ActiveCommandMetadata::into_metadata);
         let frontier = command_metadata.as_ref().map(|metadata| metadata.frontier);
         let frozen = Arc::new(ImmutableMemtableGeneration {
             id: self.next_immutable_generation_id,
@@ -4136,11 +4129,12 @@ impl MemtableMvccBackend {
             add_memtable_record_charge(&mut bytes, key.len(), 0)?;
         }
         if let Some(metadata) = &self.active_command_metadata {
-            bytes = bytes
-                .checked_add(command_generation_metadata_charge(metadata)?)
-                .ok_or_else(|| Error::TabletUnavailable {
-                    reason: "active command metadata byte accounting overflowed".to_string(),
-                })?;
+            bytes =
+                bytes
+                    .checked_add(metadata.charge())
+                    .ok_or_else(|| Error::TabletUnavailable {
+                        reason: "active command metadata byte accounting overflowed".to_string(),
+                    })?;
         }
         Ok(bytes)
     }
@@ -4239,79 +4233,6 @@ fn memtable_record_charge(key_bytes: usize, value_bytes: usize) -> Result<usize>
         .ok_or_else(|| Error::TabletUnavailable {
             reason: "active memtable record charge overflowed".to_string(),
         })
-}
-
-fn command_generation_metadata_charge(metadata: &CommandGenerationMetadata) -> Result<usize> {
-    let mut total = std::mem::size_of::<CommandGenerationMetadata>();
-    add_memtable_record_charge(&mut total, 0, 0)?;
-
-    for edit in &metadata.transaction_status_edits {
-        let ragnordb_storage_status = match edit {
-            crate::lsm::TxnStatusEdit::Put { status, .. } => status,
-        };
-        let participants = ragnordb_storage_status
-            .participant_tablet_ids
-            .len()
-            .checked_mul(std::mem::size_of::<u64>())
-            .ok_or_else(metadata_charge_overflow)?;
-        let payload = std::mem::size_of_val(ragnordb_storage_status)
-            .checked_add(ragnordb_storage_status.primary_key.len())
-            .and_then(|bytes| bytes.checked_add(participants))
-            .ok_or_else(metadata_charge_overflow)?;
-        add_memtable_record_charge(&mut total, std::mem::size_of::<TxnId>(), payload)?;
-    }
-    for edit in &metadata.logical_outcome_edits {
-        let (id, outcome) = match edit {
-            crate::lsm::LogicalOutcomeEdit::Put { id, outcome } => (Some(id), Some(outcome)),
-            crate::lsm::LogicalOutcomeEdit::Delete { id } => (Some(id), None),
-        };
-        let key_bytes = id.map_or(0, std::mem::size_of_val);
-        let value_bytes = outcome
-            .map(cached_outcome_payload_charge)
-            .transpose()?
-            .unwrap_or(0);
-        add_memtable_record_charge(&mut total, key_bytes, value_bytes)?;
-    }
-    for edit in &metadata.legacy_outcome_edits {
-        let (client_id, outcome) = match edit {
-            crate::lsm::LegacyOutcomeEdit::Put {
-                client_id, outcome, ..
-            } => (*client_id, outcome),
-        };
-        add_memtable_record_charge(
-            &mut total,
-            std::mem::size_of_val(&client_id),
-            cached_outcome_payload_charge(outcome)?,
-        )?;
-    }
-    for _ in &metadata.retry_floor_edits {
-        add_memtable_record_charge(
-            &mut total,
-            std::mem::size_of::<(u128, u64)>(),
-            std::mem::size_of::<u64>(),
-        )?;
-    }
-    Ok(total)
-}
-
-fn cached_outcome_payload_charge(
-    outcome: &ragnordb_common::command_codec::CachedTabletCommandOutcome,
-) -> Result<usize> {
-    let diagnostic_bytes = match outcome {
-        ragnordb_common::command_codec::CachedTabletCommandOutcome::Applied(_) => 0,
-        ragnordb_common::command_codec::CachedTabletCommandOutcome::Rejected(rejection) => {
-            rejection.reason.len()
-        }
-    };
-    std::mem::size_of_val(outcome)
-        .checked_add(diagnostic_bytes)
-        .ok_or_else(metadata_charge_overflow)
-}
-
-fn metadata_charge_overflow() -> Error {
-    Error::TabletUnavailable {
-        reason: "command metadata memtable accounting overflowed".to_string(),
-    }
 }
 
 fn validate_mvcc_delta(delta: &MvccDelta) -> Result<()> {
@@ -4543,7 +4464,7 @@ impl MvccBackend for MemtableMvccBackend {
             if let Some(active) = &mut self.active_command_metadata {
                 active.absorb(metadata);
             } else {
-                self.active_command_metadata = Some(metadata);
+                self.active_command_metadata = Some(ActiveCommandMetadata::new(metadata));
             }
             self.command_generation_mode = true;
         }
@@ -4575,7 +4496,7 @@ impl MvccBackend for MemtableMvccBackend {
         if self
             .active_command_metadata
             .as_ref()
-            .is_some_and(|active| active.storage_identity != metadata.storage_identity)
+            .is_some_and(|active| active.metadata().storage_identity != metadata.storage_identity)
         {
             return Err(Error::InvalidArgument(
                 "tablet command metadata changed replica identity within one active generation"
@@ -4600,7 +4521,7 @@ impl MvccBackend for MemtableMvccBackend {
         let Some(budget) = self.memtable_budget.as_ref() else {
             return Ok(());
         };
-        let bytes = command_generation_metadata_charge(&metadata)?;
+        let bytes = metadata.charge();
         let reservation = budget.reserve(MemoryClass::Progress, bytes)?;
         let base = self
             .restored_base
@@ -5639,6 +5560,7 @@ mod tests {
                 .active_command_metadata
                 .as_ref()
                 .unwrap()
+                .metadata()
                 .frontier,
             RecoveryFrontier::ReplicatedTablet {
                 raft_group_id: RaftGroupId(1),
@@ -5722,7 +5644,10 @@ mod tests {
             }
         );
         assert_eq!(
-            storage.backend.active_command_metadata,
+            storage
+                .backend
+                .active_command_metadata
+                .map(ActiveCommandMetadata::into_metadata),
             Some(third_metadata)
         );
     }

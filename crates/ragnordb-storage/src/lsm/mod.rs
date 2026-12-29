@@ -10,6 +10,7 @@ pub mod internal_key;
 pub mod memory;
 pub mod value;
 
+pub(crate) use command_delta::ActiveCommandMetadata;
 pub use command_delta::{
     CommandDelta, CommandGenerationMetadata, LegacyOutcomeEdit, LogicalOutcomeEdit,
     MAX_COMMAND_DELTA_BYTES, RetryFloorEdit, TabletStorageIdentity, TxnStatusEdit,

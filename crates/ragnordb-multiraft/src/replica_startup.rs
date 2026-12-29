@@ -34,7 +34,7 @@ use crate::{
         load_durable_group_bootstrap,
     },
     runtime::{AppliedRaftFrontier, RaftReadyLoop, ReadyLoopError},
-    snapshot::{TabletSnapshotIntegrationError, raft_pointer_for_tablet},
+    snapshot::{TabletSnapshotIntegrationError, TabletSnapshotTransfer, raft_pointer_for_tablet},
     storage::{
         adapter::{RaftLogStoreAdapter, RaftStableStoreAdapter, RaftStorageAdapters},
         codec::{DurableRaftEntryPayload, RaftReplicaIdentity},
@@ -250,6 +250,7 @@ pub fn recover_tablet_replica<W: RaftWal>(
         return Err(TabletReplicaStartupError::RecoveredIdentityMismatch);
     }
 
+    let mut core_snapshot = None;
     let (mut tablet, mut applied_frontier) = match recovered.snapshot() {
         Some(raft_pointer) => {
             let image = snapshot_store.load_verified_by_name(&raft_pointer.file_name)?;
@@ -269,6 +270,10 @@ pub fn recover_tablet_replica<W: RaftWal>(
                 memtable_budget.clone(),
                 DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
             )?;
+            core_snapshot = Some((
+                raft_pointer,
+                TabletSnapshotTransfer::from_image(image)?.into_core_snapshot(),
+            ));
             (
                 TabletCommandApplier::new(restored.state_machine),
                 Some(AppliedRaftFrontier::new(
@@ -364,6 +369,9 @@ pub fn recover_tablet_replica<W: RaftWal>(
     let persistence = RaftWalStorage::from_recovered(wal, recovered, durable_end_lsn)?;
     let mut ready_loop = RaftReadyLoop::new(raft, persistence);
 
+    if let Some((pointer, snapshot)) = core_snapshot {
+        ready_loop.restore_persisted_snapshot(pointer, snapshot)?;
+    }
     if let Some(frontier) = applied_frontier {
         ready_loop.advance_applied_frontier(frontier)?;
     }
@@ -412,6 +420,7 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
         ));
     }
 
+    let mut core_snapshot = None;
     let (mut tablet, mut applied_frontier) = match recovered.snapshot() {
         Some(raft_pointer) => {
             let image = snapshot_store.load_verified_by_name(&raft_pointer.file_name)?;
@@ -430,6 +439,10 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
                 memtable_budget.clone(),
                 DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
             )?;
+            core_snapshot = Some((
+                raft_pointer,
+                TabletSnapshotTransfer::from_image(image)?.into_core_snapshot(),
+            ));
             (
                 TabletCommandApplier::new(restored.state_machine),
                 Some(AppliedRaftFrontier::new(
@@ -540,6 +553,9 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
         .map_err(|error| TabletReplicaStartupError::RaftInitialization(format!("{error:?}")))?;
     let persistence = RaftWalStorage::from_recovered(wal, recovered, durable_end_lsn)?;
     let mut ready_loop = RaftReadyLoop::new(raft, persistence);
+    if let Some((pointer, snapshot)) = core_snapshot {
+        ready_loop.restore_persisted_snapshot(pointer, snapshot)?;
+    }
     if let Some(frontier) = applied_frontier {
         ready_loop.advance_applied_frontier(frontier)?;
     }
