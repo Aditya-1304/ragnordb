@@ -593,6 +593,9 @@ impl TabletLifecycleManager {
         }
 
         let state = metadata.state_snapshot();
+        if let Some(store) = self.memtable_budget.table_store() {
+            store.advance_gc_safe_point(state.gc_safe_point());
+        }
         if state.cluster_id() != Some(self.config.cluster_id.as_deref().unwrap_or_default()) {
             return Ok(());
         }

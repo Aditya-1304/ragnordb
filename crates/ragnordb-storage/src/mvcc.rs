@@ -1918,6 +1918,27 @@ impl<B: MvccBackend> MvccEngine<B> {
         Ok(())
     }
 
+    fn is_superseded(&self, key: &[u8], timestamp: Timestamp) -> Result<bool> {
+        let mut resume_after = None;
+        loop {
+            let page = self.backend.write_page(
+                key,
+                Excluded(timestamp),
+                Unbounded,
+                resume_after,
+                MvccCursorDirection::Reverse,
+                1,
+            )?;
+            let Some((newest, write)) = page.writes.first() else {
+                return Ok(false);
+            };
+            if write.op != WriteKind::Rollback {
+                return Ok(true);
+            }
+            resume_after = Some(*newest);
+        }
+    }
+
     fn is_exactly_applied(
         &self,
         key: &[u8],
@@ -1964,9 +1985,12 @@ impl<B: MvccBackend> MvccEngine<B> {
         commit_ts: Timestamp,
     ) -> Result<bool> {
         let mut applied = 0;
+        let mut superseded = 0;
 
         for (key, mutation) in mutations {
-            if self.is_exactly_applied(key, mutation, start_ts, commit_ts)? {
+            if self.is_superseded(key, commit_ts)? {
+                superseded += 1;
+            } else if self.is_exactly_applied(key, mutation, start_ts, commit_ts)? {
                 applied += 1;
             }
         }
@@ -1975,7 +1999,7 @@ impl<B: MvccBackend> MvccEngine<B> {
             return Ok(false);
         }
 
-        if applied == mutations.len() {
+        if applied + superseded == mutations.len() {
             return Ok(true);
         }
 
@@ -2161,7 +2185,16 @@ impl<B: MvccBackend> MvccEngine<B> {
             return Ok(None);
         }
 
-        let lock = self.backend.get_lock(key)?.ok_or_else(|| {
+        let lock = self.backend.get_lock(key)?;
+        if lock
+            .as_ref()
+            .is_none_or(|lock| lock.txn_id != txn_id || lock.start_timestamp != start_ts)
+            && self.backend.get_write(key, start_ts)?.is_none()
+            && self.is_superseded(key, commit_ts)?
+        {
+            return Ok(None);
+        }
+        let lock = lock.ok_or_else(|| {
             Error::WriteConflict(format!(
                 "transaction {} has no intent to commit at start timestamp {}",
                 txn_id.0, start_ts.0
@@ -2239,6 +2272,7 @@ impl<B: MvccBackend> MvccEngine<B> {
 
         let mut resume_after = None;
         let mut rollback_witness = None;
+        let mut newest_commit = None;
         loop {
             let page = self.backend.write_page(
                 key,
@@ -2251,11 +2285,8 @@ impl<B: MvccBackend> MvccEngine<B> {
             for (stored_write_ts, write) in &page.writes {
                 validate_write_record(*stored_write_ts, write)?;
 
-                if write.start_timestamp == start_ts && write.op != WriteKind::Rollback {
-                    return Err(Error::WriteConflict(format!(
-                        "transaction starting at timestamp {} is already committed",
-                        start_ts.0
-                    )));
+                if write.op != WriteKind::Rollback {
+                    newest_commit = Some((*stored_write_ts, write.start_timestamp));
                 }
                 if *stored_write_ts == start_ts {
                     if write.start_timestamp != start_ts || write.op != WriteKind::Rollback {
@@ -2272,6 +2303,13 @@ impl<B: MvccBackend> MvccEngine<B> {
                 break;
             }
             resume_after = page.writes.last().map(|(timestamp, _)| *timestamp);
+        }
+
+        if newest_commit.is_some_and(|(_, newest_start)| newest_start == start_ts) {
+            return Err(Error::WriteConflict(format!(
+                "transaction starting at timestamp {} is already committed",
+                start_ts.0
+            )));
         }
 
         if rollback_witness.is_some() {
@@ -2295,6 +2333,10 @@ impl<B: MvccBackend> MvccEngine<B> {
             .as_ref()
             .is_some_and(|lock| lock.txn_id != txn_id || lock.start_timestamp != start_ts);
         let locked_op = lock.filter(|_| !foreign_lock).map(|lock| lock.op);
+
+        if locked_op.is_none() && newest_commit.is_some_and(|(newest, _)| newest > start_ts) {
+            return Ok(None);
+        }
 
         match locked_op {
             Some(WriteKind::Put) => {

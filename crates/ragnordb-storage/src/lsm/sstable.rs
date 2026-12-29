@@ -3,6 +3,7 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, BufWriter, Write},
+    iter::Peekable,
     ops::Bound::{self, Excluded, Included, Unbounded},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -18,7 +19,7 @@ use std::{
 use bloom_bloom::BloomFilter;
 use ragnordb_common::{
     Error, Result,
-    codec::{LockRecord, WriteRecord},
+    codec::{LockRecord, WriteKind, WriteRecord},
     ids::{RaftGroupId, ReplicaId, TableId, TabletId, Timestamp},
 };
 
@@ -608,6 +609,85 @@ impl Iterator for Merge<'_> {
     }
 }
 
+struct VersionGc<'a> {
+    boundary: Timestamp,
+    writes: Peekable<Merge<'a>>,
+    ahead: RowHistory,
+    written: RowHistory,
+    collected: BTreeSet<Timestamp>,
+}
+
+#[derive(Default)]
+struct RowHistory {
+    prefix: Vec<u8>,
+    covered: bool,
+}
+
+impl RowHistory {
+    fn collect(
+        &mut self,
+        boundary: Timestamp,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<Option<Timestamp>> {
+        let (prefix, timestamp) = split_versioned(key)?;
+        if prefix != self.prefix {
+            self.prefix = prefix.to_vec();
+            self.covered = false;
+        }
+        if timestamp > boundary {
+            return Ok(None);
+        }
+        let write = decode_write_value(value.map(<[u8]>::to_vec))?;
+        if write.op == WriteKind::Rollback {
+            return Ok(None);
+        }
+        Ok(std::mem::replace(&mut self.covered, true).then_some(write.start_timestamp))
+    }
+}
+
+impl<'a> VersionGc<'a> {
+    fn new(tables: &'a [Arc<Table>], boundary: Timestamp) -> Result<Self> {
+        Ok(Self {
+            boundary,
+            writes: Merge::new(tables, &namespace_prefix(RecordNamespace::Write))?.peekable(),
+            ahead: RowHistory::default(),
+            written: RowHistory::default(),
+            collected: BTreeSet::new(),
+        })
+    }
+
+    fn drops(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<bool> {
+        if key.starts_with(&namespace_prefix(RecordNamespace::Write)) {
+            return Ok(self.written.collect(self.boundary, key, value)?.is_some());
+        }
+        if !key.starts_with(&namespace_prefix(RecordNamespace::Default)) {
+            return Ok(false);
+        }
+        let (prefix, start) = split_versioned(key)?;
+        self.advance(&prefix[2..])?;
+        Ok(self.ahead.prefix.get(2..) == Some(&prefix[2..]) && self.collected.contains(&start))
+    }
+
+    fn advance(&mut self, row: &[u8]) -> Result<()> {
+        let namespace = namespace_prefix(RecordNamespace::Write);
+        while let Some(record) = self.writes.next_if(|record| {
+            record.as_ref().map_or(true, |(key, _)| {
+                key.starts_with(&namespace)
+                    && split_versioned(key).map_or(true, |(prefix, _)| &prefix[2..] <= row)
+            })
+        }) {
+            let (key, value) = record?;
+            if !key.starts_with(&self.ahead.prefix) || self.ahead.prefix.is_empty() {
+                self.collected.clear();
+            }
+            self.collected
+                .extend(self.ahead.collect(self.boundary, &key, value.as_deref())?);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn load_generation(tables: &[Arc<Table>]) -> Result<ImmutableMemtableGeneration> {
     let mut generation = ImmutableMemtableGeneration::default();
     for record in Merge::new(tables, &namespace_prefix(RecordNamespace::Default))? {
@@ -799,6 +879,7 @@ enum FlushTask {
 pub struct TableStore {
     root: PathBuf,
     next_id: AtomicU64,
+    gc_safe_point: AtomicU64,
     flushes: mpsc::Sender<FlushTask>,
     compactions: mpsc::Sender<Arc<TabletFiles>>,
 }
@@ -847,9 +928,15 @@ impl TableStore {
         Ok(Arc::new(Self {
             root,
             next_id: AtomicU64::new(last_id + 1),
+            gc_safe_point: AtomicU64::new(0),
             flushes,
             compactions,
         }))
+    }
+
+    pub fn advance_gc_safe_point(&self, safe_point: Timestamp) {
+        self.gc_safe_point
+            .fetch_max(safe_point.0, Ordering::Relaxed);
     }
 
     fn directory(&self, group: RaftGroupId, replica: ReplicaId) -> PathBuf {
@@ -1192,10 +1279,21 @@ impl TabletFiles {
                 .iter()
                 .map(|table| table.defaults + table.writes)
                 .sum::<u64>();
+            let boundary = Timestamp(self.store.gc_safe_point.load(Ordering::Relaxed));
             let table = self.write_table(entries as usize, |writer| {
+                let mut gc = (start == 0 && boundary.0 > 0)
+                    .then(|| VersionGc::new(&inputs, boundary))
+                    .transpose()?;
                 for record in Merge::new(&inputs, &[])? {
                     let (key, value) = record?;
-                    if value.is_some() || start > 0 {
+                    if value.is_none() && start == 0 {
+                        continue;
+                    }
+                    let drops = match &mut gc {
+                        Some(gc) => gc.drops(&key, value.as_deref())?,
+                        None => false,
+                    };
+                    if !drops {
                         writer.add(&key, value.as_deref())?;
                     }
                 }
@@ -1328,5 +1426,101 @@ impl ImmutableMemtableSink for TabletFilesOwner {
             .flushes
             .send(FlushTask::Flush(self.0.clone(), generation))
             .map_err(|_| FlushHandoffError::Closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_reclaims_only_superseded_versions_below_the_safe_point() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TableStore::open(root.path()).unwrap();
+        let identity = TabletStorageIdentity {
+            tablet_id: TabletId(1),
+            table_id: TableId(1),
+            raft_group_id: RaftGroupId(1),
+            replica_id: ReplicaId(1),
+        };
+        let owner = store.create(identity);
+        let row = ragnordb_common::encoding::encode_row(&ragnordb_common::codec::Row {
+            values: vec![ragnordb_common::codec::Value::Int(1)],
+        })
+        .unwrap();
+        let history = [
+            (b"a", 10, WriteKind::Put),
+            (b"a", 20, WriteKind::Put),
+            (b"a", 25, WriteKind::Rollback),
+            (b"a", 30, WriteKind::Put),
+            (b"a", 50, WriteKind::Put),
+            (b"b", 10, WriteKind::Put),
+            (b"b", 20, WriteKind::Delete),
+            (b"c", 30, WriteKind::Put),
+        ];
+        for table in 0..COMPACTION_TABLES as u64 {
+            let mut generation = ImmutableMemtableGeneration::default();
+            generation.id = table;
+            generation.frontier = Some(RecoveryFrontier::ReplicatedTablet {
+                raft_group_id: RaftGroupId(1),
+                replica_id: ReplicaId(1),
+                applied_index: table + 1,
+                applied_term: 1,
+            });
+            for (_, (key, at, op)) in history
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index as u64 % COMPACTION_TABLES as u64 == table)
+            {
+                let start = Timestamp(if *op == WriteKind::Rollback {
+                    *at
+                } else {
+                    at - 1
+                });
+                generation.writes.entry(key.to_vec()).or_default().insert(
+                    Timestamp(*at),
+                    WriteRecord {
+                        start_timestamp: start,
+                        commit_timestamp: Timestamp(*at),
+                        op: *op,
+                    },
+                );
+                if *op == WriteKind::Put {
+                    generation
+                        .default
+                        .entry(key.to_vec())
+                        .or_default()
+                        .insert(start, row.clone());
+                }
+            }
+            if table == 0 {
+                let intents = generation.default.entry(b"a".to_vec()).or_default();
+                intents.insert(Timestamp(5), row.clone());
+            }
+            owner.0.flush(&generation).unwrap();
+        }
+        store.advance_gc_safe_point(Timestamp(40));
+        store.advance_gc_safe_point(Timestamp(1));
+        owner.0.compact().unwrap();
+
+        let tables = lock(&owner.0.state).tables.clone();
+        assert_eq!(tables.len(), 1);
+        let kept = load_generation(&tables).unwrap();
+        let timestamps = |key: &[u8]| {
+            let at = |versions: Option<Vec<u64>>| versions.unwrap_or_default();
+            (
+                at(kept
+                    .writes
+                    .get(key)
+                    .map(|v| v.keys().map(|t| t.0).collect())),
+                at(kept
+                    .default
+                    .get(key)
+                    .map(|v| v.keys().map(|t| t.0).collect())),
+            )
+        };
+        assert_eq!(timestamps(b"a"), (vec![25, 30, 50], vec![5, 29, 49]));
+        assert_eq!(timestamps(b"b"), (vec![20], vec![]));
+        assert_eq!(timestamps(b"c"), (vec![30], vec![29]));
     }
 }
