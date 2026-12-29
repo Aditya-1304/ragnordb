@@ -863,6 +863,8 @@ pub struct DatabaseStatus {
     pub wal_last_sync_nanos: u64,
 }
 
+const CHECKPOINT_INTERVAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// result returned only after the complete live checkpoint workflow succeeds
 #[must_use = "checkpoint publication contains the durable and retention boundaries"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1070,6 +1072,7 @@ impl LocalDatabase {
         let wal_config = WalConfig {
             dir: wal_dir.clone(),
             identity: WalIdentity::new(node_id.0, 1, 1),
+            max_record_size: 2 * wal::config::DEFAULT_MAX_RECORD_SIZE,
             ..WalConfig::default()
         };
 
@@ -1593,6 +1596,23 @@ impl LocalDatabase {
         }
     }
 
+    pub(crate) async fn checkpoint_if_due(database: &SharedLocalDatabase) -> Result<()> {
+        let due = {
+            let runtime = database.lock().await;
+            runtime.checkpoint_adapter.as_ref().is_some_and(|adapter| {
+                adapter.durable_lsn().as_u64()
+                    >= runtime
+                        .checkpoint_replay_frontier
+                        .as_u64()
+                        .saturating_add(CHECKPOINT_INTERVAL_BYTES)
+            })
+        };
+        if due {
+            let _ = Self::publish_checkpoint(database).await?;
+        }
+        Ok(())
+    }
+
     /// execute one SQL statement through the connection's SQL session
     ///
     /// every statement, including reads and metadata inspection, is rejected
@@ -1727,11 +1747,11 @@ impl LocalDatabase {
                 .allocate_commit_timestamp(previous_timestamp)?
         };
 
-        let tables = self
+        let executor = self
             .executor
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .capture_snapshot_tables()?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tables = executor.capture_snapshot_tables()?;
         // durable runtimes use A-WAL's complete physical frontier. This includes
         // previously published checkpoint pointer and marker records, allowing
         // later checkpoints to make obsolete checkpoint metadata reclaimable
@@ -1742,18 +1762,9 @@ impl LocalDatabase {
             .checkpoint_adapter
             .as_ref()
             .map(|adapter| adapter.durable_lsn().as_u64())
-            .unwrap_or_else(|| {
-                self.executor
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .replay_from_end_lsn()
-            });
-        let max_table_id = self
-            .executor
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .catalog()
-            .table_id_high_water_mark();
+            .unwrap_or_else(|| executor.replay_from_end_lsn());
+        let max_table_id = executor.catalog().table_id_high_water_mark();
+        drop(executor);
         let max_transaction_id = self
             .transaction_manager
             .lock()

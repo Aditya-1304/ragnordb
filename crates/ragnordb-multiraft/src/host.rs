@@ -34,6 +34,7 @@ use crate::{
     meta::{MetadataReconcileAction, MetadataReconcileActionKind},
     runtime::{
         RaftReadyLoop, RaftReadyStateMachine, RaftSnapshotStore, ReadyApplyError, ReadyLoopError,
+        SnapshotCourier,
     },
     storage::{
         codec::RaftReplicaIdentity,
@@ -117,7 +118,7 @@ impl Default for MultiRaftTurnBudget {
             max_ready_generations: 1,
             max_apply_entries: 128,
             max_apply_bytes: 4 * 1024 * 1024,
-            max_snapshot_bytes: 4 * 1024 * 1024,
+            max_snapshot_bytes: usize::MAX,
         }
     }
 }
@@ -153,7 +154,7 @@ impl Default for MultiRaftHostConfig {
             max_pending_message_bytes: 64 * 1024 * 1024,
             max_pending_group_messages: 2 * 1024,
             max_pending_group_message_bytes: 16 * 1024 * 1024,
-            max_proposal_bytes: 16 * 1024 * 1024,
+            max_proposal_bytes: 1024 * 1024,
             max_pending_persistence_groups: 64,
             max_pending_persistence_records: 4096,
             max_pending_persistence_bytes: 64 * 1024 * 1024,
@@ -1364,7 +1365,10 @@ where
     /// states themselves, so retain them until the bounded host turn can
     /// publish the group-tagged completion without dropping it.
     deferred_read_states: Vec<ReadState>,
+    courier: Option<Box<dyn SnapshotCourier>>,
 }
+
+const COMPACTION_INTERVAL_ENTRIES: u64 = 8192;
 
 /// Remove compatibility-path ReadStates which no longer belong to the exact
 /// local leader term. Direct host operations can finish a Ready generation
@@ -1398,7 +1402,45 @@ where
             state_machine,
             snapshot_store,
             deferred_read_states: Vec::new(),
+            courier: None,
         }
+    }
+
+    pub fn with_snapshot_courier(mut self, courier: Option<Box<dyn SnapshotCourier>>) -> Self {
+        self.courier = courier;
+        self
+    }
+
+    fn dispatch_snapshots(&self, outbound: Vec<RaftMessageEnvelope>) -> Vec<RaftMessageEnvelope> {
+        if let Some(courier) = &self.courier
+            && let Some(snapshot) = self.ready_loop.raft().latest_snapshot()
+        {
+            for message in &outbound {
+                if matches!(message.msg, Message::InstallSnapshot(_)) {
+                    courier.send(message.to, snapshot);
+                }
+            }
+        }
+        outbound
+    }
+
+    fn maintain_log(&mut self) -> Result<(), HostedGroupError> {
+        let Some(courier) = &mut self.courier else {
+            return Ok(());
+        };
+        if let Some(snapshot) = courier.receive() {
+            self.ready_loop
+                .offer_snapshot(snapshot)
+                .map_err(classify_ready_error)?;
+        }
+        self.ready_loop
+            .compact_log(
+                &self.state_machine,
+                &mut self.snapshot_store,
+                COMPACTION_INTERVAL_ENTRIES,
+            )
+            .map_err(classify_apply_error)?;
+        self.ready_loop.reclaim_wal().map_err(classify_ready_error)
     }
 
     pub fn ready_loop(&self) -> &RaftReadyLoop<W, LS, SS> {
@@ -1416,11 +1458,13 @@ where
             .map_err(classify_apply_error)?;
 
         Ok(HostedGroupTurn {
-            outbound: progress
-                .persistence_safe_messages
-                .into_iter()
-                .chain(progress.apply_dependent_messages)
-                .collect(),
+            outbound: self.dispatch_snapshots(
+                progress
+                    .persistence_safe_messages
+                    .into_iter()
+                    .chain(progress.apply_dependent_messages)
+                    .collect(),
+            ),
             read_states: progress.read_states,
             ready_generations: progress.ready_generations,
             apply_entries: progress.apply_entries,
@@ -1447,11 +1491,13 @@ where
             .map_err(classify_apply_error)?;
 
         Ok(HostedGroupTurn {
-            outbound: progress
-                .persistence_safe_messages
-                .into_iter()
-                .chain(progress.apply_dependent_messages)
-                .collect(),
+            outbound: self.dispatch_snapshots(
+                progress
+                    .persistence_safe_messages
+                    .into_iter()
+                    .chain(progress.apply_dependent_messages)
+                    .collect(),
+            ),
             read_states: progress.read_states,
             ready_generations: progress.ready_generations,
             apply_entries: progress.apply_entries,
@@ -1862,6 +1908,11 @@ where
             return Ok(turn);
         }
 
+        self.maintain_log()?;
+        if self.ready_loop.has_pending_work() {
+            return self.prepare_ready_budgeted(budget);
+        }
+
         self.ready_loop.tick(ticks).map_err(classify_ready_error)?;
         let after_tick = self.prepare_ready_budgeted(budget);
         match after_tick {
@@ -1913,6 +1964,13 @@ where
             return Ok(turn);
         }
 
+        self.maintain_log()?;
+        if self.ready_loop.has_pending_work() {
+            return Err(HostedGroupError::Retryable(
+                "log maintenance produced a Ready generation".to_string(),
+            ));
+        }
+
         self.ready_loop
             .step_with_transport_receive_time(message, transport_received_at)
             .map_err(classify_ready_error)?;
@@ -1937,11 +1995,13 @@ where
             .map_err(classify_apply_error)?;
 
         Ok(HostedGroupTurn {
-            outbound: progress
-                .persistence_safe_messages
-                .into_iter()
-                .chain(progress.apply_dependent_messages)
-                .collect(),
+            outbound: self.dispatch_snapshots(
+                progress
+                    .persistence_safe_messages
+                    .into_iter()
+                    .chain(progress.apply_dependent_messages)
+                    .collect(),
+            ),
             read_states: progress.read_states,
             ready_generations: 0,
             apply_entries: progress.apply_entries,
@@ -3270,7 +3330,7 @@ where
                 max_ready_generations: 1,
                 max_apply_entries: 128,
                 max_apply_bytes: 4 * 1024 * 1024,
-                max_snapshot_bytes: 4 * 1024 * 1024,
+                max_snapshot_bytes: usize::MAX,
             },
         )
         .map(|turn| {
