@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use raft::types::{ConfChange, ConfChangeKind, ConfState};
+use raft::types::{ConfChange, ConfChangeKind, ConfState, promotion_floor};
 use ragnordb_common::{
     ids::{NodeId, ReplicaId},
     metadata_codec::{DesiredReplicaPlacement, DesiredReplicaRole},
@@ -114,8 +114,8 @@ pub fn plan_membership_reconciliation(
                     .copied()
                     .unwrap_or(false);
             if not_ready
-                || match_index < observation.commit_index
-                || apply_index < observation.commit_index
+                || match_index < promotion_floor(observation.commit_index)
+                || apply_index < promotion_floor(observation.commit_index)
             {
                 return Ok(MembershipDecision::WaitForCatchUp {
                     replica_id: *replica_id,
@@ -157,7 +157,7 @@ pub fn plan_membership_reconciliation(
                     .get(&ReplicaId::from_raft(*replica_id))
                     .copied()
                     .unwrap_or(0);
-                (match_index < observation.commit_index)
+                (match_index < promotion_floor(observation.commit_index))
                     .then_some((ReplicaId::from_raft(*replica_id), match_index))
             }) {
                 return Ok(MembershipDecision::WaitForCatchUp {

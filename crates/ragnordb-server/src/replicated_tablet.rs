@@ -1573,6 +1573,14 @@ impl HostedRaftGroup for ReplicatedTabletGroupProxy {
         Self::next_timer_delay_ticks(self)
     }
 
+    fn is_leader(&self) -> bool {
+        self.status
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .role
+            == Some(MultiRaftRole::Leader)
+    }
+
     fn tick_and_drain(
         &mut self,
         ticks: u64,

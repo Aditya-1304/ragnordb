@@ -335,6 +335,11 @@ pub fn recover_tablet_replica<W: RaftWal>(
                 },
                 command,
             )?;
+        } else {
+            tablet
+                .state_machine_mut()
+                .apply_frontier_only_at(entry.record.index, entry.record.term)
+                .map_err(TabletApplyError::FatalApply)?;
         }
 
         applied_index = entry.record.index;
@@ -501,6 +506,11 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
                 },
                 command,
             )?;
+        } else {
+            tablet
+                .state_machine_mut()
+                .apply_frontier_only_at(entry.record.index, entry.record.term)
+                .map_err(TabletApplyError::FatalApply)?;
         }
         applied_index = entry.record.index;
         applied_frontier = Some(AppliedRaftFrontier::new(

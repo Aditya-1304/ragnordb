@@ -15,7 +15,6 @@ use std::{
 use ragnordb_common::{
     Error, Result,
     ids::{NodeId, RaftGroupId, ReplicaId, TabletId},
-    metadata_codec::DesiredReplicaPlacement,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +45,6 @@ impl DrainReplicaJobStage {
 
 /// Durable identity and desired-placement checkpoints for one drain action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DrainReplicaJobRecord {
     pub cluster_id: String,
     pub node_id: NodeId,
@@ -55,13 +53,6 @@ pub struct DrainReplicaJobRecord {
     pub source_replica_id: ReplicaId,
     pub replacement_node_id: Option<NodeId>,
     pub replacement_replica_id: Option<ReplicaId>,
-    /// Transitional desired placement that keeps the source voter while the
-    /// replacement learner is added and promoted.
-    pub replacement_placement: Option<DesiredReplicaPlacement>,
-    /// Placement to publish after the replacement has been promoted. Keeping
-    /// this full image makes the final policy deterministic after restart,
-    /// including removal of a draining node from leader preferences.
-    pub final_placement: DesiredReplicaPlacement,
     pub stage: DrainReplicaJobStage,
 }
 
@@ -94,36 +85,6 @@ impl DrainReplicaJobRecord {
                     "drain job contains only half of a replacement identity".to_string(),
                 ));
             }
-        }
-        if self.replacement_replica_id.is_some() != self.replacement_placement.is_some() {
-            return Err(Error::CorruptData(
-                "drain job replacement identity and placement disagree".to_string(),
-            ));
-        }
-        if let (Some(replacement_id), Some(replacement_placement)) =
-            (self.replacement_replica_id, &self.replacement_placement)
-            && !replacement_placement
-                .replicas
-                .iter()
-                .any(|replica| replica.replica_id == replacement_id)
-        {
-            return Err(Error::CorruptData(
-                "drain job replacement placement omits its replacement lifetime".to_string(),
-            ));
-        }
-        self.final_placement.validate().map_err(|error| {
-            Error::CorruptData(format!("invalid drain job final placement: {error}"))
-        })?;
-        if self.final_placement.tablet_id != self.tablet_id
-            || self
-                .final_placement
-                .replicas
-                .iter()
-                .any(|replica| replica.replica_id == self.source_replica_id)
-        {
-            return Err(Error::CorruptData(
-                "drain job final placement still contains its source lifetime".to_string(),
-            ));
         }
         Ok(())
     }
@@ -235,8 +196,6 @@ impl DrainJobRegistry {
                     || existing.tablet_id != record.tablet_id
                     || existing.replacement_node_id != record.replacement_node_id
                     || existing.replacement_replica_id != record.replacement_replica_id
-                    || existing.replacement_placement != record.replacement_placement
-                    || existing.final_placement != record.final_placement
                 {
                     return Err(Error::InvalidArgument(format!(
                         "drain job {:?} conflicts with its existing durable plan",
@@ -386,7 +345,6 @@ fn io_error(path: &Path, operation: &str, source: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ragnordb_common::metadata_codec::{DesiredReplica, DesiredReplicaRole, PlacementPolicy};
 
     fn record() -> DrainReplicaJobRecord {
         DrainReplicaJobRecord {
@@ -397,33 +355,6 @@ mod tests {
             source_replica_id: ReplicaId(31),
             replacement_node_id: Some(NodeId(12)),
             replacement_replica_id: Some(ReplicaId(33)),
-            replacement_placement: Some(DesiredReplicaPlacement {
-                tablet_id: TabletId(17),
-                configuration_epoch: 2,
-                placement_policy: PlacementPolicy::for_replica_count(2),
-                replicas: vec![
-                    DesiredReplica {
-                        replica_id: ReplicaId(31),
-                        node_id: NodeId(11),
-                        role: DesiredReplicaRole::Voter,
-                    },
-                    DesiredReplica {
-                        replica_id: ReplicaId(33),
-                        node_id: NodeId(12),
-                        role: DesiredReplicaRole::Voter,
-                    },
-                ],
-            }),
-            final_placement: DesiredReplicaPlacement {
-                tablet_id: TabletId(17),
-                configuration_epoch: 3,
-                placement_policy: PlacementPolicy::for_replica_count(1),
-                replicas: vec![DesiredReplica {
-                    replica_id: ReplicaId(33),
-                    node_id: NodeId(12),
-                    role: DesiredReplicaRole::Voter,
-                }],
-            },
             stage: DrainReplicaJobStage::Planned,
         }
     }

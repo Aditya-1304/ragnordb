@@ -1188,6 +1188,10 @@ pub trait HostedRaftGroup: Send {
         None
     }
 
+    fn is_leader(&self) -> bool {
+        false
+    }
+
     /// Returns whether the only pending work is a compatibility-path
     /// ReadState that can be safely invalidated by processing an inbound
     /// control message first. A normal outstanding Ready must continue to
@@ -1641,6 +1645,10 @@ where
 
     fn has_pending_work(&self) -> bool {
         self.ready_loop.has_pending_work() || !self.deferred_read_states.is_empty()
+    }
+
+    fn is_leader(&self) -> bool {
+        *self.ready_loop.raft().role() == Role::Leader
     }
 
     fn next_timer_delay_ticks(&self) -> Option<u64> {
@@ -3169,14 +3177,13 @@ where
 
     fn reschedule_after_turn(&mut self, raft_group_id: RaftGroupId, rearm_timer: bool) {
         if rearm_timer {
-            if let Some(delay) = self
-                .groups
-                .get(&raft_group_id)
-                .and_then(|group| group.next_timer_delay_ticks())
-            {
-                self.timers.reschedule_after(raft_group_id, delay.max(1));
-            } else {
-                self.timers.remove(raft_group_id);
+            let group = self.groups.get(&raft_group_id);
+            match group.and_then(|group| group.next_timer_delay_ticks()) {
+                Some(delay) if group.is_some_and(|group| group.is_leader()) => {
+                    self.timers.schedule_after(raft_group_id, delay.max(1));
+                }
+                Some(delay) => self.timers.reschedule_after(raft_group_id, delay.max(1)),
+                None => self.timers.remove(raft_group_id),
             }
         }
 

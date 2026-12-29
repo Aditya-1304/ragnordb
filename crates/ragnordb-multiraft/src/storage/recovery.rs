@@ -341,7 +341,7 @@ impl RecoveredRaftStorage {
                             index: entry.record.index,
                         },
                     )?;
-                    conf_state = Some(current.apply(&change).map_err(|source| {
+                    conf_state = Some(current.replay(&change).map_err(|source| {
                         RaftStorageRecoveryError::InvalidCommittedConfiguration {
                             identity: *identity,
                             index: entry.record.index,

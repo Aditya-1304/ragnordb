@@ -42,8 +42,8 @@ use ragnordb_multiraft::{
     },
     membership::{MembershipDecision, MembershipObservation, plan_membership_reconciliation},
     meta::{
-        MetadataReconcileActionKind, MetadataRuntimeHandle, bootstrap_metadata_group,
-        recover_metadata_group,
+        MetadataReconcileAction, MetadataReconcileActionKind, MetadataRuntimeHandle,
+        bootstrap_metadata_group, recover_metadata_group,
     },
     snapshot::SnapshotWorkController,
     storage::{
@@ -77,7 +77,8 @@ use crate::{
         LocalReplicaRegistry, ReplicaLifecycle,
     },
     replicated_tablet::{
-        FixedReactorSet, ReplicatedTabletHandle, ReplicatedTabletRuntime, run_fence_floor_worker,
+        FixedReactorSet, ReplicatedTabletHandle, ReplicatedTabletRuntime, TABLET_RAFT_GROUP_ID,
+        run_fence_floor_worker,
     },
     rpc::{
         MetadataRpcClient, ReplicaJoinAdmission, ReplicaJoinAdmissionResult, ReplicaJoinRpcClient,
@@ -88,6 +89,9 @@ use crate::{
 
 type LocalWal = WalHandle<FsSegmentDirectory, ()>;
 
+const REPLACEMENT_ID_STRIDE: u64 = 1024;
+const METADATA_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+const PROPOSAL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 const HOST_GROUP_BUDGET: usize = 64;
@@ -408,7 +412,8 @@ struct TabletLifecycleManager {
     /// restartable without reopening a second writer for the same identity.
     writers: BTreeMap<RaftReplicaIdentity, NodeRaftWalHandle<LocalWal>>,
     tablet_handles: SharedTabletHandleRegistry,
-    pending_retirements: BTreeSet<(RaftGroupId, ReplicaId)>,
+    pending_retirements: Arc<Mutex<BTreeSet<(RaftGroupId, ReplicaId)>>>,
+    join_retry_at: BTreeMap<RaftGroupId, Instant>,
     cleaned_retirements: BTreeSet<RaftReplicaIdentity>,
     drain_jobs: DrainJobRegistry,
     metadata_control: Option<MetadataProposalClient>,
@@ -456,7 +461,8 @@ impl TabletLifecycleManager {
             runtimes: BTreeMap::new(),
             writers: BTreeMap::new(),
             tablet_handles,
-            pending_retirements: BTreeSet::new(),
+            pending_retirements: Arc::default(),
+            join_retry_at: BTreeMap::new(),
             cleaned_retirements: BTreeSet::new(),
             drain_jobs,
             metadata_control: None,
@@ -521,6 +527,13 @@ impl TabletLifecycleManager {
                 .record(identity.raft_group_id, identity.replica_id)?
             {
                 match (join.lifecycle, status.replica_in_conf_state) {
+                    (
+                        JoiningReplicaLifecycle::Creating
+                        | JoiningReplicaLifecycle::RouteRegistered,
+                        Some(false),
+                    ) if status
+                        .last_removed_replica
+                        .is_none_or(|(removed, ..)| removed != identity.replica_id.0) => {}
                     (
                         JoiningReplicaLifecycle::Creating
                         | JoiningReplicaLifecycle::RouteRegistered
@@ -610,8 +623,7 @@ impl TabletLifecycleManager {
             if desired_contains_lifetime {
                 continue;
             }
-            let request = join_request_from_record(&record);
-            self.admit_replica_join(host, metadata, self.config.node_id, &request, active, true)?;
+            self.recover_replica_join(host, metadata, &record, active)?;
         }
 
         let descriptors = state.tablets().cloned().collect::<Vec<_>>();
@@ -622,6 +634,17 @@ impl TabletLifecycleManager {
                     descriptor.tablet_id.0
                 )));
             };
+            if placement.configuration_epoch != 1 {
+                for replica in &placement.replicas {
+                    if let Err(error) = self.transport.register_dynamic_route(
+                        descriptor.raft_group_id,
+                        replica.replica_id,
+                        replica.node_id,
+                    ) {
+                        tracing::warn!(%error, "tablet replica route was not registered");
+                    }
+                }
+            }
             let requested_bootstrap = metadata_tablet_bootstrap(
                 self.config.cluster_id.as_deref().unwrap_or_default(),
                 &descriptor,
@@ -657,20 +680,11 @@ impl TabletLifecycleManager {
                     .joins
                     .record(descriptor.raft_group_id, desired_local.replica_id)?;
                 if durable_local_replica != Some(desired_local.replica_id) {
-                    let mut dynamic_join_admitted = false;
                     if let Some(record) = dynamic_join {
-                        let request = join_request_from_record(&record);
-                        self.admit_replica_join(
-                            host,
-                            metadata,
-                            self.config.node_id,
-                            &request,
-                            active,
-                            false,
-                        )?;
-                        dynamic_join_admitted = true;
+                        self.recover_replica_join(host, metadata, &record, active)?;
+                        continue;
                     }
-                    if durable_local_replica.is_some() || dynamic_join_admitted {
+                    if durable_local_replica.is_some() || placement.configuration_epoch != 1 {
                         continue;
                     }
                 }
@@ -861,6 +875,15 @@ impl TabletLifecycleManager {
             if group_status.role != Some(ragnordb_multiraft::host::MultiRaftRole::Leader) {
                 continue;
             }
+            if group_status.identity.raft_group_id == TABLET_RAFT_GROUP_ID {
+                self.remove_decommissioned_voter(
+                    host,
+                    &state,
+                    &group_status,
+                    metadata_replica_to_node,
+                )?;
+                continue;
+            }
             let Some(descriptor) = state.tablet_for_raft_group(group_status.identity.raft_group_id)
             else {
                 continue;
@@ -918,31 +941,28 @@ impl TabletLifecycleManager {
                     target_node,
                     require_caught_up,
                 );
-                let mut prepared = true;
-                for node in state
-                    .nodes()
-                    .filter(|node| node.lifecycle == NodeLifecycle::Active)
+                let group_id = group_status.identity.raft_group_id;
+                if self
+                    .join_retry_at
+                    .get(&group_id)
+                    .is_some_and(|retry_at| Instant::now() < *retry_at)
                 {
-                    let result = if node.node_id == self.config.node_id {
-                        self.admit_replica_join(
-                            host,
-                            metadata,
-                            self.config.node_id,
-                            &request,
-                            true,
-                            false,
-                        )
-                    } else {
-                        replica_join_rpc.prepare(
-                            node.node_id,
-                            request.clone(),
-                            Duration::from_millis(250),
-                        )
-                    };
-                    if result.is_err() {
-                        prepared = false;
-                        break;
-                    }
+                    continue;
+                }
+                let started_at = Instant::now();
+                let result = if target_node == self.config.node_id {
+                    self.admit_replica_join(host, metadata, target_node, &request, true, false)
+                } else {
+                    replica_join_rpc.prepare(target_node, request, Duration::from_millis(250))
+                };
+                let prepared = result.is_ok();
+                if let Err(error) = result {
+                    tracing::debug!(%error, "joining replica is not prepared");
+                    let backoff = (started_at.elapsed() * 4).max(TICK_INTERVAL);
+                    self.join_retry_at
+                        .insert(group_id, Instant::now() + backoff);
+                } else {
+                    self.join_retry_at.remove(&group_id);
                 }
                 target_prepared.insert(target_replica, prepared);
                 target_snapshot_pending.insert(target_replica, false);
@@ -1055,82 +1075,61 @@ impl TabletLifecycleManager {
         host: &mut MultiRaftHost<LocalWal>,
         metadata: &MetadataRuntimeHandle,
     ) -> Result<()> {
+        let Some(metadata_control) = &self.metadata_control else {
+            return Ok(());
+        };
         let state = metadata.state_snapshot();
-        self.pending_retirements
-            .retain(|key| !state.is_replica_retired(key.0, key.1));
-        for record in self.registry.records()? {
-            let key = record.key();
-            if state.is_replica_retired(key.raft_group_id, key.replica_id)
-                || self
-                    .pending_retirements
-                    .contains(&(key.raft_group_id, key.replica_id))
-            {
-                continue;
-            }
-            let Some(descriptor) = state.tablet_for_raft_group(key.raft_group_id) else {
-                continue;
-            };
-            let Some(placement) = state.desired_placement(descriptor.tablet_id) else {
-                continue;
-            };
-            if placement
-                .replicas
-                .iter()
-                .any(|replica| replica.replica_id == key.replica_id)
-            {
-                // A desired-placement edit back to this lifetime wins over a
-                // stale removal observation until the removal is committed.
-                continue;
-            }
-            let Some(status) = host
-                .status()
-                .groups
-                .into_iter()
-                .find(|status| status.identity.raft_group_id == key.raft_group_id)
-            else {
-                continue;
-            };
-            let Some((removed_replica, removal_index, removal_term, removed_version)) =
+        for status in host.status().groups {
+            let group_id = status.identity.raft_group_id;
+            let Some((replica_id, removal_index, removal_term, removed_version)) =
                 status.last_removed_replica
             else {
                 continue;
             };
-            if removed_replica != key.replica_id {
+            let Some(placement) = state
+                .tablet_for_raft_group(group_id)
+                .and_then(|descriptor| state.desired_placement(descriptor.tablet_id))
+            else {
                 continue;
-            }
-            let observed = status_conf_state(&status)?;
-            if !conf_state_excludes_replica(&observed, key.replica_id) {
+            };
+            if state.is_replica_retired(group_id, replica_id)
+                || placement
+                    .replicas
+                    .iter()
+                    .any(|replica| replica.replica_id == replica_id)
+                || !conf_state_excludes_replica(&status_conf_state(&status)?, replica_id)
+                || !self
+                    .pending_retirements
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert((group_id, replica_id))
+            {
                 continue;
             }
             let command = MetadataCommand::RecordReplicaRetirement {
-                raft_group_id: key.raft_group_id,
-                replica_id: key.replica_id,
+                raft_group_id: group_id,
+                replica_id,
                 desired_configuration_epoch: placement.configuration_epoch,
                 removed_conf_state_version: removed_version,
                 removal_index,
                 removal_term,
             };
-            let encoded = command
-                .encode()
-                .map_err(|error| Error::CorruptData(error.to_string()))?;
-            match host.propose(METADATA_RAFT_GROUP_ID, encoded.clone(), encoded.len()) {
-                Ok(proposal) => {
-                    send_outbound(&self.transport, proposal.outbound);
-                    self.pending_retirements
-                        .insert((key.raft_group_id, key.replica_id));
-                }
-                Err(MultiRaftHostError::GroupRejected { .. })
-                | Err(MultiRaftHostError::GroupRetryable { .. }) => {}
-                Err(MultiRaftHostError::RecoveryRequired) => {
-                    return Err(Error::RecoveryRequired {
-                        reason: "metadata Raft entered recovery-required state while recording replica retirement".to_string(),
-                    });
-                }
-                Err(error) => tracing::debug!(
-                    error = %error,
-                    "replica retirement proposal will be retried",
-                ),
-            }
+            let metadata_control = metadata_control.clone();
+            let pending = self.pending_retirements.clone();
+            let _ = thread::Builder::new()
+                .name("ragnordb-replica-retirement".to_string())
+                .spawn(move || {
+                    if let Err(error) =
+                        metadata_control.propose_admin_command(command, Duration::from_secs(2))
+                    {
+                        tracing::debug!(%error, "replica retirement proposal will be retried");
+                    }
+                    thread::sleep(PROPOSAL_RETRY_INTERVAL);
+                    pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&(group_id, replica_id));
+                });
         }
         Ok(())
     }
@@ -1162,7 +1161,25 @@ impl TabletLifecycleManager {
             self.reconcile_drain_job(&job, &state, &host_status)?;
         }
 
-        self.reconcile_metadata_group_removal(host, &state, metadata_replica_to_node)?;
+        if node.lifecycle == NodeLifecycle::Decommissioning
+            && self
+                .drain_jobs
+                .records()?
+                .iter()
+                .all(|job| job.stage == DrainReplicaJobStage::Complete)
+            && !state.tablets().any(|tablet| {
+                state
+                    .desired_placement(tablet.tablet_id)
+                    .is_some_and(|placement| {
+                        placement
+                            .replicas
+                            .iter()
+                            .any(|replica| replica.node_id == self.config.node_id)
+                    })
+            })
+        {
+            self.reconcile_metadata_group_removal(host, &state, metadata_replica_to_node)?;
+        }
 
         let status = crate::node_lifecycle::compute_node_drain_status(
             &state,
@@ -1171,28 +1188,14 @@ impl TabletLifecycleManager {
         );
         match node.lifecycle {
             NodeLifecycle::Decommissioning if status.ready_for_decommissioned => {
-                self.submit_node_lifecycle(NodeLifecycle::Decommissioned, 4);
-            }
-            NodeLifecycle::Decommissioned if status.blockers.is_empty() => {
-                self.submit_node_lifecycle(NodeLifecycle::Tombstoned, 5);
+                self.submit_node_retirement();
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// Create one durable plan per local source lifetime. A voter replacement
-    /// is represented in two metadata epochs: first the old voter plus the new
-    /// voter (allowing Raft to add/promote safely), then the final placement
-    /// without the draining source. Learners can be removed directly.
     fn ensure_drain_jobs(&mut self, state: &MetadataState) -> Result<()> {
-        let existing_jobs = self.drain_jobs.records()?;
-        let mut reserved_replacement_ids = existing_jobs
-            .iter()
-            .filter_map(|job| job.replacement_replica_id)
-            .collect::<BTreeSet<_>>();
-        let mut next_replacement_id = state.next_replica_id();
-
         for descriptor in state.tablets() {
             let Some(placement) = state.desired_placement(descriptor.tablet_id) else {
                 continue;
@@ -1202,128 +1205,53 @@ impl TabletLifecycleManager {
                 .iter()
                 .filter(|replica| replica.node_id == self.config.node_id)
             {
-                if state.is_replica_retired(descriptor.raft_group_id, source.replica_id)
-                    || self
-                        .drain_jobs
-                        .record(descriptor.raft_group_id, source.replica_id)?
-                        .is_some()
+                if self
+                    .drain_jobs
+                    .record(descriptor.raft_group_id, source.replica_id)?
+                    .is_some()
                 {
                     continue;
                 }
-
-                let preferred_leader_nodes: Vec<NodeId> = placement
-                    .placement_policy
-                    .preferred_leader_nodes
-                    .iter()
-                    .copied()
-                    .filter(|node_id| *node_id != self.config.node_id)
-                    .collect();
-                let mut final_policy = placement.placement_policy.clone();
-                final_policy.preferred_leader_nodes = preferred_leader_nodes.clone();
-
-                let mut final_placement = placement.clone();
-                final_placement.configuration_epoch = placement
-                    .configuration_epoch
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        Error::Configuration("drain placement epoch exhausted".into())
-                    })?;
-                final_placement.placement_policy = final_policy.clone();
-                final_placement
-                    .replicas
-                    .retain(|replica| replica.replica_id != source.replica_id);
-
-                let (replacement_node_id, replacement_replica_id, replacement_placement) = if source
-                    .role
-                    == DesiredReplicaRole::Voter
-                {
-                    let replacement_node_id =
-                        eligible_replacement_nodes(state, placement, self.config.node_id)
-                            .into_iter()
-                            .next()
-                            .ok_or_else(|| Error::ProposalUnavailable {
-                                reason: format!(
-                                    "no eligible replacement for replica {} of group {}",
-                                    source.replica_id.0, descriptor.raft_group_id.0
-                                ),
-                            })?;
-                    let replacement_replica_id = loop {
-                        let candidate =
-                            next_replacement_id.ok_or_else(|| Error::ProposalUnavailable {
-                                reason: "replica identity space exhausted during node drain".into(),
-                            })?;
-                        next_replacement_id = candidate
-                            .0
-                            .checked_add(1)
-                            .filter(|id| *id != 0)
-                            .map(ReplicaId);
-                        if reserved_replacement_ids.insert(candidate) {
-                            break candidate;
-                        }
+                let replacement = if source.role == DesiredReplicaRole::Voter {
+                    let Some(replacement) = self.select_replacement(state, placement) else {
+                        tracing::debug!(
+                            raft_group_id = descriptor.raft_group_id.0,
+                            "no eligible replacement for a draining replica",
+                        );
+                        continue;
                     };
-                    let mut transitional = placement.clone();
-                    transitional.configuration_epoch = placement
-                        .configuration_epoch
-                        .checked_add(1)
-                        .ok_or_else(|| {
-                            Error::Configuration("drain placement epoch exhausted".into())
-                        })?;
-                    transitional.placement_policy.replication_factor = transitional
-                        .placement_policy
-                        .replication_factor
-                        .checked_add(1)
-                        .ok_or_else(|| {
-                            Error::Configuration(
-                                "drain temporary replication factor exhausted".into(),
-                            )
-                        })?;
-                    transitional.placement_policy.preferred_leader_nodes = preferred_leader_nodes;
-                    transitional.replicas.push(DesiredReplica {
-                        replica_id: replacement_replica_id,
-                        node_id: replacement_node_id,
-                        role: DesiredReplicaRole::Voter,
-                    });
-                    transitional
-                        .replicas
-                        .sort_by_key(|replica| replica.replica_id);
-                    final_placement.replicas.push(DesiredReplica {
-                        replica_id: replacement_replica_id,
-                        node_id: replacement_node_id,
-                        role: DesiredReplicaRole::Voter,
-                    });
-                    final_placement
-                        .replicas
-                        .sort_by_key(|replica| replica.replica_id);
-                    final_placement.configuration_epoch = placement
-                        .configuration_epoch
-                        .checked_add(2)
-                        .ok_or_else(|| {
-                            Error::Configuration("drain placement epoch exhausted".into())
-                        })?;
-                    (
-                        Some(replacement_node_id),
-                        Some(replacement_replica_id),
-                        Some(transitional),
-                    )
+                    Some(replacement)
                 } else {
-                    (None, None, None)
+                    None
                 };
-
                 self.drain_jobs.ensure(DrainReplicaJobRecord {
                     cluster_id: self.config.cluster_id.clone().unwrap_or_default(),
                     node_id: self.config.node_id,
                     raft_group_id: descriptor.raft_group_id,
                     tablet_id: descriptor.tablet_id,
                     source_replica_id: source.replica_id,
-                    replacement_node_id,
-                    replacement_replica_id,
-                    replacement_placement,
-                    final_placement,
+                    replacement_node_id: replacement.map(|(node_id, _)| node_id),
+                    replacement_replica_id: replacement.map(|(_, replica_id)| replica_id),
                     stage: DrainReplicaJobStage::Planned,
                 })?;
             }
         }
         Ok(())
+    }
+
+    fn select_replacement(
+        &self,
+        state: &MetadataState,
+        placement: &DesiredReplicaPlacement,
+    ) -> Option<(NodeId, ReplicaId)> {
+        let node_id = eligible_replacement_nodes(state, placement, self.config.node_id)
+            .into_iter()
+            .next()?;
+        let next = state.next_replica_id()?.0;
+        let owner = self.config.node_id.0 % REPLACEMENT_ID_STRIDE;
+        let offset =
+            (owner + REPLACEMENT_ID_STRIDE - next % REPLACEMENT_ID_STRIDE) % REPLACEMENT_ID_STRIDE;
+        Some((node_id, ReplicaId(next.checked_add(offset)?)))
     }
 
     fn reconcile_drain_job(
@@ -1332,35 +1260,64 @@ impl TabletLifecycleManager {
         state: &MetadataState,
         host_status: &MultiRaftHostStatus,
     ) -> Result<()> {
-        let current = state.desired_placement(job.tablet_id);
+        let Some(current) = state.desired_placement(job.tablet_id) else {
+            return Ok(());
+        };
+        let source_desired = current
+            .replicas
+            .iter()
+            .any(|replica| replica.replica_id == job.source_replica_id);
+        let replacement = job.replacement_node_id.zip(job.replacement_replica_id);
         match job.stage {
-            DrainReplicaJobStage::Planned => {
-                if current == Some(&job.final_placement) {
-                    self.drain_jobs
-                        .advance(job.key(), DrainReplicaJobStage::SourceRemovalDesired)?;
-                } else if job.replacement_placement.as_ref() == current {
-                    self.drain_jobs
-                        .advance(job.key(), DrainReplicaJobStage::ReplacementDesired)?;
-                } else if let Some(replacement) = &job.replacement_placement {
-                    self.submit_drain_placement(job, replacement, 1);
-                } else {
-                    self.submit_drain_placement(job, &job.final_placement, 2);
-                }
+            DrainReplicaJobStage::Planned | DrainReplicaJobStage::ReplacementDesired
+                if !source_desired =>
+            {
+                self.drain_jobs
+                    .advance(job.key(), DrainReplicaJobStage::SourceRemovalDesired)?;
             }
+            DrainReplicaJobStage::Planned => match replacement {
+                Some((node_id, replica_id))
+                    if !current.replicas.iter().any(|replica| {
+                        replica.replica_id == replica_id && replica.node_id == node_id
+                    }) =>
+                {
+                    let Some(selected) = self.select_replacement(state, current) else {
+                        return Ok(());
+                    };
+                    if selected != (node_id, replica_id) {
+                        return self.drain_jobs.replace_planned(DrainReplicaJobRecord {
+                            replacement_node_id: Some(selected.0),
+                            replacement_replica_id: Some(selected.1),
+                            ..job.clone()
+                        });
+                    }
+                    let mut next = current.clone();
+                    next.placement_policy.replication_factor += 1;
+                    next.replicas.push(DesiredReplica {
+                        replica_id,
+                        node_id,
+                        role: DesiredReplicaRole::Voter,
+                    });
+                    next.replicas.sort_by_key(|replica| replica.replica_id);
+                    self.submit_drain_placement(job, next);
+                }
+                _ => self
+                    .drain_jobs
+                    .advance(job.key(), DrainReplicaJobStage::ReplacementDesired)?,
+            },
             DrainReplicaJobStage::ReplacementDesired => {
-                if current == Some(&job.final_placement) {
-                    self.drain_jobs
-                        .advance(job.key(), DrainReplicaJobStage::SourceRemovalDesired)?;
-                } else if self.replacement_is_ready(job, host_status) {
-                    self.submit_drain_placement(job, &job.final_placement, 2);
+                if self.replacement_is_ready(job, current, host_status) {
+                    let mut next = current.clone();
+                    if replacement.is_some() {
+                        next.placement_policy.replication_factor -= 1;
+                    }
+                    next.replicas
+                        .retain(|replica| replica.replica_id != job.source_replica_id);
+                    self.submit_drain_placement(job, next);
                 }
             }
             DrainReplicaJobStage::SourceRemovalDesired => {
-                if !state.is_replica_retired(job.raft_group_id, job.source_replica_id)
-                    && current != Some(&job.final_placement)
-                {
-                    self.submit_drain_placement(job, &job.final_placement, 2);
-                } else if state.is_replica_retired(job.raft_group_id, job.source_replica_id) {
+                if state.is_replica_retired(job.raft_group_id, job.source_replica_id) {
                     self.drain_jobs
                         .advance(job.key(), DrainReplicaJobStage::Retired)?;
                 }
@@ -1383,11 +1340,9 @@ impl TabletLifecycleManager {
     fn replacement_is_ready(
         &self,
         job: &DrainReplicaJobRecord,
+        placement: &DesiredReplicaPlacement,
         host_status: &MultiRaftHostStatus,
     ) -> bool {
-        let Some(replacement_replica_id) = job.replacement_replica_id else {
-            return false;
-        };
         host_status
             .groups
             .iter()
@@ -1396,14 +1351,12 @@ impl TabletLifecycleManager {
                     && group.identity.replica_id == job.source_replica_id
             })
             .is_some_and(|group| {
-                group.voters.contains(&replacement_replica_id)
-                    && group.outgoing_voters.is_empty()
-                    && group.pending_conf_change_index.is_none()
-                    && group
-                        .replica_match_indices
-                        .iter()
-                        .find(|(replica_id, _)| *replica_id == replacement_replica_id)
-                        .is_some_and(|(_, match_index)| *match_index >= group.commit_index)
+                group.outgoing_voters.is_empty()
+                    && placement.replicas.iter().all(|replica| {
+                        replica.replica_id == job.source_replica_id
+                            || replica.role != DesiredReplicaRole::Voter
+                            || group.voters.contains(&replica.replica_id)
+                    })
             })
     }
 
@@ -1416,10 +1369,7 @@ impl TabletLifecycleManager {
         let Some(node) = state.node(self.config.node_id) else {
             return Ok(());
         };
-        if !matches!(
-            node.lifecycle,
-            NodeLifecycle::Draining | NodeLifecycle::Decommissioning
-        ) {
+        if node.lifecycle != NodeLifecycle::Decommissioning {
             return Ok(());
         }
         let Some(status) = host
@@ -1442,20 +1392,18 @@ impl TabletLifecycleManager {
             return Ok(());
         }
 
-        // Do not remove this member while another metadata voter is already
-        // draining; the metadata group has no tablet placement policy to
-        // supply a replacement quorum check.
-        let remaining_voters_are_active = status
+        let active_voters = status
             .voters
             .iter()
             .filter(|replica_id| **replica_id != local_replica_id)
-            .all(|replica_id| {
+            .filter(|replica_id| {
                 metadata_replica_to_node
                     .get(replica_id)
                     .and_then(|node_id| state.node(*node_id))
                     .is_some_and(|node| node.lifecycle == NodeLifecycle::Active)
-            });
-        if !remaining_voters_are_active {
+            })
+            .count();
+        if active_voters <= (status.voters.len() - 1) / 2 {
             return Ok(());
         }
 
@@ -1510,38 +1458,40 @@ impl TabletLifecycleManager {
     fn submit_drain_placement(
         &self,
         job: &DrainReplicaJobRecord,
-        placement: &DesiredReplicaPlacement,
-        phase: u8,
+        mut placement: DesiredReplicaPlacement,
     ) {
         let Some(metadata_control) = self.metadata_control.clone() else {
             return;
         };
-        let pending_key = (job.raft_group_id, job.source_replica_id, phase);
-        let mut pending = self
+        let pending_key = (job.raft_group_id, job.source_replica_id, 1);
+        if !self
             .pending_drain_proposals
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !pending.insert(pending_key) {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pending_key)
+        {
             return;
         }
-        drop(pending);
+        placement.configuration_epoch += 1;
+        placement
+            .placement_policy
+            .preferred_leader_nodes
+            .retain(|node_id| *node_id != self.config.node_id);
         let pending_requests = Arc::clone(&self.pending_drain_proposals);
-        let placement = placement.clone();
-        let request_id = drain_request_id(
-            self.config.node_id,
-            job.raft_group_id,
-            job.source_replica_id,
-            phase,
-        );
         let _ = thread::Builder::new()
             .name("ragnordb-drain-proposal".to_string())
             .spawn(move || {
-                if let Err(error) = metadata_control.set_desired_replica_placement(
-                    placement,
-                    request_id,
-                    Duration::from_secs(2),
-                ) {
-                    tracing::debug!(error = %error, "node-drain placement proposal will be retried");
+                match metadata_control
+                    .set_desired_replica_placement(placement, Duration::from_secs(2))
+                {
+                    Ok(MetadataApplyOutcome::Rejected(rejection)) => {
+                        tracing::debug!(?rejection, "node-drain placement was rejected");
+                        thread::sleep(PROPOSAL_RETRY_INTERVAL);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, "node-drain placement proposal will be retried");
+                    }
                 }
                 pending_requests
                     .lock()
@@ -1550,11 +1500,11 @@ impl TabletLifecycleManager {
             });
     }
 
-    fn submit_node_lifecycle(&self, lifecycle: NodeLifecycle, phase: u8) {
+    fn submit_node_retirement(&self) {
         let Some(metadata_control) = self.metadata_control.clone() else {
             return;
         };
-        let pending_key = (RaftGroupId(0), ReplicaId(self.config.node_id.0), phase);
+        let pending_key = (RaftGroupId(0), ReplicaId(self.config.node_id.0), 4);
         let mut pending = self
             .pending_drain_proposals
             .lock()
@@ -1567,18 +1517,94 @@ impl TabletLifecycleManager {
         let _ = thread::Builder::new()
             .name("ragnordb-drain-lifecycle".to_string())
             .spawn(move || {
-                if let Err(error) = metadata_control.set_node_lifecycle(
-                    node_id,
-                    lifecycle,
-                    Duration::from_secs(2),
-                ) {
-                    tracing::debug!(error = %error, "node-drain lifecycle proposal will be retried");
-                }
+                let result = [NodeLifecycle::Decommissioned, NodeLifecycle::Tombstoned]
+                    .into_iter()
+                    .try_for_each(|lifecycle| {
+                        metadata_control
+                            .set_node_lifecycle(node_id, lifecycle, Duration::from_secs(2))
+                            .map(drop)
+                    });
+                let Err(error) = result else {
+                    return;
+                };
+                tracing::debug!(%error, "node-drain lifecycle proposal will be retried");
                 pending_requests
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&pending_key);
             });
+    }
+
+    fn remove_decommissioned_voter(
+        &self,
+        host: &mut MultiRaftHost<LocalWal>,
+        state: &MetadataState,
+        status: &MultiRaftGroupStatus,
+        replica_to_node: &BTreeMap<ReplicaId, NodeId>,
+    ) -> Result<()> {
+        let Some(expected_conf_state_version) = status.conf_state_version else {
+            return Ok(());
+        };
+        if !status.outgoing_voters.is_empty()
+            || status.pending_conf_change_index.is_some()
+            || status.voters.len() <= 1
+        {
+            return Ok(());
+        }
+        let Some(replica_id) = status.voters.iter().copied().find(|replica_id| {
+            *replica_id != status.identity.replica_id
+                && replica_to_node
+                    .get(replica_id)
+                    .and_then(|node_id| state.node(*node_id))
+                    .is_some_and(|node| {
+                        !matches!(
+                            node.lifecycle,
+                            NodeLifecycle::Active | NodeLifecycle::Draining
+                        )
+                    })
+        }) else {
+            return Ok(());
+        };
+        let action = MetadataReconcileAction {
+            metadata_configuration_epoch: 1,
+            expected_conf_state_version,
+            kind: MetadataReconcileActionKind::RemoveReplica { replica_id },
+        };
+        match host.propose_reconcile_action(status.identity.raft_group_id, action) {
+            Ok(proposal) => send_outbound(&self.transport, proposal.outbound),
+            Err(MultiRaftHostError::RecoveryRequired) => {
+                return Err(host_error(MultiRaftHostError::RecoveryRequired));
+            }
+            Err(error) => tracing::debug!(%error, "voter removal will be retried"),
+        }
+        Ok(())
+    }
+
+    fn recover_replica_join(
+        &mut self,
+        host: &mut MultiRaftHost<LocalWal>,
+        metadata: &MetadataRuntimeHandle,
+        record: &JoiningReplicaRecord,
+        active: bool,
+    ) -> Result<()> {
+        let identity = RaftReplicaIdentity::new(record.raft_group_id, record.replica_id)
+            .map_err(|source| Error::Configuration(source.to_string()))?;
+        if self.runtimes.contains_key(&identity)
+            || matches!(
+                record.lifecycle,
+                JoiningReplicaLifecycle::Removed | JoiningReplicaLifecycle::Retired
+            )
+        {
+            return Ok(());
+        }
+        let request = join_request_from_record(record);
+        match self.admit_replica_join(host, metadata, self.config.node_id, &request, active, true) {
+            Err(Error::ProposalUnavailable { reason }) => {
+                tracing::debug!(reason, "joining replica recovery will be retried");
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// Admit one post-bootstrap replica request on the host owner thread.
@@ -1595,7 +1621,7 @@ impl TabletLifecycleManager {
         source_node_id: NodeId,
         request: &ragnordb_common::proto::rpc::ReplicaJoinRequest,
         active: bool,
-        allow_obsolete_recovery: bool,
+        recovery: bool,
     ) -> Result<()> {
         let cluster_id = request.cluster_id.as_str();
         let group_id = request
@@ -1625,9 +1651,10 @@ impl TabletLifecycleManager {
                 "joining request does not match committed metadata cluster".to_string(),
             ));
         }
-        if state
-            .node(node_id)
-            .is_none_or(|node| node.lifecycle != NodeLifecycle::Active)
+        if !recovery
+            && state
+                .node(node_id)
+                .is_none_or(|node| node.lifecycle != NodeLifecycle::Active)
         {
             return Err(Error::ProposalUnavailable {
                 reason: format!(
@@ -1636,14 +1663,10 @@ impl TabletLifecycleManager {
                 ),
             });
         }
-        if source_node_id.0 == 0
-            || state
-                .node(source_node_id)
-                .is_none_or(|node| node.lifecycle != NodeLifecycle::Active)
-        {
+        if source_node_id.0 == 0 || state.node(source_node_id).is_none() {
             return Err(Error::ProposalUnavailable {
                 reason: format!(
-                    "joining request source node {} is not an active metadata node",
+                    "joining request source node {} is not a metadata node",
                     source_node_id.0
                 ),
             });
@@ -1673,7 +1696,7 @@ impl TabletLifecycleManager {
             .replicas
             .iter()
             .find(|replica| replica.replica_id == replica_id && replica.node_id == node_id);
-        if desired.is_none() && !allow_obsolete_recovery {
+        if desired.is_none() && !recovery {
             return Err(Error::ProposalUnavailable {
                 reason: format!(
                     "replica {} on node {} is not in current desired placement",
@@ -1735,51 +1758,44 @@ impl TabletLifecycleManager {
             return Ok(());
         }
 
-        if let Some(existing_group) = host
-            .status()
-            .groups
-            .into_iter()
-            .find(|status| status.identity.raft_group_id == group_id)
-        {
-            let existing_conf_state = status_conf_state(&existing_group)?;
-            if existing_conf_state != witness_conf_state {
-                return Err(Error::ProposalUnavailable {
-                    reason: format!(
-                        "joining membership witness for group {} is stale on target",
-                        group_id.0
-                    ),
-                });
-            }
-        }
-
-        if self
-            .joins
-            .record(group_id, replica_id)?
-            .is_some_and(|record| {
-                matches!(
-                    record.lifecycle,
-                    JoiningReplicaLifecycle::Removed | JoiningReplicaLifecycle::Retired
-                )
-            })
-        {
+        let existing = self.joins.record(group_id, replica_id)?;
+        if existing.as_ref().is_some_and(|record| {
+            matches!(
+                record.lifecycle,
+                JoiningReplicaLifecycle::Removed | JoiningReplicaLifecycle::Retired
+            )
+        }) {
             return Err(Error::InvalidArgument(format!(
                 "replica {} of group {} has a terminal joining lifetime",
                 replica_id.0, group_id.0
             )));
         }
-
-        let record = JoiningReplicaRecord {
-            cluster_id: cluster_id.to_string(),
-            raft_group_id: group_id,
-            tablet_id,
-            tablet_epoch: descriptor.tablet_epoch,
-            replica_id,
-            physical_node_id: node_id,
-            expected_current_conf_state_version: request.expected_current_conf_state_version,
-            committed_membership_witness: witness,
-            lifecycle: JoiningReplicaLifecycle::Creating,
+        let record = match existing {
+            Some(record) => record,
+            None => {
+                let record = JoiningReplicaRecord {
+                    cluster_id: cluster_id.to_string(),
+                    raft_group_id: group_id,
+                    tablet_id,
+                    tablet_epoch: descriptor.tablet_epoch,
+                    replica_id,
+                    physical_node_id: node_id,
+                    expected_current_conf_state_version: request
+                        .expected_current_conf_state_version,
+                    committed_membership_witness: witness,
+                    lifecycle: JoiningReplicaLifecycle::Creating,
+                };
+                self.joins.ensure(record.clone())?;
+                record
+            }
         };
-        self.joins.ensure(record)?;
+        if record.tablet_epoch != descriptor.tablet_epoch || record.physical_node_id != node_id {
+            return Err(Error::InvalidArgument(format!(
+                "joining replica {} of group {} conflicts with its existing lifetime",
+                replica_id.0, group_id.0
+            )));
+        }
+        let witness_conf_state = record.committed_membership_witness.to_core()?;
 
         let local_record = LocalReplicaRecord::new(
             group_id,
@@ -1821,16 +1837,20 @@ impl TabletLifecycleManager {
             .keys()
             .any(|existing| existing.raft_group_id == group_id)
         {
-            return Err(Error::Configuration(format!(
-                "node {} already hosts another lifetime of group {}",
-                self.config.node_id.0, group_id.0
-            )));
+            return Err(Error::ProposalUnavailable {
+                reason: format!(
+                    "node {} still hosts another lifetime of group {}",
+                    self.config.node_id.0, group_id.0
+                ),
+            });
         }
 
         let durability_gate = self
             .database
             .try_lock()
-            .map_err(|_| Error::Configuration("database is busy during replica join".into()))?
+            .map_err(|_| Error::ProposalUnavailable {
+                reason: "database is busy during replica join".into(),
+            })?
             .durability_gate();
         let group_wal = if active {
             host.issue_group_writer_after_activation(identity)
@@ -1926,7 +1946,7 @@ impl TabletLifecycleManager {
         if status.runtime_error.is_some()
             || status.snapshot_install_pending
             || status.replica_in_conf_state != Some(true)
-            || status.applied_index < leader_commit
+            || status.applied_index < raft::types::promotion_floor(leader_commit)
         {
             return Err(Error::ProposalUnavailable {
                 reason: format!(
@@ -1970,16 +1990,6 @@ impl TabletLifecycleManager {
                         ),
                     });
                 }
-                continue;
-            }
-
-            if record.lifecycle != ReplicaLifecycle::Tombstoned
-                && !self.conf_state_proves_removed(identity)
-            {
-                // Membership removal may be committed in metadata before the
-                // local Ready owner has published the matching ConfState.
-                // Keep serving and retry; deleting without that proof would
-                // strand a still-voting replica.
                 continue;
             }
 
@@ -2405,25 +2415,6 @@ fn join_request_from_record(
 /// Derive a stable metadata request identity for one drain phase. The
 /// namespace is separate from client/admin requests; replaying the same phase
 /// therefore hits metadata deduplication instead of creating another edit.
-fn drain_request_id(
-    node_id: NodeId,
-    raft_group_id: RaftGroupId,
-    source_replica_id: ReplicaId,
-    phase: u8,
-) -> RequestId {
-    let sequence = raft_group_id
-        .0
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .rotate_left(17)
-        ^ source_replica_id.0.rotate_left(31)
-        ^ u64::from(phase);
-    RequestId {
-        client_id: (0xD4A1_0000_0000_0000_u128 << 64) | u128::from(node_id.0),
-        sequence: sequence.max(1),
-        raft_group_id: METADATA_RAFT_GROUP_ID,
-    }
-}
-
 fn metadata_tablet_bootstrap(
     cluster_id: &str,
     descriptor: &TabletDescriptor,
@@ -2528,6 +2519,17 @@ impl MetadataProposalClient {
         lifecycle: NodeLifecycle,
         timeout: Duration,
     ) -> Result<MetadataApplyOutcome> {
+        self.propose_admin_command(
+            MetadataCommand::SetNodeLifecycle { node_id, lifecycle },
+            timeout,
+        )
+    }
+
+    fn propose_admin_command(
+        &self,
+        command: MetadataCommand,
+        timeout: Duration,
+    ) -> Result<MetadataApplyOutcome> {
         let sequence = self
             .next_admin_sequence
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -2542,12 +2544,7 @@ impl MetadataProposalClient {
             raft_group_id: METADATA_RAFT_GROUP_ID,
         };
 
-        self.propose_metadata_command(
-            MetadataCommand::SetNodeLifecycle { node_id, lifecycle },
-            request_id,
-            None,
-            timeout,
-        )
+        self.propose_metadata_command(command, request_id, None, timeout)
     }
 
     /// Submit one desired-placement checkpoint through the same forwarding and
@@ -2557,13 +2554,10 @@ impl MetadataProposalClient {
     pub fn set_desired_replica_placement(
         &self,
         placement: DesiredReplicaPlacement,
-        request_id: RequestId,
         timeout: Duration,
     ) -> Result<MetadataApplyOutcome> {
-        self.propose_metadata_command(
+        self.propose_admin_command(
             MetadataCommand::SetDesiredReplicaPlacement(placement),
-            request_id,
-            None,
             timeout,
         )
     }
@@ -3001,7 +2995,7 @@ impl MetadataProposalClient {
                         request_id: request_id.clone(),
                         command_envelope: envelope_bytes.clone(),
                     },
-                    remaining,
+                    remaining.min(METADATA_ATTEMPT_TIMEOUT),
                 );
                 match response.and_then(metadata_response_to_outcome) {
                     Ok(outcome) => return Ok(outcome),
@@ -4410,7 +4404,7 @@ fn replica_routes_for_group(
     raft_group_id: RaftGroupId,
     metadata_replica_to_node: &BTreeMap<ReplicaId, NodeId>,
 ) -> BTreeMap<ReplicaId, NodeId> {
-    if raft_group_id == METADATA_RAFT_GROUP_ID {
+    if [METADATA_RAFT_GROUP_ID, TABLET_RAFT_GROUP_ID].contains(&raft_group_id) {
         return metadata_replica_to_node.clone();
     }
 

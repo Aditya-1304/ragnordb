@@ -16,6 +16,8 @@ use ragnordb_common::{
 };
 use ragnordb_multiraft::host::{MultiRaftHostStatus, MultiRaftRole};
 
+use crate::replicated_tablet::TABLET_RAFT_GROUP_ID;
+
 /// A condition that prevents the local node from reaching a safe terminal
 /// lifecycle. Each variant identifies the authority that still requires work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,10 +218,10 @@ pub fn compute_node_drain_status(
                 group.voters.contains(&group.identity.replica_id)
                     || group.learners.contains(&group.identity.replica_id)
                     || group.outgoing_voters.contains(&group.identity.replica_id);
-            let removed_metadata_replica = group.identity.raft_group_id
-                == RESERVED_METADATA_RAFT_GROUP_ID
-                && !local_replica_in_committed_conf_state;
-            if removed_metadata_replica {
+            if !local_replica_in_committed_conf_state
+                && [RESERVED_METADATA_RAFT_GROUP_ID, TABLET_RAFT_GROUP_ID]
+                    .contains(&group.identity.raft_group_id)
+            {
                 // The metadata group has no tablet desired-placement record.
                 // Once its committed ConfState proves local removal, the
                 // remaining runtime is stale cleanup rather than a live
