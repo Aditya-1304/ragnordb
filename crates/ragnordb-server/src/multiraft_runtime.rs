@@ -418,6 +418,7 @@ struct TabletLifecycleManager {
     tablet_handles: SharedTabletHandleRegistry,
     pending_retirements: Arc<Mutex<BTreeSet<(RaftGroupId, ReplicaId)>>>,
     join_retry_at: BTreeMap<RaftGroupId, Instant>,
+    announce_retry_at: BTreeMap<(RaftGroupId, ReplicaId), Instant>,
     cleaned_retirements: BTreeSet<RaftReplicaIdentity>,
     drain_jobs: DrainJobRegistry,
     metadata_control: Option<MetadataProposalClient>,
@@ -467,6 +468,7 @@ impl TabletLifecycleManager {
             tablet_handles,
             pending_retirements: Arc::default(),
             join_retry_at: BTreeMap::new(),
+            announce_retry_at: BTreeMap::new(),
             cleaned_retirements: BTreeSet::new(),
             drain_jobs,
             metadata_control: None,
@@ -863,6 +865,50 @@ impl TabletLifecycleManager {
     /// current observation on every pass, so route loss, leadership changes,
     /// and desired-placement edits naturally produce a retry/replan rather
     /// than applying a stale action.
+    fn announce_silent_members(
+        &mut self,
+        replica_join_rpc: &ReplicaJoinRpcClient,
+        descriptor: &TabletDescriptor,
+        desired: &ragnordb_common::metadata_codec::DesiredReplicaPlacement,
+        status: &MultiRaftGroupStatus,
+    ) {
+        if desired.configuration_epoch == 1 || !status.outgoing_voters.is_empty() {
+            return;
+        }
+        let group_id = status.identity.raft_group_id;
+        for replica in &desired.replicas {
+            let key = (group_id, replica.replica_id);
+            let silent = replica.node_id != self.config.node_id
+                && (status.voters.contains(&replica.replica_id)
+                    || status.learners.contains(&replica.replica_id))
+                && status
+                    .replica_match_indices
+                    .iter()
+                    .any(|(id, matched)| *id == replica.replica_id && *matched == 0);
+            if !silent {
+                self.announce_retry_at.remove(&key);
+                continue;
+            }
+            let now = Instant::now();
+            if self.announce_retry_at.get(&key).is_some_and(|at| now < *at) {
+                continue;
+            }
+            self.announce_retry_at
+                .insert(key, now + Duration::from_secs(1));
+            let request = join_request_from_status(
+                self.config.cluster_id.as_deref().unwrap_or_default(),
+                descriptor,
+                status,
+                replica.replica_id,
+                replica.node_id,
+                false,
+            );
+            if let Err(error) = replica_join_rpc.announce(replica.node_id, request) {
+                tracing::debug!(%error, "silent replica was not announced");
+            }
+        }
+    }
+
     fn reconcile_membership(
         &mut self,
         host: &mut MultiRaftHost<LocalWal>,
@@ -895,6 +941,7 @@ impl TabletLifecycleManager {
             let Some(desired) = state.desired_placement(descriptor.tablet_id).cloned() else {
                 continue;
             };
+            self.announce_silent_members(replica_join_rpc, descriptor, &desired, &group_status);
             if let Some((removed_replica, _, _, _)) = group_status.last_removed_replica
                 && !state.is_replica_retired(group_status.identity.raft_group_id, removed_replica)
             {
@@ -1763,6 +1810,29 @@ impl TabletLifecycleManager {
         }
 
         let existing = self.joins.record(group_id, replica_id)?;
+        let identity = RaftReplicaIdentity::new(group_id, replica_id)
+            .map_err(|error| Error::Configuration(error.to_string()))?;
+        if existing.is_none()
+            && (witness.voters.contains(&replica_id) || witness.learners.contains(&replica_id))
+        {
+            if self.runtimes.contains_key(&identity) {
+                return Ok(());
+            }
+            let recovery_failed = |reason: String| Error::RecoveryFailed { reason };
+            let store = FileBootstrapStore::open(self.config.data_dir.join("raft-bootstrap"))
+                .map_err(|source| recovery_failed(source.to_string()))?;
+            let bootstrapped = load_durable_group_bootstrap(&store, group_id)
+                .map_err(|source| recovery_failed(source.to_string()))?
+                .is_some();
+            if bootstrapped || self.recovered.replica(identity).is_some() {
+                return Err(Error::ProposalUnavailable {
+                    reason: format!(
+                        "replica {} of group {} already has local state",
+                        replica_id.0, group_id.0
+                    ),
+                });
+            }
+        }
         if existing.as_ref().is_some_and(|record| {
             matches!(
                 record.lifecycle,
@@ -1810,8 +1880,6 @@ impl TabletLifecycleManager {
             ReplicaLifecycle::Creating,
         );
         self.registry.ensure_replica(local_record)?;
-        let identity = RaftReplicaIdentity::new(group_id, replica_id)
-            .map_err(|error| Error::Configuration(error.to_string()))?;
 
         // All configured voters learn the dynamic route. This is deliberately
         // separate from target materialization: a later leader must still be

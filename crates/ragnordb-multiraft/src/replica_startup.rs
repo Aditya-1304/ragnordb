@@ -180,19 +180,16 @@ pub fn bootstrap_joining_tablet_replica<W>(
 where
     W: RaftWal,
 {
-    if conf_state.contains(
-        local_replica_id
-            .to_raft()
-            .map_err(|reason| TabletReplicaStartupError::Identity(reason.to_string()))?,
-    ) {
-        return Err(TabletReplicaStartupError::RaftInitialization(
-            "joining replica is already in the membership witness".to_string(),
-        ));
-    }
-    let raft = RaftNode::bootstrap_joining(
-        local_replica_id
-            .to_raft()
-            .map_err(|reason| TabletReplicaStartupError::Identity(reason.to_string()))?,
+    let local_raft_id = local_replica_id
+        .to_raft()
+        .map_err(|reason| TabletReplicaStartupError::Identity(reason.to_string()))?;
+    let bootstrap = if conf_state.contains(local_raft_id) {
+        RaftNode::bootstrap
+    } else {
+        RaftNode::bootstrap_joining
+    };
+    let raft = bootstrap(
+        local_raft_id,
         conf_state,
         MemStorage::new(),
         MemStorage::new(),

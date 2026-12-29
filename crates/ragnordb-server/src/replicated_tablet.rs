@@ -2768,19 +2768,6 @@ impl ReplicatedTabletRuntime {
         let identity = RaftReplicaIdentity::new(target.raft_group_id, local_replica_id)
             .map_err(|source| Error::Configuration(source.to_string()))?;
         let assignment = reactors.assign()?;
-        if witness.contains(
-            local_replica_id
-                .to_raft()
-                .map_err(|reason| Error::Configuration(reason.to_string()))?,
-        ) {
-            return Err(Error::RecoveryFailed {
-                reason: format!(
-                    "joining witness already contains local replica {}",
-                    local_replica_id.0
-                ),
-            });
-        }
-
         let (request_tx, request_rx) = ByteBoundedMailbox::pair_for_group(
             CHANNEL_CAPACITY,
             assignment.mailbox_budget.clone(),
