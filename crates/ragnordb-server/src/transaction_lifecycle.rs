@@ -2052,14 +2052,10 @@ impl IntentCleanerPolicy {
     }
 }
 
-/// Round-robin cursor state is kept by the single cleaner task. A metadata
-/// generation change invalidates every old continuation because a tablet split
-/// may move keys to a new owner below a previous cursor.
 #[derive(Debug, Default)]
 pub struct IntentCleanerProgress {
-    metadata_generation: Option<u64>,
     next_route_after: Option<(TableId, ragnordb_common::ids::TabletId)>,
-    resume_after: BTreeMap<ragnordb_common::ids::TabletId, Vec<u8>>,
+    resume_after: BTreeMap<ragnordb_common::ids::TabletId, (u64, Vec<u8>)>,
 }
 
 /// Perform one bounded round-robin sweep over current metadata routes.
@@ -2072,29 +2068,13 @@ pub fn clean_intents_once(
     shutdown: &CancellationToken,
 ) -> Result<IntentCleanupReport> {
     let policy = policy.validate()?;
-    let cursor_before = progress.next_route_after;
-    let (mut generation, mut routes, mut route_page_has_more) = gateway
-        .tablet_route_page_with_generation(
-            progress.next_route_after,
-            policy.max_tablets_per_pass,
-        )?;
-    if progress.metadata_generation != Some(generation) {
-        progress.resume_after.clear();
-        progress.next_route_after = None;
-        (generation, routes, route_page_has_more) =
+    let (_, mut routes, mut route_page_has_more) = gateway.tablet_route_page_with_generation(
+        progress.next_route_after,
+        policy.max_tablets_per_pass,
+    )?;
+    if routes.is_empty() && progress.next_route_after.take().is_some() {
+        (_, routes, route_page_has_more) =
             gateway.tablet_route_page_with_generation(None, policy.max_tablets_per_pass)?;
-        progress.metadata_generation = Some(generation);
-    }
-    if routes.is_empty() && cursor_before.is_some() {
-        progress.next_route_after = None;
-        let (wrapped_generation, wrapped_routes, wrapped_has_more) =
-            gateway.tablet_route_page_with_generation(None, policy.max_tablets_per_pass)?;
-        if wrapped_generation != generation {
-            progress.resume_after.clear();
-            progress.metadata_generation = Some(wrapped_generation);
-        }
-        routes = wrapped_routes;
-        route_page_has_more = wrapped_has_more;
     }
     if routes.is_empty() || shutdown.is_cancelled() {
         return Ok(IntentCleanupReport::default());
@@ -2108,7 +2088,11 @@ pub fn clean_intents_once(
             report.truncated = true;
             break;
         }
-        let mut cursor = progress.resume_after.get(&route.tablet_id).cloned();
+        let mut cursor = progress
+            .resume_after
+            .get(&route.tablet_id)
+            .filter(|(epoch, _)| *epoch == route.tablet_epoch)
+            .map(|(_, key)| key.clone());
         let mut exhausted = false;
 
         for _ in 0..policy.max_pages_per_tablet {
@@ -2132,7 +2116,7 @@ pub fn clean_intents_once(
             ) {
                 Ok(batch) => batch,
                 Err(Error::StaleTabletEpoch { .. }) => {
-                    progress.resume_after.clear();
+                    progress.resume_after.remove(&route.tablet_id);
                     report.truncated = true;
                     break;
                 }
@@ -2169,7 +2153,9 @@ pub fn clean_intents_once(
                 break;
             }
             if let Some(cursor_key) = cursor.clone() {
-                progress.resume_after.insert(route.tablet_id, cursor_key);
+                progress
+                    .resume_after
+                    .insert(route.tablet_id, (route.tablet_epoch, cursor_key));
             } else {
                 return Err(Error::CorruptData(
                     "intent cleaner received a non-exhausted page without a cursor".to_string(),
