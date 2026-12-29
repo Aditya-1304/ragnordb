@@ -12,8 +12,8 @@ use std::{
 use raft::types::LogIndex;
 use ragnordb_common::{
     command_codec::{
-        TabletCommandBatchEnvelope, TabletCommandBatchEnvelopeError, TabletCommandEnvelope,
-        TabletCommandEnvelopeError,
+        TabletCommand, TabletCommandBatchEnvelope, TabletCommandBatchEnvelopeError,
+        TabletCommandEnvelope, TabletCommandEnvelopeError,
     },
     ids::{RequestId, Timestamp},
 };
@@ -364,19 +364,32 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
         self.state_machine
             .command_delta_upper_bound(&envelope)
             .map_err(TabletApplyError::FatalApply)?;
+        let prewrite_keys = match &envelope.command {
+            TabletCommand::Prewrite(command) => command
+                .writes
+                .iter()
+                .map(|write| write.key.clone())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         match self.state_machine.apply_committed_at_with_reservation(
             envelope,
             position.index,
             position.term,
             reservation,
         ) {
-            Ok(outcome) => Ok(CommittedTabletCommandDisposition::Applied(
-                AppliedTabletCommand {
-                    request_id,
-                    position,
-                    outcome,
-                },
-            )),
+            Ok(mut outcome) => {
+                if !prewrite_keys.is_empty() {
+                    outcome.read_floor = self.commit_floor(prewrite_keys.iter().map(Vec::as_slice));
+                }
+                Ok(CommittedTabletCommandDisposition::Applied(
+                    AppliedTabletCommand {
+                        request_id,
+                        position,
+                        outcome,
+                    },
+                ))
+            }
             Err(rejection) if is_deterministic_rejection(&rejection) => Ok(
                 CommittedTabletCommandDisposition::Rejected(RejectedTabletCommand {
                     request_id,

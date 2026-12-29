@@ -4046,18 +4046,23 @@ fn is_retryable_tablet_error(error: &Error) -> bool {
 }
 
 fn encode_command_outcome(outcome: TabletCommandApplyOutcome) -> Vec<u8> {
-    vec![
+    let mut bytes = vec![
         command_result_code(outcome.result),
         u8::from(outcome.deduplicated),
-    ]
+    ];
+    bytes.extend_from_slice(&outcome.read_floor.0.to_le_bytes());
+    bytes
 }
 
 fn decode_command_outcome(bytes: &[u8]) -> Result<TabletCommandApplyOutcome> {
-    if bytes.len() != 2 {
+    let Some((bytes, read_floor)) = bytes
+        .split_at_checked(2)
+        .and_then(|(bytes, floor)| Some((bytes, u64::from_le_bytes(floor.try_into().ok()?))))
+    else {
         return Err(Error::CorruptData(
             "tablet command response has an invalid result payload".to_string(),
         ));
-    }
+    };
     let result = match bytes[0] {
         0 => TabletCommandApplyResult::Noop,
         1 => TabletCommandApplyResult::SingleShardCommit,
@@ -4076,6 +4081,7 @@ fn decode_command_outcome(bytes: &[u8]) -> Result<TabletCommandApplyOutcome> {
     Ok(TabletCommandApplyOutcome {
         result,
         deduplicated: bytes[1] != 0,
+        read_floor: Timestamp(read_floor),
     })
 }
 
@@ -4122,6 +4128,7 @@ mod tests {
         let expected = TabletCommandApplyOutcome {
             result: TabletCommandApplyResult::SingleShardCommit,
             deduplicated: true,
+            read_floor: ragnordb_common::ids::Timestamp(9),
         };
 
         assert_eq!(

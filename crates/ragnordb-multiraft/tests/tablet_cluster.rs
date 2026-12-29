@@ -548,6 +548,7 @@ fn three_node_cluster_replicates_and_applies_one_tablet_write() {
                 TabletCommandApplyOutcome {
                     result: TabletCommandApplyResult::SingleShardCommit,
                     deduplicated: false,
+                    read_floor: ragnordb_common::ids::Timestamp(0),
                 }
             );
             position
@@ -618,6 +619,7 @@ fn committed_write_conflict_advances_apply_without_quarantining_the_group() {
             result: TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Prewrite,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             },
             ..
         }
@@ -723,6 +725,7 @@ fn committed_write_conflict_advances_apply_without_quarantining_the_group() {
                 TabletCommandApplyOutcome {
                     result: TabletCommandApplyResult::Noop,
                     deduplicated: false,
+                    read_floor: ragnordb_common::ids::Timestamp(0),
                 },
             ..
         } => position,
@@ -787,6 +790,7 @@ fn leader_failover_preserves_request_identity_and_catches_up_rejoined_replica() 
                 TabletCommandApplyOutcome {
                     result: TabletCommandApplyResult::SingleShardCommit,
                     deduplicated: false,
+                    read_floor: ragnordb_common::ids::Timestamp(0),
                 }
             );
         }
@@ -819,6 +823,7 @@ fn leader_failover_preserves_request_identity_and_catches_up_rejoined_replica() 
                 TabletCommandApplyOutcome {
                     result: TabletCommandApplyResult::SingleShardCommit,
                     deduplicated: true,
+                    read_floor: ragnordb_common::ids::Timestamp(0),
                 }
             );
         }
@@ -862,6 +867,7 @@ fn leader_failover_preserves_request_identity_and_catches_up_rejoined_replica() 
                 TabletCommandApplyOutcome {
                     result: TabletCommandApplyResult::SingleShardCommit,
                     deduplicated: false,
+                    read_floor: ragnordb_common::ids::Timestamp(0),
                 }
             );
             position

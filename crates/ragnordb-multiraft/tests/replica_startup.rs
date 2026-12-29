@@ -396,6 +396,7 @@ fn restart_restores_snapshot_then_replays_committed_suffix() {
                 == TabletCommandApplyOutcome {
                     result: TabletCommandApplyResult::SingleShardCommit,
                     deduplicated: true,
+                    read_floor: ragnordb_common::ids::Timestamp(0),
                 }
     ));
 

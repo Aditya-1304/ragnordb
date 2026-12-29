@@ -337,6 +337,7 @@ pub struct DistributedTransactionCoordinator {
     read_spans: BTreeSet<TransactionReadSpan>,
     participant_routes: BTreeMap<LogicalMutationId, ParticipantRoute>,
     status_location: TransactionStatusLocation,
+    commit_floor: Timestamp,
 }
 
 impl DistributedTransactionCoordinator {
@@ -360,6 +361,7 @@ impl DistributedTransactionCoordinator {
         let read_spans = transaction.read_spans().clone();
 
         Ok(Self {
+            commit_floor: transaction.start_ts(),
             transaction,
             root_request_id,
             primary_key,
@@ -379,6 +381,14 @@ impl DistributedTransactionCoordinator {
     }
 
     /// The client identity retained for root-operation status and retry.
+    pub fn commit_floor(&self) -> Timestamp {
+        self.commit_floor
+    }
+
+    pub fn raise_commit_floor(&mut self, floor: Timestamp) {
+        self.commit_floor = self.commit_floor.max(floor);
+    }
+
     pub fn root_request_id(&self) -> ClientRequestId {
         self.root_request_id
     }

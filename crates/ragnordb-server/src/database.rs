@@ -613,7 +613,6 @@ impl DatabaseServices {
                 executor.detached_remote_execution_view()
             };
             if distributed_target {
-                let start_timestamp = transaction.start_ts();
                 let prewrite_started = Instant::now();
                 let coordinator =
                     executor.prepare_distributed_transaction(transaction, request_context);
@@ -627,7 +626,7 @@ impl DatabaseServices {
                     coordinator.participant_tablets().len() as u64,
                 );
 
-                let commit_timestamp = self.allocate_commit_timestamp(start_timestamp);
+                let commit_timestamp = self.allocate_commit_timestamp(coordinator.commit_floor());
                 let commit_started = Instant::now();
                 let result = match commit_timestamp {
                     Ok(commit_timestamp) => executor.commit_prepared_distributed_transaction(

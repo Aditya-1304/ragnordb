@@ -42,8 +42,8 @@ use ragnordb_common::{
     catalog_codec::TableDefinition,
     codec::{LockRecord, Row, TxnStatusRecord, Value, WriteKind},
     command_codec::{
-        CachedTabletCommandOutcome, CachedTabletCommandRejectionKind, CommitCommand,
-        PrewriteCommand, PublishAbortedTransactionStatus, RollbackCommand,
+        CachedTabletCommandOutcome, CachedTabletCommandRejectionKind, CachedTabletCommandResult,
+        CommitCommand, PrewriteCommand, PublishAbortedTransactionStatus, RollbackCommand,
         SingleShardCommitCommand, TabletCommand, WriteEntry,
     },
     encoding::{decode_row, encode_row},
@@ -129,6 +129,7 @@ struct GatewayTransactionDispatcher {
     primary_prewrite_applied: bool,
     primary_commit_applied: bool,
     owner_change_after_pending: AtomicBool,
+    read_floor: AtomicU64,
 }
 
 struct GatewayParticipantRouteRefresher {
@@ -189,6 +190,7 @@ impl GatewayTransactionDispatcher {
             primary_prewrite_applied,
             primary_commit_applied: false,
             owner_change_after_pending: AtomicBool::new(false),
+            read_floor: AtomicU64::new(0),
         }
     }
 
@@ -343,7 +345,11 @@ fn dispatch_prewrite_batch(
                 None
             },
         });
-        outcomes.push(dispatcher.dispatch_participant_key(participant, command)?);
+        let outcome = dispatcher.dispatch_participant_key(participant, command)?;
+        dispatcher
+            .read_floor
+            .fetch_max(outcome.read_floor.0, Ordering::Relaxed);
+        outcomes.push(outcome);
     }
     Ok(outcomes)
 }
@@ -607,7 +613,7 @@ fn submit_with_outcome_recovery(
         request_id.clone(),
         logical_command_id,
         request_context.acknowledged_through(),
-        command,
+        command.clone(),
         submit_timeout,
     ) {
         Ok(outcome) => Ok(outcome),
@@ -626,14 +632,32 @@ fn submit_with_outcome_recovery(
 
             match gateway.query_original_outcome(
                 route,
-                request_id,
+                request_id.clone(),
                 logical_command_id,
                 query_timeout,
             ) {
+                Ok(Some(CachedTabletCommandOutcome::Applied(
+                    CachedTabletCommandResult::Prewrite,
+                ))) => request_context
+                    .remaining_timeout()
+                    .and_then(|timeout| {
+                        gateway.submit_command_with_identity_and_ack(
+                            route,
+                            request_id,
+                            logical_command_id,
+                            request_context.acknowledged_through(),
+                            command,
+                            timeout,
+                        )
+                    })
+                    .map_err(|error| ParticipantDispatchError::OutcomeUnknown {
+                        reason: format!("{original_error}; read floor lookup failed: {error}"),
+                    }),
                 Ok(Some(CachedTabletCommandOutcome::Applied(result))) => {
                     Ok(TabletCommandApplyOutcome {
                         result: result.into(),
                         deduplicated: true,
+                        read_floor: ragnordb_common::ids::Timestamp(0),
                     })
                 }
                 Ok(Some(CachedTabletCommandOutcome::Rejected(rejection))) => {
@@ -2084,6 +2108,7 @@ impl LocalExecutor {
             return Err(prewrite_error);
         }
 
+        coordinator.raise_commit_floor(Timestamp(dispatcher.read_floor.into_inner()));
         Ok(coordinator)
     }
 
@@ -2211,16 +2236,15 @@ impl LocalExecutor {
             );
         }
 
-        let start_timestamp = transaction.start_ts();
         let coordinator = self.prepare_distributed_transaction(transaction, request_context)?;
-        let commit_timestamp = match transaction_manager.allocate_commit_timestamp(start_timestamp)
-        {
-            Ok(timestamp) => timestamp,
-            Err(error) => {
-                self.rollback_prepared_distributed_transaction(coordinator, request_context)?;
-                return Err(error);
-            }
-        };
+        let commit_timestamp =
+            match transaction_manager.allocate_commit_timestamp(coordinator.commit_floor()) {
+                Ok(timestamp) => timestamp,
+                Err(error) => {
+                    self.rollback_prepared_distributed_transaction(coordinator, request_context)?;
+                    return Err(error);
+                }
+            };
         self.commit_prepared_distributed_transaction(coordinator, commit_timestamp, request_context)
     }
 
@@ -2370,6 +2394,7 @@ impl LocalExecutor {
                         TabletCommandApplyOutcome {
                             result: result.into(),
                             deduplicated: true,
+                            read_floor: ragnordb_common::ids::Timestamp(0),
                         }
                     }
                     Ok(Some(CachedTabletCommandOutcome::Rejected(rejection))) => {
@@ -5218,6 +5243,7 @@ mod tests {
             Ok(TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::SingleShardCommit,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             })
         }
     }
@@ -5367,6 +5393,7 @@ mod tests {
             Ok(TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::SingleShardCommit,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             })
         }
 

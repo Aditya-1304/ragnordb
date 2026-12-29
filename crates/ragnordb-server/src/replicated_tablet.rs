@@ -9319,6 +9319,7 @@ mod tests {
             outcome: TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             },
         });
 
@@ -9367,6 +9368,7 @@ mod tests {
             outcome: TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             },
         });
         let mut registry = ProposalRegistry::new();

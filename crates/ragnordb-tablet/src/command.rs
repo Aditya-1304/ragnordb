@@ -2664,6 +2664,7 @@ impl PreparedTabletCommand {
 pub struct TabletCommandApplyOutcome {
     pub result: TabletCommandApplyResult,
     pub deduplicated: bool,
+    pub read_floor: ragnordb_common::ids::Timestamp,
 }
 
 impl TabletCommandApplyOutcome {
@@ -2671,6 +2672,7 @@ impl TabletCommandApplyOutcome {
         Self {
             result,
             deduplicated: false,
+            read_floor: ragnordb_common::ids::Timestamp(0),
         }
     }
 
@@ -2678,6 +2680,7 @@ impl TabletCommandApplyOutcome {
         Self {
             result,
             deduplicated: true,
+            read_floor: ragnordb_common::ids::Timestamp(0),
         }
     }
 }
@@ -3848,6 +3851,7 @@ mod tests {
             TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             }
         );
     }
@@ -3895,6 +3899,7 @@ mod tests {
             TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             }
         );
 
@@ -3903,6 +3908,7 @@ mod tests {
             TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: true,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             }
         );
     }
@@ -4065,6 +4071,7 @@ mod tests {
             TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             }
         );
     }
@@ -4194,6 +4201,7 @@ mod tests {
             TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: true,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             }
         );
 

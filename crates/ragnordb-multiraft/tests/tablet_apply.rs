@@ -119,6 +119,7 @@ fn committed_entry_resolves_proposal_from_tablet_apply_result() {
         TabletCommandApplyOutcome {
             result: TabletCommandApplyResult::Noop,
             deduplicated: false,
+            read_floor: ragnordb_common::ids::Timestamp(0),
         }
     );
 
@@ -132,6 +133,7 @@ fn committed_entry_resolves_proposal_from_tablet_apply_result() {
             result: TabletCommandApplyOutcome {
                 result: TabletCommandApplyResult::Noop,
                 deduplicated: false,
+                read_floor: ragnordb_common::ids::Timestamp(0),
             },
         }
     );
