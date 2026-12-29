@@ -523,6 +523,8 @@ impl Default for MetadataState {
     }
 }
 
+const MAX_CLIENT_REQUEST_OUTCOMES: usize = 256;
+
 impl MetadataState {
     pub fn new() -> Self {
         Self::default()
@@ -689,8 +691,34 @@ impl MetadataState {
 
         self.request_deduplication
             .insert(logical_command_id, metadata_outcome_to_cached(&outcome));
+        self.prune_request_outcomes(logical_command_id);
 
         outcome
+    }
+
+    fn prune_request_outcomes(&mut self, latest: LogicalCommandId) {
+        let first = LogicalCommandId {
+            client_request_id: ClientRequestId {
+                client_id: latest.client_request_id.client_id,
+                session_epoch: 0,
+                request_sequence: 0,
+            },
+            command_ordinal: 0,
+            kind: latest.kind,
+        };
+        if self
+            .request_deduplication
+            .range(first..=latest)
+            .nth(MAX_CLIENT_REQUEST_OUTCOMES)
+            .is_some()
+            && let Some(oldest) = self
+                .request_deduplication
+                .range(first..=latest)
+                .next()
+                .map(|(id, _)| *id)
+        {
+            self.request_deduplication.remove(&oldest);
+        }
     }
 
     fn apply_command(&mut self, command: MetadataCommand) -> MetadataApplyOutcome {
