@@ -750,7 +750,6 @@ impl<W: RaftWal> RaftWalStorage<W> {
             ));
         }
 
-        let mut durable_view = self.log_view.clone();
         let mut extent_offset = 0;
         let snapshot_pointer_lsn = snapshot.as_ref().map(|_| extents[0].start_lsn);
         let hard_state_lsn = hard_state
@@ -758,7 +757,7 @@ impl<W: RaftWal> RaftWalStorage<W> {
             .and_then(|_| extents.last().map(|extent| extent.start_lsn));
 
         if let Some(snapshot) = &snapshot {
-            durable_view
+            self.log_view
                 .install_snapshot(
                     snapshot.last_included_index,
                     snapshot.last_included_term,
@@ -775,15 +774,13 @@ impl<W: RaftWal> RaftWalStorage<W> {
             .into_iter()
             .zip(extents.iter().skip(extent_offset))
         {
-            durable_view
+            self.log_view
                 .replay(record, extent.start_lsn)
                 .map_err(|error| {
                     self.recovery_required = true;
                     RaftPersistenceError::PostSyncInvariant(error.to_string())
                 })?;
         }
-
-        self.log_view = durable_view;
 
         if let Some(snapshot) = snapshot {
             self.conf_state = Some(snapshot.conf_state.clone());
@@ -874,7 +871,20 @@ impl<W: RaftWal> RaftWalStorage<W> {
 
         let mut records = Vec::new();
         let mut entry_records = Vec::with_capacity(batch.entries.len());
-        let mut preview = self.log_view.clone();
+        let mut preview = self.log_view.tail_from(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.index.saturating_sub(1))
+                .chain(
+                    batch
+                        .snapshot
+                        .iter()
+                        .map(|snapshot| snapshot.last_included_index),
+                )
+                .min()
+                .unwrap_or(u64::MAX),
+        );
 
         let mut preview_lsn = preview.last_replayed_lsn().unwrap_or(Lsn::ZERO).as_u64();
 

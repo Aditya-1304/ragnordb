@@ -171,6 +171,18 @@ impl RaftReplicaLogView {
         Ok(())
     }
 
+    pub(crate) fn tail_from(&self, index: u64) -> Self {
+        let index = index.min(self.last_index().unwrap_or(0));
+        Self {
+            entries: self
+                .entries
+                .range(index..)
+                .map(|(index, entry)| (*index, entry.clone()))
+                .collect(),
+            ..*self
+        }
+    }
+
     /// iterate over the retained logical log in increasing index order
     pub fn entries(&self) -> impl Iterator<Item = &RecoveredRaftLogEntry> {
         self.entries.values()
