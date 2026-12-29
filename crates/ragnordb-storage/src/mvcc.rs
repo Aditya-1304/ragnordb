@@ -3102,14 +3102,6 @@ impl MvccReadGeneration for MemtableMvccBackend {
             ));
         }
 
-        let all_writes = self.materialize_writes();
-        let Some(versions) = all_writes.get(key) else {
-            return Ok(MvccWritePage {
-                writes: Vec::new(),
-                has_more: false,
-            });
-        };
-
         let (lower, upper) = match (direction, resume_after) {
             (MvccCursorDirection::Forward, Some(timestamp)) => {
                 (max_lower_bound(lower, Excluded(timestamp)), upper)
@@ -3130,19 +3122,20 @@ impl MvccReadGeneration for MemtableMvccBackend {
         let page_capacity = max_records.checked_add(1).ok_or_else(|| {
             Error::InvalidArgument("MVCC write cursor page size overflowed".to_string())
         })?;
-        let mut writes = Vec::with_capacity(page_capacity);
-        match direction {
-            MvccCursorDirection::Forward => {
-                for (timestamp, write) in versions.range((lower, upper)).take(page_capacity) {
-                    writes.push((*timestamp, write.clone()));
-                }
-            }
-            MvccCursorDirection::Reverse => {
-                for (timestamp, write) in versions.range((lower, upper)).rev().take(page_capacity) {
-                    writes.push((*timestamp, write.clone()));
-                }
-            }
-        }
+        let versions = self
+            .write_generations()
+            .filter_map(|writes| writes.get(key))
+            .map(|versions| versions.range((lower, upper)));
+        let mut writes: Vec<_> = match direction {
+            MvccCursorDirection::Forward => merge_generations(versions, false)
+                .take(page_capacity)
+                .map(|(timestamp, write)| (*timestamp, write.clone()))
+                .collect(),
+            MvccCursorDirection::Reverse => merge_generations(versions.map(Iterator::rev), true)
+                .take(page_capacity)
+                .map(|(timestamp, write)| (*timestamp, write.clone()))
+                .collect(),
+        };
 
         let has_more = writes.len() > max_records;
         writes.truncate(max_records);
@@ -3181,8 +3174,10 @@ impl MvccReadGeneration for MemtableMvccBackend {
         let mut keys = Vec::with_capacity(page_capacity);
         match family {
             MvccKeyFamily::Writes => {
-                let records = self.materialize_writes();
-                for key in records.range((lower, upper)).map(|(key, _)| key) {
+                let ranges = self
+                    .write_generations()
+                    .map(|writes| writes.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref())));
+                for (key, _) in merge_generations(ranges, false) {
                     validate_encoded_key_argument(key, "MVCC write cursor key")?;
                     keys.push(key.clone());
                     if keys.len() > max_keys {
@@ -3191,8 +3186,7 @@ impl MvccReadGeneration for MemtableMvccBackend {
                 }
             }
             MvccKeyFamily::Locks => {
-                let records = self.materialize_locks();
-                for key in records.range((lower, upper)).map(|(key, _)| key) {
+                for (key, _) in self.visible_locks(&lower, &upper) {
                     validate_encoded_key_argument(key, "MVCC lock cursor key")?;
                     keys.push(key.clone());
                     if keys.len() > max_keys {
@@ -3235,8 +3229,7 @@ impl MvccReadGeneration for MemtableMvccBackend {
         let lower = scan_lower_bound(start, resume_after);
         let mut locks = Vec::new();
         let mut encoded_bytes = 0usize;
-        let current_locks = self.materialize_locks();
-        for (key, lock) in current_locks.range((lower, upper)) {
+        for (key, lock) in self.visible_locks(&lower, &upper) {
             if locks.len() >= max_locks {
                 return Ok(IntentScanPage {
                     locks,
@@ -3826,6 +3819,27 @@ impl MemtableMvccBackend {
             })
     }
 
+    fn write_generations(
+        &self,
+    ) -> impl Iterator<Item = &BTreeMap<Vec<u8>, BTreeMap<Timestamp, WriteRecord>>> {
+        std::iter::once(&self.writes)
+            .chain(self.immutable_memtables.iter().rev().map(|g| &g.writes))
+            .chain(self.restored_base.as_ref().map(|base| &base.writes))
+    }
+
+    fn visible_locks<'a>(
+        &'a self,
+        lower: &'a Bound<Vec<u8>>,
+        upper: &'a Bound<Vec<u8>>,
+    ) -> impl Iterator<Item = (&'a Vec<u8>, &'a LockRecord)> {
+        let ranges = std::iter::once(&self.locks)
+            .chain(self.immutable_memtables.iter().rev().map(|g| &g.locks))
+            .chain(self.restored_base.as_ref().map(|base| &base.locks))
+            .map(|locks| locks.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref())));
+        merge_generations(ranges, false)
+            .filter_map(|(key, _)| self.visible_lock(key).map(|lock| (key, lock)))
+    }
+
     fn projected_generation_bytes(
         &self,
         delta: &MvccDelta,
@@ -4159,6 +4173,28 @@ impl MemtableMvccBackend {
         }
         Ok(())
     }
+}
+
+fn merge_generations<'a, K, V, I>(
+    newest_first: impl Iterator<Item = I>,
+    reverse: bool,
+) -> impl Iterator<Item = (&'a K, &'a V)>
+where
+    K: Ord + 'a,
+    V: 'a,
+    I: Iterator<Item = (&'a K, &'a V)>,
+{
+    let mut sources: Vec<_> = newest_first.map(Iterator::peekable).collect();
+    std::iter::from_fn(move || {
+        let keys = sources
+            .iter_mut()
+            .filter_map(|source| source.peek().map(|(key, _)| *key));
+        let key = if reverse { keys.max() } else { keys.min() }?;
+        sources
+            .iter_mut()
+            .filter_map(|source| source.next_if(|(next, _)| *next == key))
+            .reduce(|newest, _| newest)
+    })
 }
 
 fn replace_memtable_record_charge(
