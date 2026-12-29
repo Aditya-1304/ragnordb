@@ -1097,18 +1097,21 @@ pub struct TabletRequestContext {
     memory: Arc<MemoryCharge>,
 }
 
+fn charge_row(memory: Option<&Arc<MemoryCharge>>, key: &RowKey, row: &Row) -> Result<()> {
+    let Some(memory) = memory else {
+        return Ok(());
+    };
+    let values = row.values.iter().map(|value| match value {
+        Value::Text(text) => text.len() + size_of::<Value>(),
+        _ => size_of::<Value>(),
+    });
+    let bytes = key.primary_key_bytes.len() + size_of::<KeyedRow>() + values.sum::<usize>();
+    memory.try_grow(bytes * MATERIALIZED_ROW_COPIES)
+}
+
 impl TabletRequestContext {
     pub fn release_memory(&self) {
         self.memory.release();
-    }
-
-    fn charge_row(&self, key: &RowKey, row: &Row) -> Result<()> {
-        let values = row.values.iter().map(|value| match value {
-            Value::Text(text) => text.len() + size_of::<Value>(),
-            _ => size_of::<Value>(),
-        });
-        let bytes = key.primary_key_bytes.len() + size_of::<KeyedRow>() + values.sum::<usize>();
-        self.memory.try_grow(bytes * MATERIALIZED_ROW_COPIES)
     }
 
     pub fn new(client_id: u128) -> Result<Self> {
@@ -2811,23 +2814,11 @@ impl LocalExecutor {
         let mut batch = Vec::new();
         let mut batch_bytes = 0_usize;
         let mut rows_read = 0_u64;
-        let mut emit = |key: RowKey, row: Row| -> Result<()> {
+        let mut emit = |matched: KeyedRow| -> Result<()> {
             if sink.cancelled() {
                 return Err(Error::StatementTimeout { timeout_ms: 0 });
             }
-            validate_stored_keyed_row(
-                schema.as_ref(),
-                &KeyedRow {
-                    key: key.clone(),
-                    row: row.clone(),
-                },
-            )?;
-            if let Some(filter) = filter.as_ref()
-                && !expression::evaluate_filter(filter, &row)?
-            {
-                return Ok(());
-            }
-            let projected = project_row(&row, &projection)?;
+            let projected = project_row(&matched.row, &projection)?;
             let encoded_size = encode_row(&projected)?.len();
             if encoded_size > max_bytes {
                 return Err(Error::InvalidArgument(
@@ -2847,39 +2838,13 @@ impl LocalExecutor {
             Ok(())
         };
 
-        match choose_access_path(schema.as_ref(), filter.as_ref())? {
-            AccessPath::Empty => {}
-            AccessPath::Point(key) => {
-                if let Some(row) = self.point_row(transaction, &key, &mut Some(request_context))? {
-                    request_context.check_active()?;
-                    emit(key, row)?;
-                }
-            }
-            AccessPath::Scan if self.is_local_compatibility_table(schema.id) => {
-                transaction.record_read_span(TransactionReadSpan::new(schema.id, None, None)?)?;
-                self.local_scan_each_row(transaction, schema.id, request_context, &mut emit)?;
-            }
-            AccessPath::Scan => {
-                transaction.record_read_span(TransactionReadSpan::new(schema.id, None, None)?)?;
-                if transaction.is_empty() {
-                    self.distributed_scan_each_row(
-                        transaction,
-                        schema.id,
-                        request_context,
-                        &mut emit,
-                    )?;
-                } else {
-                    for (key, row) in self.distributed_scan_rows(
-                        transaction,
-                        schema.id,
-                        &mut Some(request_context),
-                    )? {
-                        request_context.check_active()?;
-                        emit(key, row)?;
-                    }
-                }
-            }
-        }
+        self.for_each_match(
+            transaction,
+            schema.as_ref(),
+            filter.as_ref(),
+            Some(request_context),
+            &mut emit,
+        )?;
         if !batch.is_empty() {
             sink.push_batch(batch)?;
         }
@@ -3326,17 +3291,23 @@ impl LocalExecutor {
             validate_filter(schema.as_ref(), filter)?;
         }
 
-        let matching = self.matching_rows(
+        let memory = request_context
+            .as_deref()
+            .map(|context| context.memory.clone());
+        let mut rows = Vec::new();
+        self.for_each_match(
             transaction,
             schema.as_ref(),
             filter.as_ref(),
             request_context,
+            &mut |matched: KeyedRow| {
+                ensure_result_row_limit(rows.len() + 1)?;
+                let row = project_row(&matched.row, &projection)?;
+                charge_row(memory.as_ref(), &matched.key, &row)?;
+                rows.push(row);
+                Ok(())
+            },
         )?;
-
-        let rows = matching
-            .iter()
-            .map(|row| project_row(&row.row, &projection))
-            .collect::<Result<Vec<_>>>()?;
 
         let columns = projection
             .into_iter()
@@ -3664,127 +3635,111 @@ impl LocalExecutor {
         transaction: &mut Transaction,
         schema: &TableSchema,
         filter: Option<&BoundExpr>,
-        mut request_context: Option<&mut TabletRequestContext>,
+        request_context: Option<&mut TabletRequestContext>,
     ) -> Result<Vec<KeyedRow>> {
-        let candidates = match choose_access_path(schema, filter)? {
-            AccessPath::Empty => Vec::new(),
-
-            AccessPath::Point(key) => self
-                .point_row(transaction, &key, &mut request_context)?
-                .map(|row| vec![(key, row)])
-                .unwrap_or_default(),
-
-            AccessPath::Scan => {
-                transaction.record_read_span(TransactionReadSpan::new(schema.id, None, None)?)?;
-                if self.is_local_compatibility_table(schema.id) {
-                    self.local_scan_rows(transaction, schema.id, request_context.as_deref())?
-                } else {
-                    self.distributed_scan_rows(transaction, schema.id, &mut request_context)?
-                }
-            }
-        };
-
-        let source = MaterializedRows::new(candidates);
-        let mut filtered = FilterRows::new(source, schema, filter);
+        let memory = request_context
+            .as_deref()
+            .map(|context| context.memory.clone());
         let mut rows = Vec::new();
-
-        while let Some(row) = filtered.next()? {
-            if rows.len() == MAX_MATERIALIZED_RESULT_ROWS {
-                return Err(Error::InvalidArgument(format!(
-                    "query result exceeds the materialized row limit of \
-                     {MAX_MATERIALIZED_RESULT_ROWS}; add a selective predicate"
-                )));
-            }
-
-            rows.push(row);
-        }
-
+        self.for_each_match(
+            transaction,
+            schema,
+            filter,
+            request_context,
+            &mut |matched: KeyedRow| {
+                ensure_result_row_limit(rows.len() + 1)?;
+                charge_row(memory.as_ref(), &matched.key, &matched.row)?;
+                rows.push(matched);
+                Ok(())
+            },
+        )?;
         Ok(rows)
     }
 
-    fn local_scan_rows(
+    fn for_each_match(
         &self,
-        transaction: &Transaction,
-        table_id: TableId,
-        request_context: Option<&TabletRequestContext>,
-    ) -> Result<Vec<(RowKey, Row)>> {
-        let tablet_ids = self.router_for(table_id)?.route_scan();
-        let mut rows = Vec::new();
-
-        for tablet_id in tablet_ids {
-            if let Some(context) = request_context {
-                context.check_active()?;
+        transaction: &mut Transaction,
+        schema: &TableSchema,
+        filter: Option<&BoundExpr>,
+        mut request_context: Option<&mut TabletRequestContext>,
+        visit: &mut dyn FnMut(KeyedRow) -> Result<()>,
+    ) -> Result<()> {
+        let mut emit = |key: RowKey, row: Row| -> Result<()> {
+            let row = KeyedRow { key, row };
+            validate_stored_keyed_row(schema, &row)?;
+            if let Some(filter) = filter
+                && !expression::evaluate_filter(filter, &row.row)?
+            {
+                return Ok(());
             }
-            let tablet = self.local_tablet_for_route(table_id, tablet_id)?;
-            let mut resume_after = None;
-            loop {
-                if let Some(context) = request_context {
+            visit(row)
+        };
+
+        match choose_access_path(schema, filter)? {
+            AccessPath::Empty => Ok(()),
+            AccessPath::Point(key) => {
+                let Some(row) = self.point_row(transaction, &key, &mut request_context)? else {
+                    return Ok(());
+                };
+                if let Some(context) = request_context.as_deref() {
                     context.check_active()?;
                 }
-                let page = tablet.scan_page(
-                    transaction,
-                    None,
-                    None,
-                    resume_after.as_ref(),
-                    TABLET_SCAN_PAGE_ROWS as usize,
-                    TABLET_SCAN_PAGE_BYTES as usize,
-                )?;
-                if let Some(context) = request_context {
-                    context.check_active()?;
-                }
-                if page.rows.is_empty() && page.has_more {
-                    return Err(Error::CorruptData(format!(
-                        "tablet {} returned a non-progressing scan page",
-                        tablet_id.0
-                    )));
-                }
-                for (key, row) in page.rows {
-                    if let Some(context) = request_context {
-                        context.check_active()?;
-                    }
-                    if self.route_row_key(&key)? != tablet_id {
-                        return Err(Error::CorruptData(format!(
-                            "tablet {} returned row key routed to another tablet for table {}",
-                            tablet_id.0, table_id.0
-                        )));
-                    }
-                    if let Some(context) = request_context {
-                        context.charge_row(&key, &row)?;
-                    }
-                    resume_after = Some(key.clone());
-                    rows.push((key, row));
-                }
-                if !page.has_more {
-                    break;
+                emit(key, row)
+            }
+            AccessPath::Scan(span) => {
+                transaction.record_read_span(transaction_read_span(schema.id, &span)?)?;
+                if self.is_local_compatibility_table(schema.id) {
+                    self.local_scan_each_row(
+                        transaction,
+                        schema.id,
+                        &span,
+                        request_context.as_deref(),
+                        &mut emit,
+                    )
+                } else {
+                    self.distributed_scan_each_row(
+                        transaction,
+                        schema.id,
+                        &span,
+                        request_context,
+                        &mut emit,
+                    )
                 }
             }
         }
-
-        Ok(rows)
     }
 
     fn local_scan_each_row(
         &self,
         transaction: &Transaction,
         table_id: TableId,
-        request_context: &TabletRequestContext,
+        span: &ScanSpan,
+        request_context: Option<&TabletRequestContext>,
         emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
     ) -> Result<()> {
+        let check_active = || request_context.map_or(Ok(()), TabletRequestContext::check_active);
+        let bound = |key: &Option<Vec<u8>>| {
+            key.clone().map(|primary_key_bytes| RowKey {
+                table_id,
+                primary_key_bytes,
+            })
+        };
+        let (start, end) = (bound(&span.start_key), bound(&span.end_key));
         for tablet_id in self.router_for(table_id)?.route_scan() {
-            request_context.check_active()?;
+            check_active()?;
             let tablet = self.local_tablet_for_route(table_id, tablet_id)?;
             let mut resume_after = None;
             loop {
-                request_context.check_active()?;
+                check_active()?;
                 let page = tablet.scan_page(
                     transaction,
-                    None,
-                    None,
+                    start.as_ref(),
+                    end.as_ref(),
                     resume_after.as_ref(),
                     TABLET_SCAN_PAGE_ROWS as usize,
                     TABLET_SCAN_PAGE_BYTES as usize,
                 )?;
-                request_context.check_active()?;
+                check_active()?;
                 if page.rows.is_empty() && page.has_more {
                     return Err(Error::CorruptData(format!(
                         "tablet {} returned a non-progressing scan page",
@@ -3792,7 +3747,7 @@ impl LocalExecutor {
                     )));
                 }
                 for (key, row) in page.rows {
-                    request_context.check_active()?;
+                    check_active()?;
                     if self.route_row_key(&key)? != tablet_id {
                         return Err(Error::CorruptData(format!(
                             "tablet {} returned row key routed to another tablet for table {}",
@@ -3865,9 +3820,10 @@ impl LocalExecutor {
 
     fn distributed_scan_rows(
         &self,
-        transaction: &mut Transaction,
+        transaction: &Transaction,
         table_id: TableId,
-        request_context: &mut Option<&mut TabletRequestContext>,
+        logical_span: &ScanSpan,
+        context: &mut TabletRequestContext,
     ) -> Result<Vec<(RowKey, Row)>> {
         let gateway = self.tablet_gateway.clone().ok_or_else(|| {
             Error::UnsupportedSql(format!(
@@ -3875,23 +3831,14 @@ impl LocalExecutor {
                 table_id.0
             ))
         })?;
-        let context = match request_context {
-            Some(context) => &mut **context,
-            None => {
-                return Err(Error::InvalidArgument(
-                    "distributed scans require a tablet request context".to_string(),
-                ));
-            }
-        };
-        let logical_span = ScanSpan::unbounded();
         context.check_active()?;
-        let initial_routes = gateway.lookup_scan_routes(table_id, &logical_span)?;
+        let initial_routes = gateway.lookup_scan_routes(table_id, logical_span)?;
         context.check_active()?;
-        validate_scan_route_cover(&logical_span, &initial_routes)?;
+        validate_scan_route_cover(logical_span, &initial_routes)?;
         let identical_hash_spans = initial_routes.len() > 1
             && initial_routes
                 .iter()
-                .all(|route| route.span == logical_span);
+                .all(|route| route.span == *logical_span);
         let mut work = initial_routes
             .into_iter()
             .map(|route| PendingScanFragment {
@@ -4026,7 +3973,7 @@ impl LocalExecutor {
                 };
                 let encoded_key = ragnordb_storage::key::encode_row_key(&row_key)?;
                 let row = decode_row(&scan_row.row)?;
-                context.charge_row(&row_key, &row)?;
+                charge_row(Some(&context.memory), &row_key, &row)?;
                 if committed_rows.insert(encoded_key, row).is_some() {
                     return Err(scan_failure(
                         pending.route.route.tablet_id,
@@ -4065,7 +4012,9 @@ impl LocalExecutor {
         // preserving read-your-writes for inserts, updates, and deletes.
         for (encoded_key, mutation) in transaction.write_set() {
             let row_key = decode_row_key(encoded_key)?;
-            if row_key.table_id != table_id {
+            if row_key.table_id != table_id
+                || !span_contains(logical_span, &row_key.primary_key_bytes)
+            {
                 continue;
             }
             match mutation {
@@ -4086,9 +4035,10 @@ impl LocalExecutor {
 
     fn distributed_scan_each_row(
         &self,
-        transaction: &mut Transaction,
+        transaction: &Transaction,
         table_id: TableId,
-        request_context: &mut TabletRequestContext,
+        logical_span: &ScanSpan,
+        request_context: Option<&mut TabletRequestContext>,
         emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
     ) -> Result<()> {
         let gateway = self.tablet_gateway.clone().ok_or_else(|| {
@@ -4097,20 +4047,34 @@ impl LocalExecutor {
                 table_id.0
             ))
         })?;
-        let logical_span = ScanSpan::unbounded();
+        let request_context = request_context.ok_or_else(|| {
+            Error::InvalidArgument("distributed scans require a tablet request context".to_string())
+        })?;
         request_context.check_active()?;
-        let initial_routes = gateway.lookup_scan_routes(table_id, &logical_span)?;
+        let initial_routes = gateway.lookup_scan_routes(table_id, logical_span)?;
         request_context.check_active()?;
-        validate_scan_route_cover(&logical_span, &initial_routes)?;
+        validate_scan_route_cover(logical_span, &initial_routes)?;
         if initial_routes.len() > 1
             && initial_routes
                 .iter()
-                .all(|route| route.span == logical_span)
+                .all(|route| route.span == *logical_span)
         {
-            return Err(Error::UnsupportedSql(
-                "streaming scans require ordered range metadata".to_string(),
-            ));
+            for (key, row) in
+                self.distributed_scan_rows(transaction, table_id, logical_span, request_context)?
+            {
+                request_context.check_active()?;
+                emit(key, row)?;
+            }
+            return Ok(());
         }
+        let mut overlay = Vec::new();
+        for (encoded_key, mutation) in transaction.write_set() {
+            let key = decode_row_key(encoded_key)?;
+            if key.table_id == table_id && span_contains(logical_span, &key.primary_key_bytes) {
+                overlay.push((key, mutation));
+            }
+        }
+        let mut overlay = overlay.into_iter().peekable();
         let mut work = initial_routes
             .into_iter()
             .map(|route| PendingScanFragment {
@@ -4119,7 +4083,7 @@ impl LocalExecutor {
                 topology_refreshes: 0,
             })
             .collect::<VecDeque<_>>();
-        let mut progress = ScanProgress::new(transaction.start_ts(), logical_span);
+        let mut progress = ScanProgress::new(transaction.start_ts(), logical_span.clone());
         let mut last_key = None::<Vec<u8>>;
         let mut resolved_intents = 0usize;
 
@@ -4247,13 +4211,23 @@ impl LocalExecutor {
                         ),
                     ));
                 }
+                last_key = Some(scan_row.key.clone());
+                while let Some((key, mutation)) =
+                    overlay.next_if(|(key, _)| key.primary_key_bytes < scan_row.key)
+                {
+                    emit_pending(key, mutation, emit)?;
+                }
+                if let Some((key, mutation)) =
+                    overlay.next_if(|(key, _)| key.primary_key_bytes == scan_row.key)
+                {
+                    emit_pending(key, mutation, emit)?;
+                    continue;
+                }
                 let row_key = RowKey {
                     table_id,
                     primary_key_bytes: scan_row.key.clone(),
                 };
-                let row = decode_row(&scan_row.row)?;
-                last_key = Some(scan_row.key.clone());
-                emit(row_key, row)?;
+                emit(row_key, decode_row(&scan_row.row)?)?;
             }
             if batch.exhausted {
                 progress.mark_completed(pending.route.span)?;
@@ -4266,6 +4240,10 @@ impl LocalExecutor {
             return Err(Error::CorruptData(
                 "streaming distributed scan left logical spans unfinished".to_string(),
             ));
+        }
+        for (key, mutation) in overlay {
+            request_context.check_active()?;
+            emit_pending(key, mutation, emit)?;
         }
         Ok(())
     }
@@ -4511,75 +4489,41 @@ struct KeyedRow {
     row: Row,
 }
 
-/// Pull-based internal row source.
-///
-/// Storage currently materializes tablet scans, but execution above that layer
-/// pulls one keyed row at a time. This preserves a clean path to a fully
-/// streaming storage scan in a later phase.
-trait KeyedRowExecutor {
-    fn next(&mut self) -> Result<Option<KeyedRow>>;
-}
-
-struct MaterializedRows {
-    rows: std::vec::IntoIter<(RowKey, Row)>,
-}
-
-impl MaterializedRows {
-    fn new(rows: Vec<(RowKey, Row)>) -> Self {
-        Self {
-            rows: rows.into_iter(),
-        }
+fn emit_pending(
+    key: RowKey,
+    mutation: &Mutation,
+    emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
+) -> Result<()> {
+    match mutation {
+        Mutation::Put(row) => emit(key, decode_row(row)?),
+        Mutation::Delete => Ok(()),
     }
 }
 
-impl KeyedRowExecutor for MaterializedRows {
-    fn next(&mut self) -> Result<Option<KeyedRow>> {
-        Ok(self.rows.next().map(|(key, row)| KeyedRow { key, row }))
-    }
+fn span_contains(span: &ScanSpan, key: &[u8]) -> bool {
+    span.start_key.as_deref().is_none_or(|start| start <= key)
+        && span.end_key.as_deref().is_none_or(|end| key < end)
 }
 
-struct FilterRows<'a, E> {
-    input: E,
-    schema: &'a TableSchema,
-    predicate: Option<&'a BoundExpr>,
-}
-
-impl<'a, E: KeyedRowExecutor> FilterRows<'a, E> {
-    fn new(input: E, schema: &'a TableSchema, predicate: Option<&'a BoundExpr>) -> Self {
-        Self {
-            input,
-            schema,
-            predicate,
-        }
-    }
-}
-
-impl<E: KeyedRowExecutor> KeyedRowExecutor for FilterRows<'_, E> {
-    fn next(&mut self) -> Result<Option<KeyedRow>> {
-        loop {
-            let Some(row) = self.input.next()? else {
-                return Ok(None);
-            };
-
-            validate_stored_keyed_row(self.schema, &row)?;
-
-            let matches = match self.predicate {
-                Some(predicate) => expression::evaluate_filter(predicate, &row.row)?,
-                None => true,
-            };
-
-            if matches {
-                return Ok(Some(row));
-            }
-        }
-    }
+fn transaction_read_span(table_id: TableId, span: &ScanSpan) -> Result<TransactionReadSpan> {
+    let encode = |key: &Option<Vec<u8>>| {
+        key.clone()
+            .map(|primary_key_bytes| {
+                ragnordb_storage::key::encode_row_key(&RowKey {
+                    table_id,
+                    primary_key_bytes,
+                })
+            })
+            .transpose()
+    };
+    TransactionReadSpan::new(table_id, encode(&span.start_key)?, encode(&span.end_key)?)
 }
 
 #[derive(Debug, PartialEq)]
 enum AccessPath {
     Empty,
     Point(RowKey),
-    Scan,
+    Scan(ScanSpan),
 }
 
 fn ensure_result_row_limit(row_count: usize) -> Result<()> {
@@ -4597,7 +4541,7 @@ fn ensure_result_row_limit(row_count: usize) -> Result<()> {
 /// literal equality in an AND-connected predicate.
 fn choose_access_path(schema: &TableSchema, filter: Option<&BoundExpr>) -> Result<AccessPath> {
     let Some(filter) = filter else {
-        return Ok(AccessPath::Scan);
+        return Ok(AccessPath::Scan(ScanSpan::unbounded()));
     };
 
     let primary_key_ids = schema
@@ -4616,7 +4560,7 @@ fn choose_access_path(schema: &TableSchema, filter: Option<&BoundExpr>) -> Resul
 
     for column_id in &schema.primary_key_column_ids {
         let Some(value) = equalities.get(column_id) else {
-            return Ok(AccessPath::Scan);
+            return primary_key_scan(schema, filter, values);
         };
 
         let column = schema.column_by_id(*column_id).ok_or_else(|| {
@@ -4639,6 +4583,134 @@ fn choose_access_path(schema: &TableSchema, filter: Option<&BoundExpr>) -> Resul
     }
 
     Ok(AccessPath::Point(make_row_key(schema.id, &values)?))
+}
+
+#[derive(Default)]
+struct ColumnRange {
+    lower: Option<(Value, bool)>,
+    upper: Option<(Value, bool)>,
+}
+
+impl ColumnRange {
+    fn collect(&mut self, expression: &BoundExpr, column: &ColumnSchema) {
+        use BoundBinaryOperator::{
+            And, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual,
+        };
+        let BoundExprKind::Binary {
+            left,
+            operator,
+            right,
+        } = &expression.kind
+        else {
+            return;
+        };
+        if *operator == And {
+            self.collect(left, column);
+            self.collect(right, column);
+            return;
+        }
+        let (bound, value, reversed) = match (&left.kind, &right.kind) {
+            (BoundExprKind::Column(bound), BoundExprKind::Literal(value)) => (bound, value, false),
+            (BoundExprKind::Literal(value), BoundExprKind::Column(bound)) => (bound, value, true),
+            _ => return,
+        };
+        if bound.column_id != column.id
+            || *value == Value::Null
+            || !value_matches_type(value, column.ty)
+        {
+            return;
+        }
+        let (is_lower, inclusive) = match operator {
+            GreaterThan => (!reversed, false),
+            GreaterThanOrEqual => (!reversed, true),
+            LessThan => (reversed, false),
+            LessThanOrEqual => (reversed, true),
+            _ => return,
+        };
+        let limit = if is_lower {
+            &mut self.lower
+        } else {
+            &mut self.upper
+        };
+        let tighter = limit.as_ref().is_none_or(|(current, current_inclusive)| {
+            match compare_key_values(value, current) {
+                std::cmp::Ordering::Equal => *current_inclusive && !inclusive,
+                std::cmp::Ordering::Greater => is_lower,
+                std::cmp::Ordering::Less => !is_lower,
+            }
+        });
+        if tighter {
+            *limit = Some((value.clone(), inclusive));
+        }
+    }
+}
+
+fn compare_key_values(left: &Value, right: &Value) -> std::cmp::Ordering {
+    match (left, right) {
+        (Value::Int(left), Value::Int(right)) => left.cmp(right),
+        (Value::Text(left), Value::Text(right)) => left.cmp(right),
+        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+fn next_key_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::Int(value) => value.checked_add(1).map(Value::Int),
+        Value::Text(value) => Some(Value::Text(format!("{value}\0"))),
+        Value::Bool(value) => (!value).then_some(Value::Bool(true)),
+        Value::Null => None,
+    }
+}
+
+fn key_after_prefix(prefix: &[Value]) -> Result<Option<Vec<u8>>> {
+    for (index, value) in prefix.iter().enumerate().rev() {
+        if let Some(next) = next_key_value(value) {
+            let mut values = prefix[..index].to_vec();
+            values.push(next);
+            return ragnordb_storage::key::encode_primary_key(&values).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn primary_key_scan(
+    schema: &TableSchema,
+    filter: &BoundExpr,
+    prefix: Vec<Value>,
+) -> Result<AccessPath> {
+    let column_id = schema.primary_key_column_ids[prefix.len()];
+    let mut range = ColumnRange::default();
+    if let Some(column) = schema.column_by_id(column_id) {
+        range.collect(filter, column);
+    }
+    let extended = |value: &Value| {
+        let mut values = prefix.clone();
+        values.push(value.clone());
+        values
+    };
+    let encode = |values: &[Value]| ragnordb_storage::key::encode_primary_key(values);
+
+    let start_key = match &range.lower {
+        Some((value, true)) => Some(encode(&extended(value))?),
+        Some((value, false)) => match next_key_value(value) {
+            Some(next) => Some(encode(&extended(&next))?),
+            None => return Ok(AccessPath::Empty),
+        },
+        None if prefix.is_empty() => None,
+        None => Some(encode(&prefix)?),
+    };
+    let end_key = match &range.upper {
+        Some((value, false)) => Some(encode(&extended(value))?),
+        Some((value, true)) => key_after_prefix(&extended(value))?,
+        None => key_after_prefix(&prefix)?,
+    };
+    if let (Some(start), Some(end)) = (&start_key, &end_key)
+        && start >= end
+    {
+        return Ok(AccessPath::Empty);
+    }
+    Ok(AccessPath::Scan(ScanSpan::new(start_key, end_key)?))
 }
 
 /// Collect safe primary-key equalities.
@@ -5963,6 +6035,12 @@ mod tests {
     fn access_path_selection_requires_the_complete_primary_key() {
         let mut executor = LocalExecutor::new();
         create_memberships(&mut executor);
+        let span = |start: &[Value], end: &[Value]| {
+            let encode = |values: &[Value]| {
+                Some(ragnordb_storage::key::encode_primary_key(values).unwrap())
+            };
+            ScanSpan::new(encode(start), encode(end)).unwrap()
+        };
 
         assert_eq!(
             select_access_path(
@@ -5975,7 +6053,35 @@ mod tests {
 
         assert_eq!(
             select_access_path(&executor, "SELECT role FROM memberships WHERE user_id = 1",),
-            AccessPath::Scan
+            AccessPath::Scan(span(&[Value::Int(1)], &[Value::Int(2)]))
+        );
+
+        assert_eq!(
+            select_access_path(
+                &executor,
+                "SELECT role FROM memberships
+                 WHERE user_id = 1 AND group_id > 5 AND 9 >= group_id AND group_id > 2",
+            ),
+            AccessPath::Scan(span(
+                &[Value::Int(1), Value::Int(6)],
+                &[Value::Int(1), Value::Int(10)]
+            ))
+        );
+
+        assert_eq!(
+            select_access_path(
+                &executor,
+                "SELECT role FROM memberships WHERE user_id > 5 AND user_id < 6",
+            ),
+            AccessPath::Empty
+        );
+
+        assert_eq!(
+            select_access_path(
+                &executor,
+                "SELECT role FROM memberships WHERE user_id > 5 OR group_id = 1",
+            ),
+            AccessPath::Scan(ScanSpan::unbounded())
         );
 
         assert_eq!(
