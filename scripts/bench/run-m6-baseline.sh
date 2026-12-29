@@ -305,7 +305,7 @@ set +e
   > "$crash_dir/client-before-stop.json" 2> "$crash_dir/client-before-stop.stderr" &
 crash_client_pid=$!
 sleep "${M6_FAILURE_AFTER_SECONDS:-3}"
-scripts/bench/stop-cluster.sh "$CLUSTER_DIR" TERM > "$crash_dir/stop.log" 2>&1
+scripts/bench/stop-cluster.sh "$CLUSTER_DIR" KILL > "$crash_dir/stop.log" 2>&1
 wait "$crash_client_pid" || true
 set -e
 RAGNORDB_BIN="$SERVER_BIN" scripts/bench/start-cluster.sh "$CLUSTER_DIR"

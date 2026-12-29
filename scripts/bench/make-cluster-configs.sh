@@ -20,7 +20,7 @@ data_dir = "$ROOT/node-$id"
 listen_addr = "127.0.0.1:$sql_port"
 admin_addr = "127.0.0.1:$admin_port"
 
-max_connections = 128
+max_connections = 512
 statement_timeout_ms = 30000
 shutdown_grace_period_ms = 5000
 statement_logging = "off"
