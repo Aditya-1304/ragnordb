@@ -3236,6 +3236,10 @@ where
             return Ok(());
         }
 
+        if let Err(error) = tablet.state_machine_mut().poll_flushed() {
+            tracing::warn!(%error, "memtable flush failed and will be retried");
+        }
+
         if pending_local_snapshot.is_some() {
             // This snapshot candidate owns a fixed state-machine frontier. Host
             // operations must not mutate the group until its boundary is resolved,
@@ -3868,6 +3872,7 @@ where
                     // Finalize: install tablet, apply suffix, advance frontier, publish
                     let mut replacement = TabletCommandApplier::new(installed.state_machine);
                     replacement.inherit_memtable_admissions(tablet);
+                    tablet.state_machine().tablet().storage().discard_tables();
                     *tablet = replacement;
                     if identity.sql_mirror_enabled {
                         let storage = reference_storage_mirror(
@@ -6935,6 +6940,17 @@ where
         if !snapshot_policy.is_due(frontier.index, *last_snapshot_index, *last_snapshot_at) {
             return Ok(());
         }
+        let table_bytes = tablet.state_machine().tablet().storage().table_bytes();
+        if table_bytes > store.max_file_bytes() {
+            tracing::warn!(
+                table_bytes,
+                limit = store.max_file_bytes(),
+                raft_group_id = identity.target.raft_group_id.0,
+                "tablet exceeds max_snapshot_file_bytes; its Raft log is not compacted"
+            );
+            *last_snapshot_at = Instant::now();
+            return Ok(());
+        }
 
         let _ = drain_ready(
             ready_loop,
@@ -6980,9 +6996,18 @@ where
             conf_state,
         )
         .map_err(classify_snapshot_integration_error)?;
-        let pointer = store
-            .publish(&image)
-            .map_err(|error| HostedGroupError::Group(error.to_string()))?;
+        let pointer = match store.publish(&image) {
+            Err(
+                error @ ragnordb_tablet::snapshot::TabletSnapshotStoreError::SnapshotFileTooLarge {
+                    ..
+                },
+            ) => {
+                tracing::warn!(%error, "tablet snapshot skipped; its Raft log is not compacted");
+                *last_snapshot_at = Instant::now();
+                return Ok(());
+            }
+            published => published.map_err(|error| HostedGroupError::Group(error.to_string()))?,
+        };
         let identity = ready_loop.persistence().log_view().identity();
         let raft_pointer = raft_pointer_for_tablet(identity, &pointer)
             .map_err(|error| HostedGroupError::Group(error.to_string()))?;

@@ -2121,6 +2121,9 @@ impl TabletLifecycleManager {
                 })?;
         }
 
+        if let Some(store) = self.memtable_budget.table_store() {
+            store.remove(record.raft_group_id, record.replica_id)?;
+        }
         self.snapshot_store
             .remove_replica_state(record.raft_group_id, record.replica_id, record.tablet_id)
             .map_err(|source| Error::RecoveryFailed {
@@ -3535,6 +3538,9 @@ impl MultiRaftRuntime {
         let memtable_budget = ragnordb_storage::lsm::NodeMemtableBudget::new(
             ragnordb_storage::lsm::DEFAULT_NODE_MEMTABLE_BUDGET_BYTES,
         )?;
+        memtable_budget.attach_table_store(ragnordb_storage::lsm::TableStore::open(
+            config.data_dir.join("tablet-tables"),
+        )?)?;
 
         let registry =
             LocalReplicaRegistry::open(config.data_dir.join("replica-registry.json"), &cluster_id)?;

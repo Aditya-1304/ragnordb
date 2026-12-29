@@ -40,6 +40,7 @@ use std::{
     fmt,
     ops::Bound::{self, Excluded, Included, Unbounded},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -47,7 +48,10 @@ use crate::{
     lsm::{
         ActiveCommandMetadata, CommandGenerationMetadata, DEFAULT_TABLET_IMMUTABLE_HARD_COUNT,
         DEFAULT_TABLET_IMMUTABLE_SOFT_COUNT, MemoryClass, MemoryReservation, MemtablePressure,
-        NodeMemtableBudget, RecoveryFrontier, memory::MemtableCharge,
+        NodeMemtableBudget, RecoveryFrontier,
+        internal_key::{RecordNamespace, row_prefix},
+        memory::MemtableCharge,
+        sstable::{Table, TabletFilesOwner, load_generation},
     },
 };
 use prost::Message;
@@ -56,7 +60,7 @@ use ragnordb_common::{
     Error, Result,
     codec::{LockRecord, WriteKind, WriteRecord},
     encoding::decode_row,
-    ids::{TableId, Timestamp, TxnId},
+    ids::{RaftGroupId, ReplicaId, TableId, Timestamp, TxnId},
     proto::snapshot as snapshot_proto,
 };
 
@@ -64,6 +68,9 @@ use crate::checkpoint::CapturedMvccState;
 
 /// Owned range boundaries used for canonical encoded row-key scans.
 type EncodedScanBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+const FLUSH_WAIT: Duration = Duration::from_secs(10);
+const EARLY_FREEZE_BYTES: usize = 1024 * 1024;
 
 /// Maximum physical records or keys fetched by one MVCC cursor page.
 const MVCC_WRITE_CURSOR_PAGE_SIZE: usize = 128;
@@ -594,6 +601,14 @@ pub trait MvccBackend: MvccReadGeneration {
         Ok(())
     }
 
+    fn poll_flushed(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn table_bytes(&self) -> u64 {
+        0
+    }
+
     /// Return current memtable pressure when this backend is budgeted.
     fn memtable_pressure(&self) -> Option<MemtablePressure> {
         None
@@ -1042,6 +1057,14 @@ pub trait MvccStorage {
         Ok(())
     }
 
+    fn poll_flushed(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn table_bytes(&self) -> u64 {
+        0
+    }
+
     /// Current managed-memory pressure for the tablet, if memtable-backed.
     fn memtable_pressure(&self) -> Option<MemtablePressure> {
         None
@@ -1207,6 +1230,10 @@ pub struct MemtableMvccBackend {
 
     /// RAII charge acquired before the first active record is inserted.
     memtable_charge: Option<MemtableCharge>,
+
+    files: Option<Arc<TabletFilesOwner>>,
+    files_version: u64,
+    tables: Vec<Arc<Table>>,
 }
 
 /// Nonblocking ownership boundary consumed by a future flush worker.
@@ -1450,6 +1477,32 @@ impl MemtableMvcc {
         };
         backend.bind_memtable_budget(budget, max_active_bytes)?;
         Ok(Self::with_backend(backend))
+    }
+
+    pub fn recover(
+        budget: NodeMemtableBudget,
+        max_active_bytes: usize,
+        raft_group_id: RaftGroupId,
+        replica_id: ReplicaId,
+        minimum_index: u64,
+    ) -> Result<Option<(Self, CommandGenerationMetadata)>> {
+        let Some(store) = budget.table_store().cloned() else {
+            return Ok(None);
+        };
+        let Some((files, metadata)) = store.recover(raft_group_id, replica_id, minimum_index)?
+        else {
+            return Ok(None);
+        };
+        let mut storage = Self::with_memtable_budget(budget, max_active_bytes)?;
+        storage.backend.attach_files(files);
+        storage.backend.command_generation_mode = true;
+        Ok(Some((storage, metadata)))
+    }
+
+    pub fn discard_tables(&self) {
+        if let Some(files) = &self.backend.files {
+            files.discard();
+        }
     }
 
     /// Bind an existing restored reference snapshot to the node budget.
@@ -2904,6 +2957,14 @@ impl<B: MvccBackend> MvccStorage for MvccEngine<B> {
         self.backend.install_restored_command_metadata(metadata)
     }
 
+    fn poll_flushed(&mut self) -> Result<()> {
+        self.backend.poll_flushed()
+    }
+
+    fn table_bytes(&self) -> u64 {
+        self.backend.table_bytes()
+    }
+
     fn memtable_pressure(&self) -> Option<MemtablePressure> {
         self.backend.memtable_pressure()
     }
@@ -3076,7 +3137,7 @@ impl<B: MvccBackend> MvccStorage for MvccEngine<B> {
 
 impl MvccReadGeneration for MemtableMvccBackend {
     fn get_default(&self, key: &[u8], start_ts: Timestamp) -> Result<Option<Vec<u8>>> {
-        Ok(self.visible_default(key, start_ts).cloned())
+        self.visible_default(key, start_ts)
     }
 
     fn get_lock(&self, key: &[u8]) -> Result<Option<LockRecord>> {
@@ -3084,7 +3145,14 @@ impl MvccReadGeneration for MemtableMvccBackend {
     }
 
     fn get_write(&self, key: &[u8], write_ts: Timestamp) -> Result<Option<WriteRecord>> {
-        Ok(self.visible_write(key, write_ts).cloned())
+        if let Some(write) = self.visible_write(key, write_ts) {
+            return Ok(Some(write.clone()));
+        }
+        let at = Included(write_ts);
+        let versions = self.table_versions(key, at, at, true, 1)?;
+        Ok(versions
+            .into_iter()
+            .find_map(|mut versions| versions.remove(&write_ts)))
     }
 
     fn write_page(
@@ -3122,9 +3190,12 @@ impl MvccReadGeneration for MemtableMvccBackend {
         let page_capacity = max_records.checked_add(1).ok_or_else(|| {
             Error::InvalidArgument("MVCC write cursor page size overflowed".to_string())
         })?;
+        let newest_first = direction == MvccCursorDirection::Reverse;
+        let stored = self.table_versions(key, lower, upper, newest_first, page_capacity)?;
         let versions = self
             .write_generations()
             .filter_map(|writes| writes.get(key))
+            .chain(&stored)
             .map(|versions| versions.range((lower, upper)));
         let mut writes: Vec<_> = match direction {
             MvccCursorDirection::Forward => merge_generations(versions, false)
@@ -3174,8 +3245,14 @@ impl MvccReadGeneration for MemtableMvccBackend {
         let mut keys = Vec::with_capacity(page_capacity);
         match family {
             MvccKeyFamily::Writes => {
+                let stored = self
+                    .tables
+                    .iter()
+                    .map(|table| table.write_keys(&lower, &upper, page_capacity))
+                    .collect::<Result<Vec<_>>>()?;
                 let ranges = self
                     .write_generations()
+                    .chain(&stored)
                     .map(|writes| writes.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref())));
                 for (key, _) in merge_generations(ranges, false) {
                     validate_encoded_key_argument(key, "MVCC write cursor key")?;
@@ -3274,9 +3351,12 @@ impl MvccReadGeneration for MemtableMvccBackend {
     }
 
     fn export_snapshot(&self) -> Result<CapturedMvccState> {
-        let materialized_default = self.materialize_default();
-        let materialized_locks = self.materialize_locks();
-        let materialized_writes = self.materialize_writes();
+        let ImmutableMemtableGeneration {
+            default: materialized_default,
+            locks: materialized_locks,
+            writes: materialized_writes,
+            ..
+        } = self.materialize(load_generation(&self.tables)?);
         let default_values = materialized_default
             .iter()
             .flat_map(|(key, versions)| {
@@ -3557,7 +3637,7 @@ impl MemtableMvccBackend {
 
         let current_bytes = self.current_memtable_bytes()?;
         let (soft_bytes, hard_bytes) = immutable_memtable_limits(max_active_bytes)?;
-        let charge = if current_bytes == 0 {
+        let charge = if current_bytes == 0 || budget.table_store().is_some() {
             None
         } else {
             Some(
@@ -3716,12 +3796,28 @@ impl MemtableMvccBackend {
             if base.default_tombstones.contains(&identity) {
                 return false;
             }
-            return base
+            if base
                 .default
                 .get(key)
-                .is_some_and(|versions| versions.contains_key(&start_ts));
+                .is_some_and(|versions| versions.contains_key(&start_ts))
+            {
+                return true;
+            }
         }
-        false
+        if self.tables.is_empty() {
+            return false;
+        }
+        let prefix = row_prefix(RecordNamespace::Default, key);
+        self.tables.iter().any(|table| table.may_contain(&prefix))
+    }
+
+    fn has_default(&self, key: &[u8], start_ts: Timestamp) -> bool {
+        !self.default_tombstones.contains(&(key.to_vec(), start_ts))
+            && (self
+                .default
+                .get(key)
+                .is_some_and(|versions| versions.contains_key(&start_ts))
+                || self.immutable_has_default(key, start_ts))
     }
 
     fn immutable_has_lock(&self, key: &[u8]) -> bool {
@@ -3733,45 +3829,53 @@ impl MemtableMvccBackend {
                 return true;
             }
         }
-        let Some(base) = &self.restored_base else {
-            return false;
-        };
-        !base.lock_tombstones.contains(key) && base.locks.contains_key(key)
+        self.stored_lock(key).is_some()
     }
 
-    fn visible_default(&self, key: &[u8], start_ts: Timestamp) -> Option<&Vec<u8>> {
+    fn visible_default(&self, key: &[u8], start_ts: Timestamp) -> Result<Option<Vec<u8>>> {
         if self.default_tombstones.contains(&(key.to_vec(), start_ts)) {
-            return None;
+            return Ok(None);
         }
         if let Some(row) = self
             .default
             .get(key)
             .and_then(|versions| versions.get(&start_ts))
         {
-            return Some(row);
+            return Ok(Some(row.clone()));
         }
         for memtable in self.immutable_memtables.iter().rev() {
             if memtable
                 .default_tombstones
                 .contains(&(key.to_vec(), start_ts))
             {
-                return None;
+                return Ok(None);
             }
             if let Some(row) = memtable
                 .default
                 .get(key)
                 .and_then(|versions| versions.get(&start_ts))
             {
-                return Some(row);
+                return Ok(Some(row.clone()));
             }
         }
-        let base = self.restored_base.as_ref()?;
-        if base.default_tombstones.contains(&(key.to_vec(), start_ts)) {
-            return None;
+        if let Some(base) = &self.restored_base
+            && let Some(row) = base
+                .default
+                .get(key)
+                .and_then(|versions| versions.get(&start_ts))
+        {
+            return Ok(Some(row.clone()));
         }
-        base.default
-            .get(key)
-            .and_then(|versions| versions.get(&start_ts))
+        if self.tables.is_empty() {
+            return Ok(None);
+        }
+        let prefix = row_prefix(RecordNamespace::Default, key);
+        for table in self.tables.iter().rev() {
+            if let Some(row) = table.default(&prefix, start_ts)? {
+                return Ok(row);
+            }
+        }
+        Ok(None)
     }
 
     fn visible_lock(&self, key: &[u8]) -> Option<&LockRecord> {
@@ -3789,11 +3893,40 @@ impl MemtableMvccBackend {
                 return Some(lock);
             }
         }
-        let base = self.restored_base.as_ref()?;
-        if base.lock_tombstones.contains(key) {
-            return None;
+        self.stored_lock(key)
+    }
+
+    fn stored_lock(&self, key: &[u8]) -> Option<&LockRecord> {
+        if let Some(lock) = self
+            .restored_base
+            .as_ref()
+            .and_then(|base| base.locks.get(key))
+        {
+            return Some(lock);
         }
-        base.locks.get(key)
+        self.tables
+            .iter()
+            .rev()
+            .find(|table| table.locks.contains_key(key) || table.lock_tombstones.contains(key))
+            .and_then(|table| table.locks.get(key))
+    }
+
+    fn table_versions(
+        &self,
+        key: &[u8],
+        lower: Bound<Timestamp>,
+        upper: Bound<Timestamp>,
+        newest_first: bool,
+        limit: usize,
+    ) -> Result<Vec<BTreeMap<Timestamp, WriteRecord>>> {
+        if self.tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefix = row_prefix(RecordNamespace::Write, key);
+        self.tables
+            .iter()
+            .map(|table| table.write_versions(&prefix, lower, upper, newest_first, limit))
+            .collect()
     }
 
     fn visible_write(&self, key: &[u8], write_ts: Timestamp) -> Option<&WriteRecord> {
@@ -3838,6 +3971,7 @@ impl MemtableMvccBackend {
         let ranges = std::iter::once(&self.locks)
             .chain(self.immutable_memtables.iter().rev().map(|g| &g.locks))
             .chain(self.restored_base.as_ref().map(|base| &base.locks))
+            .chain(self.tables.iter().rev().map(|table| &table.locks))
             .map(|locks| locks.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref())));
         merge_generations(ranges, false)
             .filter_map(|(key, _)| self.visible_lock(key).map(|lock| (key, lock)))
@@ -3884,7 +4018,7 @@ impl MemtableMvccBackend {
                     add_memtable_record_charge(&mut projected, key.len(), row.len())?;
                 }
                 MvccRecordEdit::DeleteDefault { key, start_ts } => {
-                    if self.visible_default(key, *start_ts).is_some() {
+                    if self.has_default(key, *start_ts) {
                         add_memtable_record_charge(&mut projected, key.len(), 0)?;
                     }
                 }
@@ -3929,6 +4063,79 @@ impl MemtableMvccBackend {
         Ok(next_bytes)
     }
 
+    fn await_freeze_capacity(&mut self, bytes: usize) -> Result<usize> {
+        let deadline = Instant::now() + FLUSH_WAIT;
+        loop {
+            self.retire_flushed()?;
+            let capacity = self.validate_freeze_capacity(bytes);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match &self.files {
+                Some(files) if capacity.is_err() && !remaining.is_zero() => {
+                    files.wait_past(self.files_version, remaining);
+                }
+                _ => return capacity,
+            }
+        }
+    }
+
+    fn attach_files(&mut self, files: TabletFilesOwner) {
+        if let Some(update) = files.update_since(u64::MAX) {
+            self.files_version = update.version;
+            self.tables = update.tables;
+        }
+        let files = Arc::new(files);
+        self.immutable_sink = Some(files.clone());
+        self.files = Some(files);
+    }
+
+    fn retire_flushed(&mut self) -> Result<()> {
+        let Some(files) = self.files.clone() else {
+            return Ok(());
+        };
+        let Some(update) = files.update_since(self.files_version) else {
+            return Ok(());
+        };
+        self.files_version = update.version;
+        self.tables = update.tables;
+        while let Some(generation) = self
+            .immutable_memtables
+            .pop_front_if(|generation| Some(generation.id) <= update.flushed_generation)
+        {
+            self.handed_off_immutables.remove(&generation.id);
+            self.immutable_memtable_bytes -= generation.charged_bytes();
+            if let Some(charge) = &generation._charge {
+                charge.release()?;
+            }
+            files.release(generation);
+        }
+        Ok(())
+    }
+
+    fn poll_flushed(&mut self) -> Result<()> {
+        self.retire_flushed()?;
+        let Some(budget) = &self.memtable_budget else {
+            return Ok(());
+        };
+        if self.immutable_memtables.is_empty()
+            && budget.table_store().is_some()
+            && self.active_command_metadata.is_some()
+            && budget.used_bytes() >= budget.user_limit_bytes() / 2
+            && self
+                .memtable_charge
+                .as_ref()
+                .is_some_and(|charge| charge.bytes() >= EARLY_FREEZE_BYTES)
+        {
+            self.freeze_active_memtable()?;
+        }
+        if self.handed_off_immutables.len() < self.immutable_memtables.len() {
+            let _ = self.try_handoff_pending_immutables();
+        }
+        match self.files.as_ref().and_then(|files| files.take_error()) {
+            Some(reason) => Err(Error::TabletUnavailable { reason }),
+            None => Ok(()),
+        }
+    }
+
     fn freeze_active_memtable(&mut self) -> Result<()> {
         let bytes = self
             .memtable_charge
@@ -3949,6 +4156,16 @@ impl MemtableMvccBackend {
             .take()
             .map(ActiveCommandMetadata::into_metadata);
         let frontier = command_metadata.as_ref().map(|metadata| metadata.frontier);
+        if self.files.is_none()
+            && let Some(metadata) = &command_metadata
+            && let Some(store) = self
+                .memtable_budget
+                .as_ref()
+                .and_then(NodeMemtableBudget::table_store)
+        {
+            let files = store.create(metadata.storage_identity);
+            self.attach_files(files);
+        }
         let frozen = Arc::new(ImmutableMemtableGeneration {
             id: self.next_immutable_generation_id,
             default: std::mem::take(&mut self.default),
@@ -3966,52 +4183,37 @@ impl MemtableMvccBackend {
         Ok(())
     }
 
-    fn materialize_default(&self) -> BTreeMap<Vec<u8>, BTreeMap<Timestamp, Vec<u8>>> {
-        let mut records = BTreeMap::new();
-        if let Some(base) = &self.restored_base {
-            apply_default_generation(&mut records, &base.default, &base.default_tombstones);
-        }
-        for memtable in &self.immutable_memtables {
-            apply_default_generation(
-                &mut records,
-                &memtable.default,
-                &memtable.default_tombstones,
-            );
-        }
-        apply_default_generation(&mut records, &self.default, &self.default_tombstones);
-        records
-    }
-
-    fn materialize_locks(&self) -> BTreeMap<Vec<u8>, LockRecord> {
-        let mut records = BTreeMap::new();
-        if let Some(base) = &self.restored_base {
-            for key in &base.lock_tombstones {
-                records.remove(key);
+    fn materialize(&self, mut records: ImmutableMemtableGeneration) -> ImmutableMemtableGeneration {
+        let frozen = self
+            .restored_base
+            .iter()
+            .chain(self.immutable_memtables.iter().map(Arc::as_ref))
+            .map(|generation| {
+                (
+                    &generation.default,
+                    &generation.default_tombstones,
+                    &generation.locks,
+                    &generation.lock_tombstones,
+                    &generation.writes,
+                )
+            });
+        let active = (
+            &self.default,
+            &self.default_tombstones,
+            &self.locks,
+            &self.lock_tombstones,
+            &self.writes,
+        );
+        for (default, default_tombstones, locks, lock_tombstones, writes) in
+            frozen.chain(std::iter::once(active))
+        {
+            apply_default_generation(&mut records.default, default, default_tombstones);
+            for key in lock_tombstones {
+                records.locks.remove(key);
             }
-            records.extend(base.locks.clone());
+            records.locks.extend(locks.clone());
+            merge_write_generation(&mut records.writes, writes);
         }
-        for memtable in &self.immutable_memtables {
-            for key in &memtable.lock_tombstones {
-                records.remove(key);
-            }
-            records.extend(memtable.locks.clone());
-        }
-        for key in &self.lock_tombstones {
-            records.remove(key);
-        }
-        records.extend(self.locks.clone());
-        records
-    }
-
-    fn materialize_writes(&self) -> BTreeMap<Vec<u8>, BTreeMap<Timestamp, WriteRecord>> {
-        let mut records = BTreeMap::new();
-        if let Some(base) = &self.restored_base {
-            merge_write_generation(&mut records, &base.writes);
-        }
-        for memtable in &self.immutable_memtables {
-            merge_write_generation(&mut records, &memtable.writes);
-        }
-        merge_write_generation(&mut records, &self.writes);
         records
     }
 
@@ -4339,7 +4541,7 @@ impl MvccBackend for MemtableMvccBackend {
                     .as_ref()
                     .map_or(0, MemtableCharge::bytes);
                 if current_bytes > 0 {
-                    self.validate_freeze_capacity(current_bytes)?;
+                    self.await_freeze_capacity(current_bytes)?;
                 }
                 (fresh_bytes, fresh_bytes, current_bytes > 0, true)
             } else {
@@ -4521,6 +4723,16 @@ impl MvccBackend for MemtableMvccBackend {
         let Some(budget) = self.memtable_budget.as_ref() else {
             return Ok(());
         };
+        if let Some(store) = budget.table_store() {
+            let files = store.create(metadata.storage_identity);
+            let mut base = self.restored_base.take().unwrap_or_default();
+            base.frontier = Some(metadata.frontier);
+            base.command_metadata = Some(metadata);
+            files.ingest(&base)?;
+            self.attach_files(files);
+            self.command_generation_mode = true;
+            return Ok(());
+        }
         let bytes = metadata.charge();
         let reservation = budget.reserve(MemoryClass::Progress, bytes)?;
         let base = self
@@ -4539,6 +4751,14 @@ impl MvccBackend for MemtableMvccBackend {
         base.command_metadata = Some(metadata);
         self.command_generation_mode = true;
         Ok(())
+    }
+
+    fn poll_flushed(&mut self) -> Result<()> {
+        MemtableMvccBackend::poll_flushed(self)
+    }
+
+    fn table_bytes(&self) -> u64 {
+        self.tables.iter().map(|table| table.bytes).sum()
     }
 
     fn memtable_pressure(&self) -> Option<MemtablePressure> {
@@ -4583,6 +4803,9 @@ impl MvccBackend for MemtableMvccBackend {
             memtable_budget: None,
             memtable_limit_bytes: 0,
             memtable_charge: None,
+            files: None,
+            files_version: 0,
+            tables: self.tables.clone(),
         })
     }
 
@@ -4945,34 +5168,59 @@ impl MvccBackend for InMemoryMvccBackend {
 
 impl MemtableMvccBackend {
     fn compute_stats(&self) -> MvccStats {
-        let default = self.materialize_default();
-        let locks = self.materialize_locks();
-        let writes = self.materialize_writes();
+        let ImmutableMemtableGeneration {
+            default,
+            locks,
+            writes,
+            ..
+        } = self.materialize(self.stored_locks());
+        let stored = |count: fn(&Table) -> u64| {
+            self.tables.iter().map(|table| count(table)).sum::<u64>() as usize
+        };
         MvccStats {
             default_keys: default.len(),
-            default_versions: default.values().map(BTreeMap::len).sum(),
+            default_versions: default.values().map(BTreeMap::len).sum::<usize>()
+                + stored(|table| table.defaults),
             default_version_chains: version_chain_stats(default.values().map(BTreeMap::len)),
             locks: locks.len(),
             write_keys: writes.len(),
-            write_records: writes.values().map(BTreeMap::len).sum(),
+            write_records: writes.values().map(BTreeMap::len).sum::<usize>()
+                + stored(|table| table.writes),
             write_record_chains: version_chain_stats(writes.values().map(BTreeMap::len)),
         }
     }
 
+    fn stored_locks(&self) -> ImmutableMemtableGeneration {
+        let mut stored = ImmutableMemtableGeneration::default();
+        for table in &self.tables {
+            for key in &table.lock_tombstones {
+                stored.locks.remove(key);
+            }
+            stored.locks.extend(table.locks.clone());
+        }
+        stored
+    }
+
     fn compute_allocator_high_water_marks(&self) -> (TxnId, Timestamp) {
         let mut max_transaction_id = TxnId(0);
-        let mut max_timestamp = Timestamp(0);
+        let mut max_timestamp = self
+            .tables
+            .iter()
+            .map(|table| table.max_timestamp)
+            .max()
+            .unwrap_or(Timestamp(0));
+        let records = self.materialize(self.stored_locks());
 
-        for versions in self.materialize_default().values() {
+        for versions in records.default.values() {
             for start_timestamp in versions.keys() {
                 max_timestamp = Timestamp(max_timestamp.0.max(start_timestamp.0));
             }
         }
-        for lock in self.materialize_locks().values() {
+        for lock in records.locks.values() {
             max_transaction_id = TxnId(max_transaction_id.0.max(lock.txn_id.0));
             max_timestamp = Timestamp(max_timestamp.0.max(lock.start_timestamp.0));
         }
-        for versions in self.materialize_writes().values() {
+        for versions in records.writes.values() {
             for (commit_timestamp, record) in versions {
                 max_timestamp = Timestamp(
                     max_timestamp

@@ -5,9 +5,11 @@
 //! memtable budget; process RSS and temporary pinned read copies are reported
 //! separately and are not represented by this counter.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use ragnordb_common::{Error, Result};
+
+use super::sstable::TableStore;
 
 /// Initial node-wide memtable cap used until operator-configurable storage
 /// budgets are introduced at the shared node-resource boundary.
@@ -117,6 +119,7 @@ struct NodeMemtableBudgetInner {
     limit_bytes: usize,
     progress_reserve_bytes: usize,
     usage: Mutex<BudgetUsage>,
+    tables: OnceLock<Arc<TableStore>>,
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +133,16 @@ struct BudgetUsage {
 }
 
 impl NodeMemtableBudget {
+    pub fn attach_table_store(&self, store: Arc<TableStore>) -> Result<()> {
+        self.inner.tables.set(store).map_err(|_| {
+            Error::InvalidArgument("node memtable budget already has a table store".to_string())
+        })
+    }
+
+    pub fn table_store(&self) -> Option<&Arc<TableStore>> {
+        self.inner.tables.get()
+    }
+
     /// Create a shared memtable budget with a fixed node-wide byte limit.
     pub fn new(limit_bytes: usize) -> Result<Self> {
         let progress_reserve_bytes = if limit_bytes == 0 {
@@ -168,6 +181,7 @@ impl NodeMemtableBudget {
                 limit_bytes,
                 progress_reserve_bytes,
                 usage: Mutex::new(BudgetUsage::default()),
+                tables: OnceLock::new(),
             }),
         })
     }
@@ -564,7 +578,6 @@ impl MemtableCharge {
     }
 
     /// Release this charge's remaining User and Progress ownership exactly once.
-    #[cfg(test)]
     pub(crate) fn release(&self) -> Result<()> {
         let mut charged = lock_unpoisoned(&self.inner.bytes);
         if charged.total_bytes == 0 {

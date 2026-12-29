@@ -351,14 +351,26 @@ impl<S: MvccStorage> InMemoryTabletStateBackend<S> {
             .publish_command_generation_with_reservation(mvcc, metadata, reservation)
             .map_err(map_publication_error)?;
 
-        for edit in transaction_status_edits {
+        self.absorb_metadata(CommandGenerationMetadata {
+            storage_identity: self.storage_identity,
+            transaction_status_edits,
+            logical_outcome_edits,
+            legacy_outcome_edits,
+            retry_floor_edits,
+            frontier,
+        });
+        Ok(())
+    }
+
+    fn absorb_metadata(&mut self, metadata: CommandGenerationMetadata) {
+        for edit in metadata.transaction_status_edits {
             match edit {
                 TxnStatusEdit::Put { txn_id, status } => {
                     self.transaction_statuses.insert(txn_id, status);
                 }
             }
         }
-        for edit in logical_outcome_edits {
+        for edit in metadata.logical_outcome_edits {
             match edit {
                 LogicalOutcomeEdit::Put { id, outcome } => {
                     self.logical_command_deduplication.insert(
@@ -374,7 +386,7 @@ impl<S: MvccStorage> InMemoryTabletStateBackend<S> {
                 }
             }
         }
-        for edit in legacy_outcome_edits {
+        for edit in metadata.legacy_outcome_edits {
             match edit {
                 LegacyOutcomeEdit::Put {
                     client_id,
@@ -394,7 +406,7 @@ impl<S: MvccStorage> InMemoryTabletStateBackend<S> {
                 }
             }
         }
-        for edit in retry_floor_edits {
+        for edit in metadata.retry_floor_edits {
             match edit {
                 RetryFloorEdit::Advance {
                     client_id,
@@ -406,8 +418,7 @@ impl<S: MvccStorage> InMemoryTabletStateBackend<S> {
                 }
             }
         }
-        self.recovery_frontier = Some(frontier);
-        Ok(())
+        self.recovery_frontier = Some(metadata.frontier);
     }
 
     fn pin_complete_generation(
@@ -673,6 +684,27 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             staged_command_delta: None,
             pending_memtable_reservation: None,
         })
+    }
+
+    pub fn recover(
+        tablet: Tablet<S>,
+        epoch: u64,
+        metadata: CommandGenerationMetadata,
+    ) -> Result<Self, TabletCommandApplyError> {
+        let identity = metadata.storage_identity;
+        let mut recovered =
+            Self::new_with_replica(tablet, epoch, identity.raft_group_id, identity.replica_id)?;
+        if recovered.storage_identity != identity {
+            return Err(TabletCommandApplyError::CorruptState {
+                reason: format!("stored tables belong to {identity:?}"),
+            });
+        }
+        recovered.backend.absorb_metadata(metadata);
+        Ok(recovered)
+    }
+
+    pub fn poll_flushed(&mut self) -> ragnordb_common::Result<()> {
+        self.backend.tablet.storage.poll_flushed()
     }
 
     /// Capture a state-growth snapshot for an explicit diagnostics sample.

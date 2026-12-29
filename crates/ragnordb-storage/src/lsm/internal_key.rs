@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 
 use ragnordb_common::{
     Error, Result,
-    ids::{CommandKind, LogicalCommandId, TableId, Timestamp, TxnId},
+    ids::{ClientRequestId, CommandKind, LogicalCommandId, TableId, Timestamp, TxnId},
 };
 
 use crate::key::decode_row_key;
@@ -53,6 +53,7 @@ pub enum RecordNamespace {
     RetryOutcome,
     /// Monotonic retry-session retention floor.
     RetryFloor,
+    LegacyOutcome,
     /// Future MVCC secondary-index entries.
     SecondaryIndex,
     /// Future MVCC unique-value claims.
@@ -61,7 +62,7 @@ pub enum RecordNamespace {
 
 impl RecordNamespace {
     /// All assigned V1 namespace identifiers, in byte order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Default,
         Self::Write,
         Self::Lock,
@@ -69,6 +70,7 @@ impl RecordNamespace {
         Self::TxnPrimaryStatus,
         Self::RetryOutcome,
         Self::RetryFloor,
+        Self::LegacyOutcome,
         Self::SecondaryIndex,
         Self::UniqueClaim,
     ];
@@ -82,6 +84,7 @@ impl RecordNamespace {
             Self::TxnPrimaryStatus => 0x20,
             Self::RetryOutcome => 0x21,
             Self::RetryFloor => 0x22,
+            Self::LegacyOutcome => 0x23,
             Self::SecondaryIndex => 0x30,
             Self::UniqueClaim => 0x31,
         }
@@ -96,6 +99,7 @@ impl RecordNamespace {
             0x20 => Ok(Self::TxnPrimaryStatus),
             0x21 => Ok(Self::RetryOutcome),
             0x22 => Ok(Self::RetryFloor),
+            0x23 => Ok(Self::LegacyOutcome),
             0x30 => Ok(Self::SecondaryIndex),
             0x31 => Ok(Self::UniqueClaim),
             other => Err(corrupt(format!(
@@ -137,9 +141,10 @@ impl RecordNamespace {
             Self::Default => PhysicalFamily::Default,
             Self::Write | Self::RangeTombstone => PhysicalFamily::Write,
             Self::Lock => PhysicalFamily::Lock,
-            Self::TxnPrimaryStatus | Self::RetryOutcome | Self::RetryFloor => {
-                PhysicalFamily::Metadata
-            }
+            Self::TxnPrimaryStatus
+            | Self::RetryOutcome
+            | Self::RetryFloor
+            | Self::LegacyOutcome => PhysicalFamily::Metadata,
             Self::SecondaryIndex | Self::UniqueClaim => PhysicalFamily::Index,
         }
     }
@@ -240,6 +245,33 @@ impl InternalKeyV1 {
             namespace: RecordNamespace::RetryFloor,
             logical_identity: identity,
             timestamp: None,
+        })
+    }
+
+    pub fn for_legacy_outcome(client_id: u128) -> Result<Self> {
+        if client_id == 0 {
+            return Err(invalid("legacy outcome client ID must be non-zero"));
+        }
+        Ok(Self {
+            namespace: RecordNamespace::LegacyOutcome,
+            logical_identity: client_id.to_be_bytes().to_vec(),
+            timestamp: None,
+        })
+    }
+
+    pub fn retry_outcome_id(&self) -> Option<LogicalCommandId> {
+        if self.namespace != RecordNamespace::RetryOutcome {
+            return None;
+        }
+        let identity = &self.logical_identity;
+        Some(LogicalCommandId {
+            client_request_id: ClientRequestId {
+                client_id: u128::from_be_bytes(identity.get(..16)?.try_into().ok()?),
+                session_epoch: read_u64(identity.get(16..24)?)?,
+                request_sequence: read_u64(identity.get(24..32)?)?,
+            },
+            command_ordinal: u32::from_be_bytes(identity.get(32..36)?.try_into().ok()?),
+            kind: command_kind_from_byte(*identity.get(36)?)?,
         })
     }
 
@@ -463,6 +495,13 @@ fn validate_fields(
                 ));
             }
         }
+        RecordNamespace::LegacyOutcome => {
+            if identity.len() != 16 || identity.iter().all(|byte| *byte == 0) {
+                return Err(fail(
+                    "legacy outcome identity must be a non-zero client ID".to_string(),
+                ));
+            }
+        }
         RecordNamespace::SecondaryIndex => {
             decode_index_identity(identity, true, persisted)?;
         }
@@ -565,6 +604,33 @@ fn decode_index_identity(identity: &[u8], includes_row_key: bool, persisted: boo
 }
 
 /// Append one prefix-free byte component while retaining lexicographic order.
+pub(crate) fn namespace_prefix(namespace: RecordNamespace) -> [u8; 2] {
+    [INTERNAL_KEY_FORMAT_V1, namespace.byte()]
+}
+
+pub(crate) fn row_prefix(namespace: RecordNamespace, row_key: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(row_key.len() + 20);
+    bytes.extend_from_slice(&namespace_prefix(namespace));
+    encode_component(row_key, &mut bytes);
+    bytes
+}
+
+pub(crate) fn versioned(mut prefix: Vec<u8>, timestamp: Timestamp) -> Vec<u8> {
+    prefix.extend_from_slice(&(!timestamp.0).to_be_bytes());
+    prefix
+}
+
+pub(crate) fn split_versioned(key: &[u8]) -> Result<(&[u8], Timestamp)> {
+    let (prefix, suffix) = key
+        .split_last_chunk::<8>()
+        .ok_or_else(|| corrupt("versioned internal key is truncated"))?;
+    Ok((prefix, Timestamp(!u64::from_be_bytes(*suffix))))
+}
+
+pub(crate) fn row_key_of(prefix: &[u8]) -> Result<Vec<u8>> {
+    Ok(decode_component(prefix.get(2..).unwrap_or_default())?.0)
+}
+
 fn encode_component(component: &[u8], output: &mut Vec<u8>) {
     for byte in component {
         if *byte == COMPONENT_ESCAPE {
@@ -751,6 +817,10 @@ mod tests {
             (
                 InternalKeyV1::for_retry_floor(u128::MAX, u64::MAX).unwrap(),
                 "0122ffffffffffffffffffffffffffffffffffffffffffffffff0000",
+            ),
+            (
+                InternalKeyV1::for_legacy_outcome(u128::MAX).unwrap(),
+                "0123ffffffffffffffffffffffffffffffff0000",
             ),
             (
                 InternalKeyV1::for_secondary_index(

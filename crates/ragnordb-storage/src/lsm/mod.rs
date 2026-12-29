@@ -8,6 +8,7 @@ pub mod command_delta;
 pub mod frontier;
 pub mod internal_key;
 pub mod memory;
+pub mod sstable;
 pub mod value;
 
 pub(crate) use command_delta::ActiveCommandMetadata;
@@ -23,3 +24,4 @@ pub use memory::{
     DEFAULT_TABLET_IMMUTABLE_SOFT_BYTES, DEFAULT_TABLET_IMMUTABLE_SOFT_COUNT, MemoryClass,
     MemoryReservation, MemtablePressure, NodeMemtableBudget,
 };
+pub use sstable::TableStore;

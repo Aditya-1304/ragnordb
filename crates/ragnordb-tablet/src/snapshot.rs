@@ -717,6 +717,10 @@ impl FileTabletSnapshotStore {
         })
     }
 
+    pub fn max_file_bytes(&self) -> u64 {
+        self.max_file_bytes
+    }
+
     /// Durably reserve the next monotonic snapshot identity for one replica
     /// lifetime before snapshot generation begins.
     ///

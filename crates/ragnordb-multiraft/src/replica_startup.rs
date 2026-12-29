@@ -8,13 +8,14 @@
 use raft::{
     core::{node::RaftNode, ready::Ready},
     storage::mem::MemStorage,
+    types::Snapshot,
 };
 use ragnordb_common::{
     ids::ReplicaId,
     raft_bootstrap::{RaftGroupBootstrap, RaftGroupBootstrapError},
 };
 use ragnordb_storage::{
-    lsm::{DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES, NodeMemtableBudget},
+    lsm::{DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES, NodeMemtableBudget, RecoveryFrontier},
     mvcc::MemtableMvcc,
 };
 use ragnordb_tablet::{
@@ -37,7 +38,7 @@ use crate::{
     snapshot::{TabletSnapshotIntegrationError, TabletSnapshotTransfer, raft_pointer_for_tablet},
     storage::{
         adapter::{RaftLogStoreAdapter, RaftStableStoreAdapter, RaftStorageAdapters},
-        codec::{DurableRaftEntryPayload, RaftReplicaIdentity},
+        codec::{DurableRaftEntryPayload, RaftReplicaIdentity, RaftSnapshotPointerRecord},
         persistence::{RaftPersistenceError, RaftWal, RaftWalStorage},
         recovery::RecoveredRaftReplica,
     },
@@ -229,6 +230,110 @@ where
     })
 }
 
+type RestoredLocalState<'a> = (
+    TabletCommandApplier<MemtableMvcc>,
+    Option<AppliedRaftFrontier>,
+    Option<(&'a RaftSnapshotPointerRecord, Snapshot<Vec<u8>>)>,
+);
+
+fn restore_local_state<'a>(
+    identity: RaftReplicaIdentity,
+    recovered: &'a RecoveredRaftReplica,
+    snapshot_store: &FileTabletSnapshotStore,
+    target: &TabletSnapshotInstallTarget,
+    local_replica_id: ReplicaId,
+    memtable_budget: &NodeMemtableBudget,
+) -> Result<RestoredLocalState<'a>, TabletReplicaStartupError> {
+    let tablet_error =
+        |error: ragnordb_common::Error| TabletReplicaStartupError::Tablet(error.to_string());
+    let flushed = MemtableMvcc::recover(
+        memtable_budget.clone(),
+        DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
+        target.raft_group_id,
+        local_replica_id,
+        recovered
+            .snapshot()
+            .map_or(0, |pointer| pointer.last_included_index)
+            .max(recovered.progress().truncated_through_index),
+    )
+    .map_err(tablet_error)?;
+    let flushed = match flushed {
+        Some((storage, metadata)) => {
+            let RecoveryFrontier::ReplicatedTablet {
+                applied_index,
+                applied_term,
+                ..
+            } = metadata.frontier
+            else {
+                return Err(TabletReplicaStartupError::RecoveredIdentityMismatch);
+            };
+            let tablet = Tablet::with_storage(target.tablet_id, target.table_id, storage)
+                .map_err(tablet_error)?;
+            let state_machine = TabletStateMachine::recover(tablet, target.tablet_epoch, metadata)?;
+            Some((
+                TabletCommandApplier::new(state_machine),
+                Some(AppliedRaftFrontier::new(applied_index, applied_term)),
+            ))
+        }
+        None => None,
+    };
+
+    let Some(raft_pointer) = recovered.snapshot() else {
+        if recovered.progress().truncated_through_index != 0 {
+            return Err(TabletReplicaStartupError::MissingSnapshotForCompactedLog {
+                truncated_through: recovered.progress().truncated_through_index,
+            });
+        }
+        if let Some((tablet, frontier)) = flushed {
+            return Ok((tablet, frontier, None));
+        }
+        let tablet = Tablet::new_with_memtable_budget(
+            target.tablet_id,
+            target.table_id,
+            memtable_budget.clone(),
+            DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
+        )
+        .map_err(tablet_error)?;
+        let state_machine = TabletStateMachine::new_with_replica(
+            tablet,
+            target.tablet_epoch,
+            target.raft_group_id,
+            local_replica_id,
+        )?;
+        return Ok((TabletCommandApplier::new(state_machine), None, None));
+    };
+
+    let image = snapshot_store.load_verified_by_name(&raft_pointer.file_name)?;
+    let tablet_pointer = TabletSnapshotPointer {
+        metadata: image.metadata.clone(),
+        file_name: raft_pointer.file_name.clone(),
+    };
+    if &raft_pointer_for_tablet(identity, &tablet_pointer)? != raft_pointer {
+        return Err(TabletReplicaStartupError::SnapshotPointerMismatch);
+    }
+    let (tablet, frontier) = match flushed {
+        Some(flushed) => flushed,
+        None => {
+            let restored = restore_verified_snapshot_for_replica_with_memtable_budget(
+                &image,
+                target,
+                local_replica_id,
+                memtable_budget.clone(),
+                DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
+            )?;
+            (
+                TabletCommandApplier::new(restored.state_machine),
+                Some(AppliedRaftFrontier::new(
+                    restored.frontier.index,
+                    restored.frontier.term,
+                )),
+            )
+        }
+    };
+    let snapshot = TabletSnapshotTransfer::from_image(image)?.into_core_snapshot();
+    Ok((tablet, frontier, Some((raft_pointer, snapshot))))
+}
+
 /// reconstruct an existing tablet replica from durable bootstrap, snapshot, and
 /// shared WAL state without accepting static seed membership as authority
 #[allow(clippy::too_many_arguments)]
@@ -250,60 +355,14 @@ pub fn recover_tablet_replica<W: RaftWal>(
         return Err(TabletReplicaStartupError::RecoveredIdentityMismatch);
     }
 
-    let mut core_snapshot = None;
-    let (mut tablet, mut applied_frontier) = match recovered.snapshot() {
-        Some(raft_pointer) => {
-            let image = snapshot_store.load_verified_by_name(&raft_pointer.file_name)?;
-            let tablet_pointer = TabletSnapshotPointer {
-                metadata: image.metadata.clone(),
-                file_name: raft_pointer.file_name.clone(),
-            };
-            let expected_raft_pointer = raft_pointer_for_tablet(identity, &tablet_pointer)?;
-            if &expected_raft_pointer != raft_pointer {
-                return Err(TabletReplicaStartupError::SnapshotPointerMismatch);
-            }
-
-            let restored = restore_verified_snapshot_for_replica_with_memtable_budget(
-                &image,
-                target,
-                local_replica_id,
-                memtable_budget.clone(),
-                DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
-            )?;
-            core_snapshot = Some((
-                raft_pointer,
-                TabletSnapshotTransfer::from_image(image)?.into_core_snapshot(),
-            ));
-            (
-                TabletCommandApplier::new(restored.state_machine),
-                Some(AppliedRaftFrontier::new(
-                    restored.frontier.index,
-                    restored.frontier.term,
-                )),
-            )
-        }
-        None => {
-            if recovered.progress().truncated_through_index != 0 {
-                return Err(TabletReplicaStartupError::MissingSnapshotForCompactedLog {
-                    truncated_through: recovered.progress().truncated_through_index,
-                });
-            }
-            let tablet = Tablet::new_with_memtable_budget(
-                target.tablet_id,
-                target.table_id,
-                memtable_budget.clone(),
-                DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
-            )
-            .map_err(|error| TabletReplicaStartupError::Tablet(error.to_string()))?;
-            let state_machine = TabletStateMachine::new_with_replica(
-                tablet,
-                target.tablet_epoch,
-                target.raft_group_id,
-                local_replica_id,
-            )?;
-            (TabletCommandApplier::new(state_machine), None)
-        }
-    };
+    let (mut tablet, mut applied_frontier, core_snapshot) = restore_local_state(
+        identity,
+        recovered,
+        snapshot_store,
+        target,
+        local_replica_id,
+        &memtable_budget,
+    )?;
 
     let commit = recovered
         .hard_state()
@@ -425,59 +484,14 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
         ));
     }
 
-    let mut core_snapshot = None;
-    let (mut tablet, mut applied_frontier) = match recovered.snapshot() {
-        Some(raft_pointer) => {
-            let image = snapshot_store.load_verified_by_name(&raft_pointer.file_name)?;
-            let tablet_pointer = TabletSnapshotPointer {
-                metadata: image.metadata.clone(),
-                file_name: raft_pointer.file_name.clone(),
-            };
-            let expected_raft_pointer = raft_pointer_for_tablet(identity, &tablet_pointer)?;
-            if &expected_raft_pointer != raft_pointer {
-                return Err(TabletReplicaStartupError::SnapshotPointerMismatch);
-            }
-            let restored = restore_verified_snapshot_for_replica_with_memtable_budget(
-                &image,
-                target,
-                local_replica_id,
-                memtable_budget.clone(),
-                DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
-            )?;
-            core_snapshot = Some((
-                raft_pointer,
-                TabletSnapshotTransfer::from_image(image)?.into_core_snapshot(),
-            ));
-            (
-                TabletCommandApplier::new(restored.state_machine),
-                Some(AppliedRaftFrontier::new(
-                    restored.frontier.index,
-                    restored.frontier.term,
-                )),
-            )
-        }
-        None => {
-            if recovered.progress().truncated_through_index != 0 {
-                return Err(TabletReplicaStartupError::MissingSnapshotForCompactedLog {
-                    truncated_through: recovered.progress().truncated_through_index,
-                });
-            }
-            let tablet = Tablet::new_with_memtable_budget(
-                target.tablet_id,
-                target.table_id,
-                memtable_budget.clone(),
-                DEFAULT_TABLET_ACTIVE_MEMTABLE_BYTES,
-            )
-            .map_err(|error| TabletReplicaStartupError::Tablet(error.to_string()))?;
-            let state_machine = TabletStateMachine::new_with_replica(
-                tablet,
-                target.tablet_epoch,
-                target.raft_group_id,
-                local_replica_id,
-            )?;
-            (TabletCommandApplier::new(state_machine), None)
-        }
-    };
+    let (mut tablet, mut applied_frontier, core_snapshot) = restore_local_state(
+        identity,
+        recovered,
+        snapshot_store,
+        target,
+        local_replica_id,
+        &memtable_budget,
+    )?;
 
     let commit = recovered
         .hard_state()
