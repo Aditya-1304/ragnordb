@@ -52,9 +52,8 @@ use ragnordb_storage::{
     wal::{CheckpointRetentionPin, RagnorDbWalAdapter},
 };
 use ragnordb_txn::{
-    ConcurrentReservedTimestampTransactionManager, LocalTransactionManager,
-    SharedTransactionManager, SharedTransactionManagerHandle, TimestampReservationProvider,
-    TransactionManager,
+    ClusterTimestampTransactionManager, LocalTransactionManager, SharedTransactionManager,
+    SharedTransactionManagerHandle, TimestampAllocator, TransactionManager,
 };
 use tokio::sync::{Mutex, Semaphore};
 use wal::{
@@ -935,29 +934,18 @@ impl LocalDatabase {
     /// Replace the compatibility allocator with the metadata-backed oracle
     /// before distributed SQL admission begins. The replacement is startup-only
     /// so no active session can retain a reference to the previous allocator.
-    pub fn install_reserved_timestamp_manager<P>(
-        &mut self,
-        provider: P,
-        durable_frontier: Timestamp,
-        reservation_size: u64,
-        prefetch_threshold: u64,
-    ) -> Result<()>
+    pub fn install_timestamp_allocator<P>(&mut self, allocator: P, durable_frontier: Timestamp)
     where
-        P: TimestampReservationProvider + Send + 'static,
+        P: TimestampAllocator + 'static,
     {
-        let manager = Arc::new(
-            ConcurrentReservedTimestampTransactionManager::from_durable_frontier(
-                provider,
-                durable_frontier,
-                reservation_size,
-                prefetch_threshold,
-            )?,
-        );
+        let manager = Arc::new(ClusterTimestampTransactionManager::new(
+            allocator,
+            durable_frontier,
+        ));
         self.transaction_manager = Arc::new(StdMutex::new(Box::new(
             SharedTransactionManagerHandle::new(manager.clone()),
         )));
         self.shared_transaction_manager = Some(manager);
-        Ok(())
     }
 
     /// recover a complete local runtime from the node's A-WAL directory
@@ -1715,11 +1703,14 @@ impl LocalDatabase {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .last_allocated_timestamp();
 
-        let snapshot_timestamp = self
-            .transaction_manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .allocate_commit_timestamp(previous_timestamp)?;
+        let snapshot_timestamp = if self.shared_transaction_manager.is_some() {
+            previous_timestamp.max(Timestamp(1))
+        } else {
+            self.transaction_manager
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .allocate_commit_timestamp(previous_timestamp)?
+        };
 
         let tables = self
             .executor
@@ -1914,16 +1905,10 @@ mod tests {
         lease_healthy: Arc<AtomicBool>,
     }
 
-    impl TimestampReservationProvider for LeaseFencingTimestampProvider {
-        fn reserve_timestamps(
-            &mut self,
-            requested_until: Timestamp,
-        ) -> Result<ragnordb_txn::TimestampReservation> {
+    impl TimestampAllocator for LeaseFencingTimestampProvider {
+        fn allocate_timestamps(&self, after: Timestamp, _count: u64) -> Result<Timestamp> {
             self.lease_healthy.store(false, Ordering::Release);
-            Ok(ragnordb_txn::TimestampReservation {
-                reserved_from: requested_until,
-                reserved_until: requested_until,
-            })
+            Ok(Timestamp(after.0 + 1))
         }
     }
 
@@ -2126,16 +2111,12 @@ mod tests {
             .unwrap();
 
         let lease_healthy = Arc::new(AtomicBool::new(true));
-        database
-            .install_reserved_timestamp_manager(
-                LeaseFencingTimestampProvider {
-                    lease_healthy: Arc::clone(&lease_healthy),
-                },
-                Timestamp(1_000),
-                10,
-                0,
-            )
-            .unwrap();
+        database.install_timestamp_allocator(
+            LeaseFencingTimestampProvider {
+                lease_healthy: Arc::clone(&lease_healthy),
+            },
+            Timestamp(1_000),
+        );
 
         let row_key = ragnordb_storage::key::make_row_key(TableId(1), &[Value::Int(1)]).unwrap();
         let encoded_key = ragnordb_storage::key::encode_row_key(&row_key).unwrap();

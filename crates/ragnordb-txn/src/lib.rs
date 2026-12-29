@@ -32,10 +32,10 @@ pub use heartbeat::{
     plan_transaction_heartbeat,
 };
 pub use manager::{
-    CommitTimestampAllocator, ConcurrentReservedTimestampTransactionManager,
-    ConcurrentTimestampOracle, LocalTransactionManager, ReservedTimestampTransactionManager,
-    SharedTransactionManager, SharedTransactionManagerHandle, TimestampOracle,
-    TimestampOracleStats, TimestampReservation, TimestampReservationProvider, TransactionManager,
+    ClusterTimestampTransactionManager, CommitTimestampAllocator, ConcurrentTimestampOracle,
+    LocalTransactionManager, ReservedTimestampTransactionManager, SharedTransactionManager,
+    SharedTransactionManagerHandle, TimestampAllocator, TimestampOracle, TimestampOracleStats,
+    TimestampReservation, TimestampReservationProvider, TransactionManager,
 };
 pub use prewrite::PrewriteBatchPlan;
 pub use resolve::{

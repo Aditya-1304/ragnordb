@@ -37,7 +37,8 @@ use ragnordb_multiraft::{
     bootstrap::{FileBootstrapStore, load_durable_group_bootstrap},
     host::{
         MultiRaftGroupStatus, MultiRaftHost, MultiRaftHostConfig, MultiRaftHostError,
-        MultiRaftHostStatus, MultiRaftTurnBudget, RoutedRaftMessage, SharedMultiRaftHostStatus,
+        MultiRaftHostStatus, MultiRaftRole, MultiRaftTurnBudget, RoutedRaftMessage,
+        SharedMultiRaftHostStatus,
     },
     membership::{MembershipDecision, MembershipObservation, plan_membership_reconciliation},
     meta::{
@@ -56,7 +57,7 @@ use ragnordb_multiraft::{
 use ragnordb_exec::{MetadataTableCreator, MetadataTableTopology, SharedMetadataTableCreator};
 use ragnordb_tablet::snapshot::FileTabletSnapshotStore;
 use ragnordb_tablet::snapshot::TabletSnapshotInstallTarget;
-use ragnordb_txn::{TimestampReservation, TimestampReservationProvider};
+use ragnordb_txn::TimestampAllocator;
 
 use wal::{io::directory::FsSegmentDirectory, wal::WalHandle};
 
@@ -210,6 +211,7 @@ impl SparseTickClock {
 }
 
 pub(crate) enum MetadataHostRequest {
+    AllocateTimestamps(TimestampWaiter),
     Command {
         envelope: Box<MetadataCommandEnvelope>,
         reply: mpsc::Sender<Result<MetadataApplyOutcome>>,
@@ -220,6 +222,145 @@ pub(crate) enum MetadataHostRequest {
         replica_id: ReplicaId,
         reply: mpsc::Sender<Result<()>>,
     },
+}
+
+pub(crate) const TIMESTAMP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+const TIMESTAMP_CONFIRM_RETRY: Duration = Duration::from_millis(200);
+const TIMESTAMP_BLOCK: u64 = 65_536;
+
+pub(crate) struct TimestampWaiter {
+    pub after: Timestamp,
+    pub count: u64,
+    pub deadline: Instant,
+    pub reply: Box<dyn FnOnce(Result<Timestamp>) + Send>,
+}
+
+#[derive(Default)]
+struct TimestampAuthority {
+    term: u64,
+    next: u64,
+    until: u64,
+    next_context: u64,
+    waiting: Vec<TimestampWaiter>,
+    reserving: Option<(u64, Vec<TimestampWaiter>)>,
+    reserved: Option<MetadataApplyOutcome>,
+    confirming: BTreeMap<u64, (Instant, Vec<TimestampWaiter>)>,
+}
+
+impl TimestampAuthority {
+    fn service<W>(
+        &mut self,
+        host: &mut MultiRaftHost<W>,
+        transport: &NodeRaftTransport,
+        metadata: &MetadataRuntimeHandle,
+        confirmed: Vec<(RaftGroupId, raft::core::read_index::ReadState)>,
+    ) where
+        W: RaftWal + Send + 'static,
+    {
+        if self.waiting.is_empty() && self.reserving.is_none() && self.confirming.is_empty() {
+            return;
+        }
+        let Some(status) = host.group_status(METADATA_RAFT_GROUP_ID) else {
+            return;
+        };
+        let leading = status.role == Some(MultiRaftRole::Leader);
+        if !leading || status.term != self.term {
+            self.waiting
+                .extend(self.reserving.take().into_iter().flat_map(|(_, w)| w));
+            self.waiting.extend(
+                std::mem::take(&mut self.confirming)
+                    .into_values()
+                    .flat_map(|(_, w)| w),
+            );
+            (self.term, self.next, self.until, self.reserved) = (status.term, 0, 0, None);
+        }
+        if !leading {
+            for waiter in self.waiting.drain(..) {
+                (waiter.reply)(Err(Error::NotLeader { leader_id: None }));
+            }
+            return;
+        }
+
+        let state = metadata.state_snapshot();
+        let safe_point = state.gc_safe_point().0;
+        if let Some(outcome) = self.reserved.take()
+            && let Some((_, waiters)) = self.reserving.take()
+        {
+            if let MetadataApplyOutcome::TimestampsReserved {
+                reserved_from,
+                reserved_until,
+            } = outcome
+            {
+                (self.next, self.until) = (reserved_from.0, reserved_until.0);
+                let _ = host.activate_read_index(METADATA_RAFT_GROUP_ID, self.term);
+            }
+            self.grant(waiters, safe_point);
+        }
+        for (raft_group_id, read) in confirmed {
+            if raft_group_id == METADATA_RAFT_GROUP_ID
+                && read.term == self.term
+                && let Ok(context) = read.request_ctx.try_into()
+                && let Some((_, waiters)) = self.confirming.remove(&u64::from_be_bytes(context))
+            {
+                self.grant(waiters, safe_point);
+            }
+        }
+
+        let now = Instant::now();
+        while let Some(entry) = self.confirming.first_entry()
+            && now.duration_since(entry.get().0) >= TIMESTAMP_CONFIRM_RETRY
+        {
+            self.waiting.extend(entry.remove().1);
+        }
+        self.waiting.retain(|waiter| {
+            waiter.deadline > now
+                && (1..=TIMESTAMP_BLOCK).contains(&waiter.count)
+                && waiter.after.0 < u64::MAX / 2
+        });
+        if self.waiting.is_empty() {
+            return;
+        }
+
+        let after = self.waiting.iter().map(|w| w.after.0).max().unwrap_or(0);
+        let wanted = self.waiting.iter().map(|w| w.count).sum::<u64>();
+        if self.next.max(after + 1).max(safe_point + 1) + wanted <= self.until + 1 {
+            self.next_context += 1;
+            if host
+                .read_index(
+                    METADATA_RAFT_GROUP_ID,
+                    self.next_context.to_be_bytes().to_vec(),
+                )
+                .is_ok()
+            {
+                self.confirming
+                    .insert(self.next_context, (now, std::mem::take(&mut self.waiting)));
+                return;
+            }
+        }
+        if self.reserving.is_none() {
+            let reserved_until =
+                Timestamp(state.timestamp_reserved_until().0.max(after) + TIMESTAMP_BLOCK);
+            if let Ok(encoded) = (MetadataCommand::ReserveTimestamps { reserved_until }).encode() {
+                let encoded_len = encoded.len();
+                if let Ok(proposal) = host.propose(METADATA_RAFT_GROUP_ID, encoded, encoded_len) {
+                    self.reserving = Some((proposal.index, std::mem::take(&mut self.waiting)));
+                    send_outbound(transport, proposal.outbound);
+                }
+            }
+        }
+    }
+
+    fn grant(&mut self, waiters: Vec<TimestampWaiter>, safe_point: u64) {
+        for waiter in waiters {
+            let first = self.next.max(waiter.after.0 + 1).max(safe_point + 1);
+            if first + waiter.count <= self.until + 1 {
+                self.next = first + waiter.count;
+                (waiter.reply)(Ok(Timestamp(first)));
+            } else {
+                self.waiting.push(waiter);
+            }
+        }
+    }
 }
 
 struct PendingMetadataProposal {
@@ -2330,6 +2471,7 @@ pub struct MetadataProposalClient {
     host_wake: HostWake,
     admin_client_id: u128,
     next_admin_sequence: Arc<AtomicU64>,
+    timestamp_leader: Arc<AtomicU64>,
 }
 
 impl MetadataProposalClient {
@@ -2358,6 +2500,7 @@ impl MetadataProposalClient {
             host_wake,
             admin_client_id,
             next_admin_sequence: Arc::new(AtomicU64::new(1)),
+            timestamp_leader: Arc::new(AtomicU64::new(local_node_id.0)),
         }
     }
 
@@ -2413,34 +2556,68 @@ impl MetadataProposalClient {
         )
     }
 
-    /// Reserve a monotonically increasing timestamp frontier through the
-    /// metadata Raft group. Completion means the reservation command was
-    /// applied, not merely queued, so the returned interval survives restart.
-    pub fn reserve_timestamps(
+    pub fn allocate_timestamps(
         &self,
-        reserved_until: Timestamp,
+        after: Timestamp,
+        count: u64,
         timeout: Duration,
-    ) -> Result<MetadataApplyOutcome> {
-        let sequence = self
-            .next_admin_sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| {
-                Error::InvalidArgument("timestamp reservation sequence exhausted".into())
-            })?;
-        let request_id = RequestId {
-            client_id: self.admin_client_id,
-            sequence,
-            raft_group_id: METADATA_RAFT_GROUP_ID,
-        };
+    ) -> Result<Timestamp> {
+        let deadline = Instant::now() + timeout;
+        let mut last_error = None;
+        loop {
+            let leader = NodeId(self.timestamp_leader.load(Ordering::Relaxed));
+            for target in std::iter::once(leader).chain(self.metadata_nodes.iter().copied()) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(last_error.unwrap_or_else(|| Error::ProposalUnavailable {
+                        reason: "timestamp allocation deadline elapsed".to_string(),
+                    }));
+                }
+                let attempt = remaining.min(TIMESTAMP_ATTEMPT_TIMEOUT);
+                let result = if target == self.local_node_id {
+                    self.allocate_local_timestamps(after, count, attempt)
+                } else {
+                    self.metadata_rpc
+                        .allocate_timestamps(target, after, count, attempt)
+                };
+                match result {
+                    Ok(first) => {
+                        self.timestamp_leader.store(target.0, Ordering::Relaxed);
+                        return Ok(first);
+                    }
+                    Err(error) if metadata_error_can_forward(&error) => last_error = Some(error),
+                    Err(error) => return Err(error),
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
 
-        self.propose_metadata_command(
-            MetadataCommand::ReserveTimestamps { reserved_until },
-            request_id,
-            None,
-            timeout,
-        )
+    fn allocate_local_timestamps(
+        &self,
+        after: Timestamp,
+        count: u64,
+        timeout: Duration,
+    ) -> Result<Timestamp> {
+        let (reply, response) = mpsc::channel();
+        self.requests
+            .try_send(MetadataHostRequest::AllocateTimestamps(TimestampWaiter {
+                after,
+                count,
+                deadline: Instant::now() + timeout,
+                reply: Box::new(move |result| {
+                    let _ = reply.send(result);
+                }),
+            }))
+            .map_err(|_| Error::ProposalUnavailable {
+                reason: "metadata Raft host cannot accept timestamp requests".to_string(),
+            })?;
+        self.host_wake.wake();
+        response
+            .recv_timeout(timeout)
+            .map_err(|_| Error::ProposalUnavailable {
+                reason: "timestamp allocation was not confirmed in time".to_string(),
+            })?
     }
 
     /// Durably pin MVCC history for one active transaction or supported
@@ -2873,60 +3050,21 @@ impl MetadataProposalClient {
 /// its own mutex while reserving a range, so this call must not depend on a
 /// callback from SQL or on the database mutex that owns the manager.
 #[derive(Clone)]
-pub struct MetadataTimestampReservationClient {
+pub struct MetadataTimestampClient {
     metadata: MetadataProposalClient,
     timeout: Duration,
 }
 
-impl MetadataTimestampReservationClient {
+impl MetadataTimestampClient {
     pub fn new(metadata: MetadataProposalClient, timeout: Duration) -> Self {
         Self { metadata, timeout }
     }
 }
 
-impl TimestampReservationProvider for MetadataTimestampReservationClient {
-    fn reserve_timestamps(&mut self, requested_until: Timestamp) -> Result<TimestampReservation> {
-        let mut requested_until = requested_until;
-        for _ in 0..8 {
-            match self
-                .metadata
-                .reserve_timestamps(requested_until, self.timeout)?
-            {
-                MetadataApplyOutcome::TimestampsReserved {
-                    reserved_from,
-                    reserved_until,
-                } => {
-                    return Ok(TimestampReservation {
-                        reserved_from,
-                        reserved_until,
-                    });
-                }
-                MetadataApplyOutcome::Rejected(
-                    ragnordb_catalog::MetadataRejection::TimestampReservationRegressed {
-                        current,
-                        ..
-                    },
-                ) => {
-                    requested_until = Timestamp(current.0.checked_add(1).ok_or_else(|| {
-                        Error::Configuration(
-                            "timestamp reservation frontier is exhausted".to_string(),
-                        )
-                    })?);
-                }
-                MetadataApplyOutcome::Rejected(rejection) => {
-                    return Err(Error::ConstraintViolation(rejection.to_string()));
-                }
-                other => {
-                    return Err(Error::CorruptData(format!(
-                        "timestamp reservation returned unexpected metadata outcome {other:?}"
-                    )));
-                }
-            }
-        }
-        Err(Error::ProposalUnavailable {
-            reason: "timestamp reservation conflicted repeatedly with concurrent owners"
-                .to_string(),
-        })
+impl TimestampAllocator for MetadataTimestampClient {
+    fn allocate_timestamps(&self, after: Timestamp, count: u64) -> Result<Timestamp> {
+        self.metadata
+            .allocate_timestamps(after, count, self.timeout)
     }
 }
 
@@ -3899,6 +4037,7 @@ fn run_host(
         .expect("active MultiRaft host must accept startup timer scheduling");
     publish_host_status(&host_status, &host, pending_metadata.len());
 
+    let mut timestamps = TimestampAuthority::default();
     let mut next_metadata_attempt = Instant::now();
 
     let mut startup_sender = Some(metadata_ready);
@@ -3954,6 +4093,7 @@ fn run_host(
             &metadata_requests,
             &mut pending_metadata,
             &mut pending_metadata_by_request,
+            &mut timestamps,
             METADATA_REQUEST_BUDGET,
         ) {
             publish_host_status(&host_status, &host, pending_metadata.len());
@@ -4005,6 +4145,7 @@ fn run_host(
             }
         }
 
+        let mut confirmed_reads = Vec::new();
         let elapsed_ticks = timer_clock.take_elapsed_ticks(Instant::now());
         match host.run_turn(
             elapsed_ticks,
@@ -4014,7 +4155,10 @@ fn run_host(
                 ..MultiRaftTurnBudget::default()
             },
         ) {
-            Ok(turn) => send_outbound(&transport, turn.outbound),
+            Ok(turn) => {
+                send_outbound(&transport, turn.outbound);
+                confirmed_reads = turn.read_states;
+            }
 
             Err(MultiRaftHostError::RecoveryRequired) => {
                 publish_host_status(&host_status, &host, pending_metadata.len());
@@ -4050,7 +4194,9 @@ fn run_host(
             &metadata,
             &mut pending_metadata,
             &mut pending_metadata_by_request,
+            &mut timestamps,
         );
+        timestamps.service(&mut host, &transport, &metadata, confirmed_reads);
         if let Err(error) = tablet_lifecycle.reconcile(&mut host, &metadata, true) {
             publish_host_status(&host_status, &host, pending_metadata.len());
             signal_metadata_failure(&mut startup_sender, error.to_string());
@@ -4570,6 +4716,7 @@ fn service_metadata_requests<W>(
     requests: &mpsc::Receiver<MetadataHostRequest>,
     pending: &mut BTreeMap<u64, PendingMetadataProposal>,
     pending_by_request: &mut HashMap<RequestId, u64>,
+    timestamps: &mut TimestampAuthority,
     max_requests: usize,
 ) -> bool
 where
@@ -4583,6 +4730,7 @@ where
         serviced += 1;
 
         match request {
+            MetadataHostRequest::AllocateTimestamps(waiter) => timestamps.waiting.push(waiter),
             MetadataHostRequest::Command {
                 envelope,
                 reply,
@@ -4707,8 +4855,17 @@ fn drain_metadata_results(
     metadata: &MetadataRuntimeHandle,
     pending: &mut BTreeMap<u64, PendingMetadataProposal>,
     pending_by_request: &mut HashMap<RequestId, u64>,
+    timestamps: &mut TimestampAuthority,
 ) {
     for applied in metadata.take_applied_results() {
+        if timestamps
+            .reserving
+            .as_ref()
+            .is_some_and(|(index, _)| *index == applied.index)
+        {
+            timestamps.reserved = Some(applied.outcome);
+            continue;
+        }
         let Some(proposal) = pending.remove(&applied.index) else {
             // Startup entries, timed-out requests, and proposals admitted by a
             // prior process lifetime are intentionally not client responses.

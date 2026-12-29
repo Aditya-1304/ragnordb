@@ -23,7 +23,7 @@ use build_info::BUILD_INFO;
 use config::{NodeConfig, StatementLogging};
 use data_directory_lock::DataDirectoryLock;
 use database::{LocalDatabase, SharedDatabaseServices, SharedLocalDatabase};
-use multiraft_runtime::{MetadataTimestampReservationClient, MultiRaftRuntime};
+use multiraft_runtime::{MetadataTimestampClient, MultiRaftRuntime};
 use protocol::{error_response, execution_response, execution_stats, internal_error_response};
 use ragnordb_common::protocol::{
     ClientRequestFrame, ClientRequestV2, StreamingResultFrame, encode_streaming_result_frame,
@@ -194,16 +194,12 @@ impl Server {
                 .metadata_handle()
                 .state_snapshot()
                 .timestamp_reserved_until();
-            let provider = MetadataTimestampReservationClient::new(
-                runtime.metadata_control(),
-                Duration::from_secs(5),
-            );
-            database.lock().await.install_reserved_timestamp_manager(
-                provider,
-                durable_frontier,
-                1_024,
-                256,
-            )?;
+            let allocator =
+                MetadataTimestampClient::new(runtime.metadata_control(), Duration::from_secs(5));
+            database
+                .lock()
+                .await
+                .install_timestamp_allocator(allocator, durable_frontier);
         }
         let database_services = if let Some(transaction_runtime) = transaction_runtime.as_ref() {
             Some(

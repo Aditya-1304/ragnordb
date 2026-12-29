@@ -46,7 +46,9 @@ pub type TabletRoutePage = (u64, Vec<(TableId, TabletRoute)>, bool);
 use ragnordb_tablet::{ScanSpan, TabletRouter};
 
 use crate::bootstrap::METADATA_RAFT_GROUP_ID;
-use crate::multiraft_runtime::{HostWake, MetadataHostRequest};
+use crate::multiraft_runtime::{
+    HostWake, MetadataHostRequest, TIMESTAMP_ATTEMPT_TIMEOUT, TimestampWaiter,
+};
 use crate::replicated_tablet::{ReadSpan, ReplicatedTabletHandle, ReplicatedTabletStatus};
 use crate::replicated_tablet::{TabletRpcCompletion, TabletRpcCompletionSink};
 
@@ -240,12 +242,47 @@ impl MetadataRpcClient {
         request: MetadataProposalRequest,
         timeout: Duration,
     ) -> Result<MetadataResponse> {
+        self.send(
+            target,
+            raft_group_id,
+            MetadataRequest::ProposeCommand(request),
+            timeout,
+        )
+    }
+
+    pub(crate) fn allocate_timestamps(
+        &self,
+        target: NodeId,
+        after: Timestamp,
+        count: u64,
+        timeout: Duration,
+    ) -> Result<Timestamp> {
+        match self.send(
+            target,
+            METADATA_RAFT_GROUP_ID,
+            MetadataRequest::AllocateTimestamp { after, count },
+            timeout,
+        )? {
+            MetadataResponse::AllocateTimestamp {
+                timestamp: Some(first),
+            } => Ok(first),
+            _ => Err(Error::ProposalUnavailable {
+                reason: "node cannot allocate cluster timestamps".to_string(),
+            }),
+        }
+    }
+
+    fn send(
+        &self,
+        target: NodeId,
+        raft_group_id: RaftGroupId,
+        request: MetadataRequest,
+        timeout: Duration,
+    ) -> Result<MetadataResponse> {
         let frame = RpcFrame {
             msg_type: MessageType::MetadataRequest,
             raft_group_id,
-            payload: MetadataRequest::ProposeCommand(request)
-                .to_proto()
-                .encode_to_vec(),
+            payload: request.to_proto().encode_to_vec(),
         };
         let attempt_id = self.rpc_state.next_attempt_id()?;
         let payload = attach_rpc_attempt_id(frame.msg_type, &frame.payload, attempt_id)?;
@@ -3374,6 +3411,44 @@ fn dispatch_message(
                 host_wake.wake();
                 return;
             }
+            if let Some(rpc::metadata_request::Request::AllocateTimestamp(request)) = &proto.request
+            {
+                let Some(attempt_id) = request.rpc_attempt_id else {
+                    return;
+                };
+                let transport = transport.clone();
+                let group_id = frame.raft_group_id;
+                let _ = metadata_requests.try_send(MetadataHostRequest::AllocateTimestamps(
+                    TimestampWaiter {
+                        after: Timestamp(request.after),
+                        count: request.count,
+                        deadline: Instant::now() + TIMESTAMP_ATTEMPT_TIMEOUT,
+                        reply: Box::new(move |result| {
+                            let payload = rpc::MetadataResponse {
+                                response: Some(
+                                    rpc::metadata_response::Response::AllocateTimestamp(
+                                        rpc::AllocateTimestampResponse {
+                                            timestamp: result.ok().map(|first| first.to_proto()),
+                                            rpc_attempt_id: Some(attempt_id),
+                                        },
+                                    ),
+                                ),
+                            }
+                            .encode_to_vec();
+                            let _ = transport.try_send_rpc(
+                                source,
+                                RpcFrame {
+                                    msg_type: MessageType::MetadataResponse,
+                                    raft_group_id: group_id,
+                                    payload,
+                                },
+                            );
+                        }),
+                    },
+                ));
+                host_wake.wake();
+                return;
+            }
             let Some(rpc::metadata_request::Request::ProposeCommand(request)) = proto.request
             else {
                 return;
@@ -3451,6 +3526,9 @@ fn dispatch_message(
                 return;
             };
             let attempt_id = match proto.response.as_ref() {
+                Some(rpc::metadata_response::Response::AllocateTimestamp(response)) => {
+                    response.rpc_attempt_id
+                }
                 Some(rpc::metadata_response::Response::ProposeCommand(response)) => {
                     response.rpc_attempt_id
                 }
@@ -3715,6 +3793,9 @@ fn attach_rpc_attempt_id(
                 Error::InvalidArgument(format!("invalid metadata request: {error}"))
             })?;
             match proto.request.as_mut() {
+                Some(rpc::metadata_request::Request::AllocateTimestamp(request)) => {
+                    request.rpc_attempt_id = Some(attempt_id);
+                }
                 Some(rpc::metadata_request::Request::ProposeCommand(request)) => {
                     request.rpc_attempt_id = Some(attempt_id);
                 }

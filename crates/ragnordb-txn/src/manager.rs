@@ -11,7 +11,10 @@ use ragnordb_common::{
     ids::{Timestamp, TxnId},
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -1118,81 +1121,138 @@ pub trait SharedTransactionManager: Send + Sync {
     fn timestamp_oracle_stats_shared(&self) -> TimestampOracleStats;
 }
 
-#[derive(Debug)]
-pub struct ConcurrentReservedTimestampTransactionManager<P> {
-    oracle: ConcurrentTimestampOracle<P>,
+pub trait TimestampAllocator: Send + Sync {
+    fn allocate_timestamps(&self, after: Timestamp, count: u64) -> Result<Timestamp>;
 }
 
-impl<P> ConcurrentReservedTimestampTransactionManager<P>
-where
-    P: TimestampReservationProvider,
-{
-    pub fn from_durable_frontier(
-        provider: P,
-        durable_frontier: Timestamp,
-        reservation_size: u64,
-        prefetch_threshold: u64,
-    ) -> Result<Self> {
-        Ok(Self {
-            oracle: ConcurrentTimestampOracle::from_durable_frontier(
-                provider,
-                durable_frontier,
-                reservation_size,
-                prefetch_threshold,
-            )?,
-        })
+type TimestampBatch = Arc<OnceLock<std::result::Result<Timestamp, String>>>;
+
+#[derive(Default)]
+struct OpenTimestampBatch {
+    result: TimestampBatch,
+    after: Timestamp,
+    count: u64,
+}
+
+pub struct ClusterTimestampTransactionManager<P> {
+    allocator: P,
+    open: Mutex<OpenTimestampBatch>,
+    flight: Mutex<()>,
+    last_allocated: AtomicU64,
+    allocations: AtomicU64,
+    allocation_nanos: AtomicU64,
+    batches: AtomicU64,
+    batch_nanos: AtomicU64,
+}
+
+impl<P: TimestampAllocator> ClusterTimestampTransactionManager<P> {
+    pub fn new(allocator: P, durable_frontier: Timestamp) -> Self {
+        Self {
+            allocator,
+            open: Mutex::default(),
+            flight: Mutex::default(),
+            last_allocated: AtomicU64::new(durable_frontier.0),
+            allocations: AtomicU64::new(0),
+            allocation_nanos: AtomicU64::new(0),
+            batches: AtomicU64::new(0),
+            batch_nanos: AtomicU64::new(0),
+        }
     }
 
-    pub fn oracle(&self) -> &ConcurrentTimestampOracle<P> {
-        &self.oracle
+    fn allocate(&self, after: Timestamp) -> Result<Timestamp> {
+        let started = Instant::now();
+        let (result, offset) = {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            open.after = open.after.max(after);
+            open.count += 1;
+            (open.result.clone(), open.count - 1)
+        };
+        {
+            let _flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
+            if result.get().is_none() {
+                let batch =
+                    std::mem::take(&mut *self.open.lock().unwrap_or_else(|e| e.into_inner()));
+                let sent = Instant::now();
+                let first = self
+                    .allocator
+                    .allocate_timestamps(
+                        batch.after.max(self.last_allocated_timestamp_shared()),
+                        batch.count,
+                    )
+                    .map_err(|error| error.to_string());
+                if let Ok(first) = first {
+                    self.last_allocated
+                        .fetch_max(first.0 + batch.count - 1, Ordering::AcqRel);
+                }
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                self.batch_nanos
+                    .fetch_add(sent.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let _ = batch.result.set(first);
+            }
+        }
+        match result.get() {
+            Some(Ok(first)) => {
+                self.allocations.fetch_add(1, Ordering::Relaxed);
+                self.allocation_nanos
+                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                Ok(Timestamp(first.0 + offset))
+            }
+            failed => Err(Error::ProposalUnavailable {
+                reason: failed
+                    .and_then(|result| result.as_ref().err().cloned())
+                    .unwrap_or_else(|| "timestamp allocation was interrupted".into()),
+            }),
+        }
     }
 }
 
-impl<P> SharedTransactionManager for ConcurrentReservedTimestampTransactionManager<P>
-where
-    P: TimestampReservationProvider + Send,
-{
+impl<P: TimestampAllocator> SharedTransactionManager for ClusterTimestampTransactionManager<P> {
     fn begin_transaction_shared(&self) -> Result<Transaction> {
-        let start_ts = self.oracle.allocate_timestamp()?;
+        let start_ts = self.allocate(Timestamp(0))?;
         Transaction::new(TxnId(start_ts.0), start_ts)
     }
 
     fn allocate_commit_timestamp_shared(&self, start_ts: Timestamp) -> Result<Timestamp> {
-        self.oracle.allocate_commit_timestamp(start_ts)
+        self.allocate(start_ts)
     }
 
     fn observe_replicated_high_water_shared(&self, _transaction_id: TxnId, timestamp: Timestamp) {
-        self.oracle.observe_replicated_high_water(timestamp);
+        self.last_allocated.fetch_max(timestamp.0, Ordering::AcqRel);
     }
 
     fn last_allocated_transaction_id_shared(&self) -> TxnId {
-        TxnId(self.oracle.last_allocated().0)
+        TxnId(self.last_allocated_timestamp_shared().0)
     }
 
     fn last_allocated_timestamp_shared(&self) -> Timestamp {
-        self.oracle.last_allocated()
+        Timestamp(self.last_allocated.load(Ordering::Acquire))
     }
 
     fn timestamp_oracle_stats_shared(&self) -> TimestampOracleStats {
-        self.oracle.stats()
+        TimestampOracleStats {
+            allocations: self.allocations.load(Ordering::Relaxed),
+            reservations: self.batches.load(Ordering::Relaxed),
+            allocation_latency_nanos: self.allocation_nanos.load(Ordering::Relaxed),
+            reservation_latency_nanos: self.batch_nanos.load(Ordering::Relaxed),
+            last_allocated: self.last_allocated_timestamp_shared(),
+            reserved_until: self.last_allocated_timestamp_shared(),
+            ..TimestampOracleStats::default()
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct SharedTransactionManagerHandle<P> {
-    inner: Arc<ConcurrentReservedTimestampTransactionManager<P>>,
+    inner: Arc<ClusterTimestampTransactionManager<P>>,
 }
 
 impl<P> SharedTransactionManagerHandle<P> {
-    pub fn new(inner: Arc<ConcurrentReservedTimestampTransactionManager<P>>) -> Self {
+    pub fn new(inner: Arc<ClusterTimestampTransactionManager<P>>) -> Self {
         Self { inner }
     }
 }
 
-impl<P> TransactionManager for SharedTransactionManagerHandle<P>
-where
-    P: TimestampReservationProvider + Send,
-{
+impl<P: TimestampAllocator> TransactionManager for SharedTransactionManagerHandle<P> {
     fn begin_transaction(&mut self) -> Result<Transaction> {
         self.inner.begin_transaction_shared()
     }

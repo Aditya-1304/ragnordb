@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -250,7 +250,7 @@ struct GcProtectionTracker {
     /// Serializes transaction admission with safe-point advancement. A newly
     /// allocated transaction must publish its protection before a sweep can
     /// advance past that transaction's read timestamp.
-    admission: Arc<Mutex<()>>,
+    admission: Arc<RwLock<()>>,
     /// Shared with foreground request contexts so unsafe lease transitions
     /// fence work that is already in flight, not only later admissions.
     lease_healthy: Arc<AtomicBool>,
@@ -263,7 +263,7 @@ impl Default for GcProtectionTracker {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(GcProtectionTrackerState::default())),
-            admission: Arc::new(Mutex::new(())),
+            admission: Arc::new(RwLock::new(())),
             lease_healthy: Arc::new(AtomicBool::new(true)),
             published_deadline_ms: Arc::new(AtomicU64::new(0)),
         }
@@ -279,9 +279,9 @@ struct GcProtectionTrackerState {
 }
 
 impl GcProtectionTracker {
-    fn admission_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn admission_guard(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
         self.admission
-            .lock()
+            .write()
             .expect("GC protection admission lock poisoned")
     }
 
@@ -682,8 +682,11 @@ impl TransactionRuntime {
     /// Hold the admission barrier across transaction timestamp allocation and
     /// GC-protection publication. The background safe-point worker acquires
     /// the same barrier before advancing the durable MVCC history floor.
-    pub(crate) fn gc_protection_admission(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.gc_protection_tracker.admission_guard()
+    pub(crate) fn gc_protection_admission(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.gc_protection_tracker
+            .admission
+            .read()
+            .expect("GC protection admission lock poisoned")
     }
 
     pub fn gc_protection_snapshot(&self) -> GcProtectionSnapshot {
@@ -3287,7 +3290,7 @@ mod tests {
     #[test]
     fn gc_protection_admission_blocks_safe_point_until_registration_finishes() {
         let tracker = GcProtectionTracker::default();
-        let admission = tracker.admission_guard();
+        let admission = tracker.admission.read().unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let sweep_tracker = tracker.clone();
         let sweep = std::thread::spawn(move || {

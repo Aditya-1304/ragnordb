@@ -224,7 +224,14 @@ pub mod metadata_request {
     }
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct AllocateTimestampRequest {}
+pub struct AllocateTimestampRequest {
+    #[prost(uint64, optional, tag = "1")]
+    pub rpc_attempt_id: ::core::option::Option<u64>,
+    #[prost(uint64, tag = "2")]
+    pub after: u64,
+    #[prost(uint64, tag = "3")]
+    pub count: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LookupTabletRequest {
     #[prost(uint64, tag = "1")]
@@ -450,6 +457,8 @@ pub mod metadata_proposal_outcome {
 pub struct AllocateTimestampResponse {
     #[prost(message, optional, tag = "1")]
     pub timestamp: ::core::option::Option<super::ids::Timestamp>,
+    #[prost(uint64, optional, tag = "2")]
+    pub rpc_attempt_id: ::core::option::Option<u64>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReplicaRoute {

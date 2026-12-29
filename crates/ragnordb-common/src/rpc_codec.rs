@@ -957,7 +957,7 @@ impl TabletCommandResponse {
 
 /// Requests the gateway/router sends to the metadata Raft group
 pub enum MetadataRequest {
-    AllocateTimestamp,
+    AllocateTimestamp { after: Timestamp, count: u64 },
     LookupTablet { table_id: u64, key: Vec<u8> },
     LookupSchema { table_id: u64 },
     ProposeCommand(MetadataProposalRequest),
@@ -1201,8 +1201,12 @@ impl MetadataProposalOutcome {
 impl MetadataRequest {
     pub fn to_proto(&self) -> rpc::MetadataRequest {
         let request = match self {
-            MetadataRequest::AllocateTimestamp => Some(
-                rpc::metadata_request::Request::AllocateTimestamp(rpc::AllocateTimestampRequest {}),
+            MetadataRequest::AllocateTimestamp { after, count } => Some(
+                rpc::metadata_request::Request::AllocateTimestamp(rpc::AllocateTimestampRequest {
+                    rpc_attempt_id: None,
+                    after: after.0,
+                    count: *count,
+                }),
             ),
             MetadataRequest::LookupTablet { table_id, key } => Some(
                 rpc::metadata_request::Request::LookupTablet(rpc::LookupTabletRequest {
@@ -1236,8 +1240,11 @@ impl MetadataRequest {
 
     pub fn from_proto(proto: rpc::MetadataRequest) -> Result<Self, &'static str> {
         match proto.request {
-            Some(rpc::metadata_request::Request::AllocateTimestamp(_)) => {
-                Ok(MetadataRequest::AllocateTimestamp)
+            Some(rpc::metadata_request::Request::AllocateTimestamp(req)) => {
+                Ok(MetadataRequest::AllocateTimestamp {
+                    after: Timestamp(req.after),
+                    count: req.count,
+                })
             }
             Some(rpc::metadata_request::Request::LookupTablet(req)) => {
                 Ok(MetadataRequest::LookupTablet {
@@ -1584,7 +1591,7 @@ fn validate_leader_replica(
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataResponse {
     AllocateTimestamp {
-        timestamp: Timestamp,
+        timestamp: Option<Timestamp>,
     },
     LookupTablet {
         raft_group_id: RaftGroupId,
@@ -1642,7 +1649,8 @@ impl MetadataResponse {
             MetadataResponse::AllocateTimestamp { timestamp } => {
                 Some(rpc::metadata_response::Response::AllocateTimestamp(
                     rpc::AllocateTimestampResponse {
-                        timestamp: Some(timestamp.to_proto()),
+                        timestamp: timestamp.map(|timestamp| timestamp.to_proto()),
+                        rpc_attempt_id: None,
                     },
                 ))
             }
@@ -1719,7 +1727,7 @@ impl MetadataResponse {
         match proto.response {
             Some(rpc::metadata_response::Response::AllocateTimestamp(resp)) => {
                 Ok(MetadataResponse::AllocateTimestamp {
-                    timestamp: Timestamp::from_proto(resp.timestamp.ok_or("missing timestamp")?),
+                    timestamp: resp.timestamp.map(Timestamp::from_proto),
                 })
             }
             Some(rpc::metadata_response::Response::LookupTablet(resp)) => {
@@ -2067,10 +2075,19 @@ mod tests {
 
     #[test]
     fn metadata_request_allocate_ts_roundtrip() {
-        let req = MetadataRequest::AllocateTimestamp;
+        let req = MetadataRequest::AllocateTimestamp {
+            after: Timestamp(7),
+            count: 3,
+        };
         let proto = req.to_proto();
         let decoded = MetadataRequest::from_proto(proto).unwrap();
-        assert!(matches!(decoded, MetadataRequest::AllocateTimestamp));
+        assert!(matches!(
+            decoded,
+            MetadataRequest::AllocateTimestamp {
+                after: Timestamp(7),
+                count: 3
+            }
+        ));
     }
 
     #[test]
@@ -2141,12 +2158,12 @@ mod tests {
     #[test]
     fn metadata_response_allocate_ts_roundtrip() {
         let resp = MetadataResponse::AllocateTimestamp {
-            timestamp: Timestamp(500),
+            timestamp: Some(Timestamp(500)),
         };
         let proto = resp.to_proto();
         let decoded = MetadataResponse::from_proto(proto).unwrap();
         assert!(
-            matches!(decoded, MetadataResponse::AllocateTimestamp { timestamp } if timestamp.0 == 500)
+            matches!(decoded, MetadataResponse::AllocateTimestamp { timestamp } if timestamp == Some(Timestamp(500)))
         );
     }
 

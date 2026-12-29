@@ -2193,6 +2193,10 @@ where
     /// advance a Ready generation, or change runnable-queue membership. A
     /// caller may therefore publish the returned value to an admin endpoint
     /// without weakening the host's durability boundary.
+    pub fn group_status(&self, raft_group_id: RaftGroupId) -> Option<MultiRaftGroupStatus> {
+        self.groups.get(&raft_group_id).map(|group| group.status())
+    }
+
     pub fn status(&self) -> MultiRaftHostStatus {
         let state = match self.state {
             HostState::Registering => MultiRaftHostState::Registering,

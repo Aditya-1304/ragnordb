@@ -142,7 +142,9 @@ impl TxnId {
 ///   - MVCC version keys (default/{user_key}/{start_ts})
 ///   - Write records (write/{user_key}/{commit_ts})
 ///   - Snapshot reads (read at start_ts)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct Timestamp(pub u64);
 
 impl Timestamp {

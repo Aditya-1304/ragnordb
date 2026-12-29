@@ -28,7 +28,7 @@ use ragnordb_server::{
     config::{NodeConfig, SeedNodeConfig},
     data_directory_lock::DataDirectoryLock,
     database::{LocalDatabase, SharedLocalDatabase},
-    multiraft_runtime::{MetadataTimestampReservationClient, MultiRaftRuntime},
+    multiraft_runtime::{MetadataTimestampClient, MultiRaftRuntime},
     rpc::TabletRpcClient,
     transaction_lifecycle::{LifecycleTabletGateway, TransactionRuntime, TransactionRuntimeConfig},
 };
@@ -530,12 +530,11 @@ fn install_test_timestamp_manager(database: &SharedLocalDatabase, runtime: &Mult
         .metadata_handle()
         .state_snapshot()
         .timestamp_reserved_until();
-    let provider =
-        MetadataTimestampReservationClient::new(runtime.metadata_control(), Duration::from_secs(5));
+    let allocator =
+        MetadataTimestampClient::new(runtime.metadata_control(), Duration::from_secs(5));
     database
         .blocking_lock()
-        .install_reserved_timestamp_manager(provider, durable_frontier, 1_024, 256)
-        .expect("metadata-backed timestamp allocation must install");
+        .install_timestamp_allocator(allocator, durable_frontier);
 }
 
 async fn start_failover_test_nodes() -> Vec<TestNode> {
