@@ -834,7 +834,7 @@ impl TabletRpcClient {
                     }
                 };
             attempted_replicas.insert((current_route.raft_group_id, target_replica));
-            let attempt_timeout = retry_attempt_timeout(deadline, attempt);
+            let attempt_timeout = mutation_attempt_timeout(deadline, attempt);
             if attempt_timeout.is_zero() {
                 break;
             }
@@ -4087,6 +4087,15 @@ fn retry_attempt_timeout(deadline: std::time::Instant, attempt: u32) -> Duration
         remaining
     } else {
         remaining / attempts_left
+    }
+}
+
+fn mutation_attempt_timeout(deadline: std::time::Instant, attempt: u32) -> Duration {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if attempt + 1 >= MAX_TABLET_RETRY_ATTEMPTS {
+        remaining
+    } else {
+        remaining * 3 / 4
     }
 }
 
