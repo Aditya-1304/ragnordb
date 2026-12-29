@@ -356,7 +356,7 @@ where
                 reservation.reserved_from.0, reservation.reserved_until.0, requested_until,
             )));
         }
-        if self.next_timestamp > previous_frontier.0 {
+        if reservation.reserved_from.0 - previous_frontier.0 > 1 {
             self.next_timestamp = self.next_timestamp.max(reservation.reserved_from.0);
         }
         self.reserved_until = reservation.reserved_until;
@@ -998,8 +998,6 @@ where
     pub fn observe_replicated_high_water(&self, timestamp: Timestamp) {
         self.last_allocated
             .fetch_max(timestamp.0, std::sync::atomic::Ordering::AcqRel);
-        self.reserved_until
-            .fetch_max(timestamp.0, std::sync::atomic::Ordering::AcqRel);
         if timestamp.0 == u64::MAX {
             self.next_timestamp
                 .store(0, std::sync::atomic::Ordering::Release);
@@ -1007,6 +1005,8 @@ where
             self.next_timestamp
                 .fetch_max(timestamp.0 + 1, std::sync::atomic::Ordering::AcqRel);
         }
+        self.reserved_until
+            .fetch_max(timestamp.0, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn last_allocated(&self) -> Timestamp {
@@ -1087,6 +1087,12 @@ where
                 "timestamp reservation provider returned invalid interval {}..={} for requested {}",
                 reservation.reserved_from.0, reservation.reserved_until.0, requested_until
             )));
+        }
+        if reservation.reserved_from.0 - current > 1 {
+            self.next_timestamp.fetch_max(
+                reservation.reserved_from.0,
+                std::sync::atomic::Ordering::AcqRel,
+            );
         }
         self.reserved_until.store(
             reservation.reserved_until.0,
