@@ -23,7 +23,10 @@ SECONDS_PER_CASE="${M6_SECONDS:-15}"
 WARMUP="${M6_WARMUP:-200}"
 TIMEOUT_MS="${M6_TIMEOUT_MS:-10000}"
 SEED="${M6_SEED:-42}"
-CLIENT_COUNTS="${M6_CLIENT_COUNTS:-1 2 8 16 32 64}"
+CLIENT_COUNTS="${M6_CLIENT_COUNTS:-1 2 8 16 32 64 128}"
+LARGE_ROWS="${M6_LARGE_ROWS:-200000}"
+LARGE_VALUE_BYTES="${M6_LARGE_VALUE_BYTES:-1024}"
+SETTLE_SECONDS="${M6_SETTLE_SECONDS:-10}"
 CRITERION_SAMPLE_SIZE="${M6_CRITERION_SAMPLE_SIZE:-10}"
 CRITERION_WARMUP_SECONDS="${M6_CRITERION_WARMUP_SECONDS:-1}"
 CRITERION_MEASUREMENT_SECONDS="${M6_CRITERION_MEASUREMENT_SECONDS:-2}"
@@ -42,6 +45,9 @@ done
 
 SOURCE_SHA="$(git rev-parse HEAD)"
 SOURCE_STATUS="$(git status --porcelain)"
+for dependency in ../wal ../Papers/raft ../bloom-bloom; do
+  SOURCE_STATUS+="$(git -C "$dependency" status --porcelain)"
+done
 if [ -n "$SOURCE_STATUS" ] && [ "${RAGNORDB_ALLOW_DIRTY_BENCH:-0}" != "1" ]; then
   printf 'refusing official benchmark from a dirty worktree\n' >&2
   git status --short >&2
@@ -68,6 +74,9 @@ if [ ! -x "$BENCH_BIN" ] || [ ! -x "$SERVER_BIN" ]; then
 fi
 
 printf '%s\n' "$SOURCE_SHA" > "$OUTPUT_DIR/git-commit.txt"
+for dependency in ../wal ../Papers/raft ../bloom-bloom; do
+  printf '%s %s\n' "$dependency" "$(git -C "$dependency" describe --always --dirty --abbrev=40)"
+done > "$OUTPUT_DIR/dependency-commits.txt"
 git branch --show-current > "$OUTPUT_DIR/git-branch.txt"
 git status --short > "$OUTPUT_DIR/git-status.txt"
 git diff --stat > "$OUTPUT_DIR/git-diff-stat.txt"
@@ -96,11 +105,22 @@ sha256sum "$BENCH_BIN" > "$OUTPUT_DIR/bench-binary.sha256"
   printf "timeout_ms=%s\n" "$TIMEOUT_MS"
   printf "seed=%s\n" "$SEED"
   printf "client_counts=%s\n" "$CLIENT_COUNTS"
+  printf "large_rows=%s\n" "$LARGE_ROWS"
+  printf "large_value_bytes=%s\n" "$LARGE_VALUE_BYTES"
   printf "criterion_sample_size=%s\n" "$CRITERION_SAMPLE_SIZE"
   printf "criterion_warmup_seconds=%s\n" "$CRITERION_WARMUP_SECONDS"
   printf "criterion_measurement_seconds=%s\n" "$CRITERION_MEASUREMENT_SECONDS"
 } > "$OUTPUT_DIR/parameters.txt"
 
+FAILED_CASES="$OUTPUT_DIR/failed-cases.txt"
+: > "$FAILED_CASES"
+
+settle_disk() {
+  sync
+  sleep "$SETTLE_SECONDS"
+}
+
+settle_disk
 echo "running Criterion milestone6"
 cargo bench -p ragnordb-bench --bench milestone6 -- \
   --noplot \
@@ -117,7 +137,8 @@ echo "running frozen Phase 5A regression gate"
 PHASE5A_CLIENT_COUNTS="${PHASE5A_CLIENT_COUNTS:-1 2 8 16 32 64 128 256}" \
 PHASE5A_SECONDS="${PHASE5A_SECONDS:-$SECONDS_PER_CASE}" \
 PHASE5A_WARMUP="${PHASE5A_WARMUP:-$WARMUP}" \
-scripts/bench/run-phase5a-baseline.sh "$OUTPUT_DIR/phase5a"
+scripts/bench/run-phase5a-baseline.sh "$OUTPUT_DIR/phase5a" || echo phase5a >> "$FAILED_CASES"
+settle_disk
 
 scripts/bench/make-cluster-configs.sh "$CLUSTER_DIR" 1000000 300000
 RAGNORDB_BIN="$SERVER_BIN" scripts/bench/start-cluster.sh "$CLUSTER_DIR"
@@ -143,6 +164,23 @@ wait_for_group_leader() {
   done
   printf "timed out waiting for Raft group %s leader\n" "$group_id" >&2
   return 1
+}
+
+wait_for_tables() {
+  local addr="$1" table attempt
+  shift
+  for table in "$@"; do
+    for attempt in $(seq 1 120); do
+      if "$BENCH_BIN" exec --addr "$addr" --timeout-ms 2000 \
+          --sql "SELECT id FROM $table WHERE id = 1" 2>/dev/null \
+          | jq -e '.ok == true' >/dev/null 2>&1; then
+        continue 2
+      fi
+      sleep 0.25
+    done
+    printf 'table %s did not become readable through %s\n' "$table" "$addr" >&2
+    return 1
+  done
 }
 
 save_statuses() {
@@ -208,6 +246,11 @@ run_case() {
   local leader
   leader="$(wait_for_group_leader 2)"
   local addr="127.0.0.1:$((7100 + leader))"
+  if ! wait_for_tables "$addr" ${tables//,/ }; then
+    echo "$label" >> "$FAILED_CASES"
+    return 0
+  fi
+  echo "running $label"
   "$BENCH_BIN" run \
     --addr "$addr" \
     --table "${tables%%,*}" \
@@ -227,8 +270,11 @@ run_case() {
     --seed "$SEED" \
     --histogram-out "$OUTPUT_DIR/$label.histogram.tsv" \
     > "$OUTPUT_DIR/$label.json" \
-    2> "$OUTPUT_DIR/$label.stderr"
-  jq -e ".valid_run == true" "$OUTPUT_DIR/$label.json" >/dev/null
+    2> "$OUTPUT_DIR/$label.stderr" || true
+  if ! jq -e ".valid_run == true" "$OUTPUT_DIR/$label.json" >/dev/null 2>&1; then
+    printf 'case failed: %s\n' "$label" >&2
+    echo "$label" >> "$FAILED_CASES"
+  fi
   save_statuses "$label"
 }
 
@@ -276,6 +322,28 @@ for distribution in disjoint moderate hotspot; do
     "$distribution"
 done
 
+"$BENCH_BIN" load \
+  --addr "127.0.0.1:$((7100 + $(wait_for_group_leader 2)))" \
+  --table bench_large \
+  --protocol v2 \
+  --client-id 9100 \
+  --session-epoch 1 \
+  --rows "$LARGE_ROWS" \
+  --batch-size "$LOAD_BATCH_SIZE" \
+  --value-bytes "$LARGE_VALUE_BYTES" \
+  --create-table \
+  > "$OUTPUT_DIR/load-bench-large.json" \
+  2> "$OUTPUT_DIR/load-bench-large.stderr" || echo load-bench-large >> "$FAILED_CASES"
+for workload in point-read single-shard-txn; do
+  ROWS="$LARGE_ROWS" VALUE_BYTES="$LARGE_VALUE_BYTES" run_case \
+    "large-${workload}-c32" \
+    bench_large \
+    "$workload" \
+    32 \
+    1 \
+    disjoint
+done
+
 # Crash/recovery evidence: stop the exact PID-file cluster while a transaction
 # workload is active, restart the same durable cluster, and retain both the
 # client result and post-restart status/metrics. This is deliberately a separate
@@ -312,6 +380,8 @@ RAGNORDB_BIN="$SERVER_BIN" scripts/bench/start-cluster.sh "$CLUSTER_DIR"
 wait_for_group_leader 2 >/dev/null
 save_statuses after-recovery
 recovery_leader="$(wait_for_group_leader 2)"
+wait_for_tables "127.0.0.1:$((7100 + recovery_leader))" bench_0 bench_1 bench_2 bench_3 \
+  || echo recovery-readiness >> "$FAILED_CASES"
 "$BENCH_BIN" run \
   --addr "127.0.0.1:$((7100 + recovery_leader))" \
   --table bench_0 \
@@ -329,6 +399,11 @@ recovery_leader="$(wait_for_group_leader 2)"
   --timeout-ms "$TIMEOUT_MS" \
   --seed "$SEED" \
   > "$crash_dir/recovery-probe.json" \
-  2> "$crash_dir/recovery-probe.stderr"
+  2> "$crash_dir/recovery-probe.stderr" || echo recovery-probe >> "$FAILED_CASES"
 save_statuses final
+if [ -s "$FAILED_CASES" ]; then
+  printf 'Milestone 6 baseline finished with failed cases:\n' >&2
+  cat "$FAILED_CASES" >&2
+  exit 1
+fi
 printf "Milestone 6 baseline completed in %s\n" "$OUTPUT_DIR"
