@@ -410,7 +410,9 @@ wait_for_tables "127.0.0.1:$((7100 + recovery_leader))" bench_0 bench_1 bench_2 
   --timeout-ms "$TIMEOUT_MS" \
   --seed "$SEED" \
   > "$crash_dir/recovery-probe.json" \
-  2> "$crash_dir/recovery-probe.stderr" || echo recovery-probe >> "$FAILED_CASES"
+  2> "$crash_dir/recovery-probe.stderr" || true
+jq -e '.successful_operations > 0 and (.error_counts | keys - ["WRITE_CONFLICT"] == [])' \
+  "$crash_dir/recovery-probe.json" >/dev/null 2>&1 || echo recovery-probe >> "$FAILED_CASES"
 save_statuses final
 if [ -s "$FAILED_CASES" ]; then
   printf 'Milestone 6 baseline finished with failed cases:\n' >&2

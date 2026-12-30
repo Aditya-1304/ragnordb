@@ -795,8 +795,10 @@ async fn run_worker(
         let mut operation_success = true;
         let mut failure_code = None;
         let mut transport_failed = false;
+        let mut committing = false;
 
         for sql in &statements {
+            committing = sql == "COMMIT";
             match execute_benchmark_request_with_metrics(
                 &mut client,
                 options.protocol,
@@ -849,7 +851,7 @@ async fn run_worker(
         if !transport_failed
             && !operation_success
             && statements.len() > 1
-            && failure_code.as_deref() != Some("WRITE_CONFLICT")
+            && !(committing && failure_code.as_deref() == Some("WRITE_CONFLICT"))
         {
             let _ = execute_benchmark_request(
                 &mut client,
