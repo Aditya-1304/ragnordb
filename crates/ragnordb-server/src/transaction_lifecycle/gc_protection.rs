@@ -252,15 +252,15 @@ impl GcProtectionTracker {
                     state.idle_since = None;
                     return Ok(None);
                 }
-                if now.saturating_duration_since(idle_since) >= idle_grace {
+                if now.saturating_duration_since(idle_since) >= idle_grace
+                    || !self.lease_healthy.load(Ordering::Acquire)
+                {
                     GcProtectionPublication::Release
                 } else {
                     let previous_deadline_ms = state
                         .published_deadline_ms
                         .expect("published floor must have a lease deadline");
-                    if !self.lease_healthy.load(Ordering::Acquire)
-                        || previous_deadline_ms <= renew_before_ms
-                    {
+                    if previous_deadline_ms <= renew_before_ms {
                         GcProtectionPublication::Renew {
                             deadline_ms: next_deadline_ms,
                         }

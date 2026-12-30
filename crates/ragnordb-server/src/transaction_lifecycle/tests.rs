@@ -1041,3 +1041,40 @@ fn a_panic_during_gc_publication_fences_readers_and_refuses_new_ones() {
     assert!(!tracker.lease_health().load(Ordering::Acquire));
     assert!(!tracker.release_local(TxnId(1)));
 }
+
+#[test]
+fn lost_idle_protection_is_released_so_the_next_transaction_can_register() {
+    let tracker = GcProtectionTracker::default();
+    let now_ms = unix_time_millis();
+    let register = |txn_id| {
+        tracker.register_with_publish(
+            txn_id,
+            Timestamp(10),
+            now_ms + 60_000,
+            now_ms,
+            now_ms + 30_000,
+            |_| Ok(()),
+        )
+    };
+    register(TxnId(1)).unwrap();
+    assert!(tracker.release(TxnId(1)));
+
+    let reconcile = |publish: fn(GcProtectionPublication) -> Result<()>| {
+        tracker.reconcile_with_publish(
+            Instant::now(),
+            Duration::from_secs(60),
+            now_ms + 120_000,
+            now_ms + 90_000,
+            publish,
+        )
+    };
+    assert!(reconcile(|_| Err(Error::InvalidArgument("not registered".to_string()))).is_err());
+    assert_eq!(
+        reconcile(|_| Ok(())).unwrap(),
+        Some(GcProtectionPublication::Release)
+    );
+    assert!(matches!(
+        register(TxnId(2)).unwrap(),
+        Some(GcProtectionPublication::Register { .. })
+    ));
+}

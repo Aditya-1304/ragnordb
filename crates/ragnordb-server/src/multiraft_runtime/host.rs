@@ -986,10 +986,12 @@ fn drain_metadata_results(
         pending_by_request.remove(&proposal.request_id);
 
         let result = if applied.request_id.as_ref() != Some(&proposal.request_id) {
-            Err(Error::CorruptData(format!(
-                "metadata apply result at index {} carried the wrong request identity",
-                applied.index,
-            )))
+            Err(Error::ProposalUnavailable {
+                reason: format!(
+                    "metadata proposal at index {} was replaced after a leadership change",
+                    applied.index,
+                ),
+            })
         } else {
             match applied.outcome {
                 MetadataApplyOutcome::Rejected(
