@@ -237,11 +237,8 @@ impl TabletLifecycleManager {
                 reason: format!("remove tombstoned tablet snapshots: {source}"),
             })?;
 
-        let bootstrap_store = FileBootstrapStore::open(self.config.data_dir.join("raft-bootstrap"))
-            .map_err(|source| Error::RecoveryFailed {
-                reason: source.to_string(),
-            })?;
-        bootstrap_store
+        self.bootstraps.remove(&identity.raft_group_id);
+        self.bootstrap_store
             .remove_durable_bootstrap(identity.raft_group_id)
             .map_err(|source| Error::RecoveryFailed {
                 reason: format!("remove tombstoned tablet bootstrap: {source}"),
@@ -253,16 +250,11 @@ impl TabletLifecycleManager {
         &self,
         identity: RaftReplicaIdentity,
     ) -> Result<Option<RaftGroupBootstrap>> {
-        let store = FileBootstrapStore::open(self.config.data_dir.join("raft-bootstrap")).map_err(
+        load_durable_group_bootstrap(&self.bootstrap_store, identity.raft_group_id).map_err(
             |source| Error::RecoveryFailed {
                 reason: source.to_string(),
             },
-        )?;
-        load_durable_group_bootstrap(&store, identity.raft_group_id).map_err(|source| {
-            Error::RecoveryFailed {
-                reason: source.to_string(),
-            }
-        })
+        )
     }
 
     fn ensure_tombstone_writer(

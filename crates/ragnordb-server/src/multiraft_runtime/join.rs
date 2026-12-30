@@ -189,9 +189,7 @@ impl TabletLifecycleManager {
                 return Ok(());
             }
             let recovery_failed = |reason: String| Error::RecoveryFailed { reason };
-            let store = FileBootstrapStore::open(self.config.data_dir.join("raft-bootstrap"))
-                .map_err(|source| recovery_failed(source.to_string()))?;
-            let bootstrapped = load_durable_group_bootstrap(&store, group_id)
+            let bootstrapped = load_durable_group_bootstrap(&self.bootstrap_store, group_id)
                 .map_err(|source| recovery_failed(source.to_string()))?
                 .is_some();
             if bootstrapped || self.recovered.replica(identity).is_some() {

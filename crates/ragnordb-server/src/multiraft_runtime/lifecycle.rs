@@ -34,6 +34,8 @@ pub(super) struct TabletLifecycleManager {
     join_retry_at: BTreeMap<RaftGroupId, Instant>,
     announce_retry_at: BTreeMap<(RaftGroupId, ReplicaId), Instant>,
     pub(super) cleaned_retirements: BTreeSet<RaftReplicaIdentity>,
+    pub(super) bootstrap_store: FileBootstrapStore,
+    pub(super) bootstraps: BTreeMap<RaftGroupId, RaftGroupBootstrap>,
     pub(super) drain_jobs: DrainJobRegistry,
     pub(super) metadata_control: Option<MetadataProposalClient>,
     pub(super) pending_drain_proposals: Arc<Mutex<BTreeSet<(RaftGroupId, ReplicaId, u8)>>>,
@@ -63,6 +65,10 @@ impl TabletLifecycleManager {
         })?;
         let drain_jobs =
             DrainJobRegistry::open(config.data_dir.join("node-drain-jobs.json"), cluster_id)?;
+        let bootstrap_store = FileBootstrapStore::open(config.data_dir.join("raft-bootstrap"))
+            .map_err(|source| Error::RecoveryFailed {
+                reason: source.to_string(),
+            })?;
         Ok(Self {
             config,
             wal,
@@ -84,6 +90,8 @@ impl TabletLifecycleManager {
             join_retry_at: BTreeMap::new(),
             announce_retry_at: BTreeMap::new(),
             cleaned_retirements: BTreeSet::new(),
+            bootstrap_store,
+            bootstraps: BTreeMap::new(),
             drain_jobs,
             metadata_control: None,
             pending_drain_proposals: Arc::new(Mutex::new(BTreeSet::new())),
@@ -299,18 +307,23 @@ impl TabletLifecycleManager {
                 &descriptor,
                 &placement,
             )?;
-            let bootstrap_store = FileBootstrapStore::open(
-                self.config.data_dir.join("raft-bootstrap"),
-            )
-            .map_err(|source| Error::RecoveryFailed {
-                reason: source.to_string(),
-            })?;
-            let bootstrap =
-                load_durable_group_bootstrap(&bootstrap_store, descriptor.raft_group_id).map_err(
-                    |source| Error::RecoveryFailed {
+            let bootstrap = match self.bootstraps.get(&descriptor.raft_group_id) {
+                Some(bootstrap) => Some(bootstrap.clone()),
+                None => {
+                    let loaded = load_durable_group_bootstrap(
+                        &self.bootstrap_store,
+                        descriptor.raft_group_id,
+                    )
+                    .map_err(|source| Error::RecoveryFailed {
                         reason: source.to_string(),
-                    },
-                )?;
+                    })?;
+                    if let Some(bootstrap) = &loaded {
+                        self.bootstraps
+                            .insert(descriptor.raft_group_id, bootstrap.clone());
+                    }
+                    loaded
+                }
+            };
 
             let desired_local = placement
                 .replicas
