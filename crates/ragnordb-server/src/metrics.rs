@@ -106,6 +106,10 @@ fn describe_metrics() {
         "Connections closed because an open transaction reached its maximum age"
     );
     metrics::describe_counter!(
+        "ragnordb_txn_gc_protection_evicted_total",
+        "Transactions fenced because their history protection lease expired"
+    );
+    metrics::describe_counter!(
         "ragnordb_txn_gc_protection_release_failures_total",
         "Transaction history protections left to expire after release failures"
     );

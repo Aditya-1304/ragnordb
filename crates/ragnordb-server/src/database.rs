@@ -140,6 +140,12 @@ impl DatabaseServices {
             .map(|runtime| runtime.gc_protection_lease_state())
     }
 
+    fn ensure_gc_protected(&self, txn_id: ragnordb_common::ids::TxnId) -> Result<()> {
+        self.transaction_runtime
+            .as_ref()
+            .map_or(Ok(()), |runtime| runtime.ensure_gc_protected(txn_id))
+    }
+
     fn begin_transaction(&self) -> Result<ragnordb_txn::Transaction> {
         self.with_transaction_manager(|manager| {
             self.observe_gc_safe_point(manager);
@@ -337,6 +343,9 @@ impl DatabaseServices {
         let read = matches!(plan, Plan::Select(_));
         if protected {
             session.set_tablet_request_gc_protection_health(self.gc_lease_state(), true);
+            if let Some(txn_id) = session.current_transaction_id() {
+                self.ensure_gc_protected(txn_id)?;
+            }
             session.remaining_tablet_request_timeout()?;
         }
         let result = statement(session, plan)?;
@@ -370,6 +379,7 @@ impl DatabaseServices {
             .as_ref()
             .map(|runtime| runtime.gc_protection_ownership(transaction.id()));
         session.set_tablet_request_gc_protection_health(self.gc_lease_state(), true);
+        self.ensure_gc_protected(transaction.id())?;
         session.remaining_tablet_request_timeout()?;
         let result = statement(session, &mut transaction)?;
         let _ = self.commit_transaction(transaction, session.request_context_mut())?;

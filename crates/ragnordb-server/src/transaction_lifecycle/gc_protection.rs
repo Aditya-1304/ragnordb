@@ -23,7 +23,7 @@ pub(super) struct GcProtectionTracker {
     pub(super) admission: Arc<RwLock<()>>,
     /// Shared with foreground request contexts so unsafe lease transitions
     /// fence work that is already in flight, not only later admissions.
-    pub(super) lease_healthy: Arc<AtomicBool>,
+    pub(super) lease_healthy: Arc<Mutex<Arc<AtomicBool>>>,
     /// Latest locally-known durable deadline for the process aggregate. Zero
     /// means there is no published aggregate lease.
     published_deadline_ms: Arc<AtomicU64>,
@@ -34,7 +34,7 @@ impl Default for GcProtectionTracker {
         Self {
             state: Arc::new(Mutex::new(GcProtectionTrackerState::default())),
             admission: Arc::new(RwLock::new(())),
-            lease_healthy: Arc::new(AtomicBool::new(true)),
+            lease_healthy: Arc::new(Mutex::new(Arc::new(AtomicBool::new(true)))),
             published_deadline_ms: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -59,7 +59,7 @@ impl GcProtectionTracker {
     /// Fence every protected reader and refuse further transitions.
     fn lock_state(&self) -> Result<MutexGuard<'_, GcProtectionTrackerState>> {
         self.state.lock().map_err(|_| {
-            self.lease_healthy.store(false, Ordering::Release);
+            self.lease_health().store(false, Ordering::Release);
             Error::RecoveryRequired {
                 reason: "a thread panicked while changing GC protection; restart to recover"
                     .to_string(),
@@ -94,6 +94,8 @@ impl GcProtectionTracker {
             return Ok(None);
         }
 
+        self.evict_expired(&mut state, now_ms);
+
         let previous_idle_since = state.idle_since;
         state.active.insert(txn_id, read_ts);
         state.idle_since = None;
@@ -104,21 +106,6 @@ impl GcProtectionTracker {
             .min()
             .copied()
             .expect("newly registered transaction must establish an active floor");
-
-        // A cached local floor is authoritative only while the matching
-        // replicated lease remains live. Fail closed before admitting a reader.
-        if state
-            .published_deadline_ms
-            .is_some_and(|previous_deadline_ms| previous_deadline_ms <= now_ms)
-        {
-            self.lease_healthy.store(false, Ordering::Release);
-            state.active.remove(&txn_id);
-            state.idle_since = previous_idle_since;
-            return Err(Error::ProposalUnavailable {
-                reason: "aggregate GC protection lease expired before transaction admission"
-                    .to_string(),
-            });
-        }
 
         let publication = match state.published_floor {
             None => GcProtectionPublication::Register { floor, deadline_ms },
@@ -131,7 +118,7 @@ impl GcProtectionTracker {
                         floor,
                         deadline_ms: deadline_ms.max(previous_deadline_ms),
                     }
-                } else if !self.lease_healthy.load(Ordering::Acquire)
+                } else if !self.lease_health().load(Ordering::Acquire)
                     || previous_deadline_ms <= renew_before_ms
                 {
                     GcProtectionPublication::Renew {
@@ -153,7 +140,7 @@ impl GcProtectionTracker {
                 GcProtectionPublication::Update { .. } | GcProtectionPublication::Renew { .. }
             ) && !state.active.is_empty()
             {
-                self.lease_healthy.store(false, Ordering::Release);
+                self.lease_health().store(false, Ordering::Release);
             }
             return Err(error);
         }
@@ -179,7 +166,7 @@ impl GcProtectionTracker {
                 ));
             }
         }
-        self.lease_healthy.store(true, Ordering::Release);
+        self.lease_health().store(true, Ordering::Release);
 
         Ok(Some(publication))
     }
@@ -231,7 +218,7 @@ impl GcProtectionTracker {
                 let previous_deadline_ms = state
                     .published_deadline_ms
                     .expect("published floor must have a lease deadline");
-                if floor > previous_floor || !self.lease_healthy.load(Ordering::Acquire) {
+                if floor > previous_floor || !self.lease_health().load(Ordering::Acquire) {
                     GcProtectionPublication::Update {
                         floor: floor.max(previous_floor),
                         deadline_ms: next_deadline_ms.max(previous_deadline_ms),
@@ -253,7 +240,7 @@ impl GcProtectionTracker {
                     return Ok(None);
                 }
                 if now.saturating_duration_since(idle_since) >= idle_grace
-                    || !self.lease_healthy.load(Ordering::Acquire)
+                    || !self.lease_health().load(Ordering::Acquire)
                 {
                     GcProtectionPublication::Release
                 } else {
@@ -272,7 +259,7 @@ impl GcProtectionTracker {
         };
 
         if let Err(error) = publish(publication) {
-            self.lease_healthy.store(false, Ordering::Release);
+            self.lease_health().store(false, Ordering::Release);
             return Err(error);
         }
 
@@ -300,12 +287,53 @@ impl GcProtectionTracker {
                 ));
             }
         }
-        self.lease_healthy.store(true, Ordering::Release);
+        self.lease_health().store(true, Ordering::Release);
         Ok(Some(publication))
     }
 
     pub(super) fn lease_health(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.lease_healthy)
+        Arc::clone(
+            &self
+                .lease_healthy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn evict_expired(&self, state: &mut GcProtectionTrackerState, now_ms: u64) {
+        if state
+            .published_deadline_ms
+            .is_none_or(|deadline_ms| deadline_ms > now_ms)
+        {
+            return;
+        }
+        metrics::counter_add(
+            "ragnordb_txn_gc_protection_evicted_total",
+            state.active.len() as u64,
+        );
+        let mut healthy = self
+            .lease_healthy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        healthy.store(false, Ordering::Release);
+        *healthy = Arc::new(AtomicBool::new(false));
+        *state = GcProtectionTrackerState::default();
+        self.published_deadline_ms.store(0, Ordering::Release);
+    }
+
+    pub(super) fn evict_if_expired(&self, now_ms: u64) -> Result<()> {
+        self.evict_expired(&mut *self.lock_state()?, now_ms);
+        Ok(())
+    }
+
+    pub(super) fn ensure_protected(&self, txn_id: TxnId) -> Result<()> {
+        if self.lock_state()?.active.contains_key(&txn_id) {
+            return Ok(());
+        }
+        Err(Error::WriteConflict(format!(
+            "transaction {} lost its history protection lease; roll back and retry",
+            txn_id.0
+        )))
     }
 
     pub(super) fn lease_deadline(&self) -> Arc<AtomicU64> {
@@ -325,13 +353,13 @@ impl GcProtectionTracker {
         }
 
         if let Err(error) = renew() {
-            self.lease_healthy.store(false, Ordering::Release);
+            self.lease_health().store(false, Ordering::Release);
             return Err(error);
         }
         state.published_deadline_ms = Some(deadline_ms);
         self.published_deadline_ms
             .store(deadline_ms, Ordering::Release);
-        self.lease_healthy.store(true, Ordering::Release);
+        self.lease_health().store(true, Ordering::Release);
         Ok(true)
     }
 

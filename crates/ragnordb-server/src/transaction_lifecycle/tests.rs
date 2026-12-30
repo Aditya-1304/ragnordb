@@ -452,19 +452,26 @@ fn near_expiry_cached_gc_floor_is_renewed_before_reader_admission() {
 }
 
 #[test]
-fn expired_cached_gc_floor_fails_closed_before_reader_admission() {
+fn expired_lease_fences_old_transactions_and_admits_new_ones() {
     let tracker = GcProtectionTracker::default();
-    tracker
-        .register_with_publish(TxnId(1), Timestamp(10), 1_000, 100, 500, |_| Ok(()))
+    assert!(tracker.register(TxnId(1), Timestamp(10), 1_000));
+    let old_health = tracker.lease_health();
+    let publication = tracker
+        .register_with_publish(TxnId(2), Timestamp(50), 3_000, 1_000, 2_000, |_| Ok(()))
         .unwrap();
-    assert!(tracker.release(TxnId(1)));
-
-    let error = tracker
-        .register_with_publish(TxnId(2), Timestamp(20), 2_000, 1_001, 1_500, |_| Ok(()))
-        .unwrap_err();
-
-    assert!(matches!(error, Error::ProposalUnavailable { .. }));
-    assert_eq!(tracker.active_count(), 0);
+    assert_eq!(
+        publication,
+        Some(GcProtectionPublication::Register {
+            floor: Timestamp(50),
+            deadline_ms: 3_000,
+        })
+    );
+    assert!(!old_health.load(Ordering::Acquire));
+    assert!(tracker.lease_health().load(Ordering::Acquire));
+    assert!(tracker.ensure_protected(TxnId(1)).is_err());
+    assert!(tracker.ensure_protected(TxnId(2)).is_ok());
+    tracker.release(TxnId(1));
+    assert_eq!(tracker.active_count(), 1);
 }
 
 /// Realistic bug caught: after a process restarts, a delayed renewal from
@@ -908,7 +915,7 @@ fn failed_aggregate_release_is_retried_before_new_admission() {
         ),
         Err(Error::ProposalUnavailable { .. })
     ));
-    assert!(!tracker.lease_healthy.load(Ordering::Acquire));
+    assert!(!tracker.lease_health().load(Ordering::Acquire));
 
     assert_eq!(
         tracker
@@ -922,7 +929,7 @@ fn failed_aggregate_release_is_retried_before_new_admission() {
             .unwrap(),
         Some(GcProtectionPublication::Release),
     );
-    assert!(tracker.lease_healthy.load(Ordering::Acquire));
+    assert!(tracker.lease_health().load(Ordering::Acquire));
 
     assert!(
         tracker

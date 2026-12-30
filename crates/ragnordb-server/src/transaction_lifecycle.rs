@@ -238,12 +238,20 @@ impl TransactionRuntime {
         };
         let outcome = match publication {
             GcProtectionPublication::Register { floor, deadline_ms } => {
-                match register(floor, deadline_ms)? {
-                    MetadataApplyOutcome::Rejected(
+                match register(floor, deadline_ms) {
+                    Ok(MetadataApplyOutcome::Rejected(
                         MetadataRejection::GcProtectionRegistrationConflict { .. }
                         | MetadataRejection::GcProtectionIdentityConflict { .. },
-                    ) => update(floor, deadline_ms)?,
-                    outcome => outcome,
+                    ))
+                    | Err(Error::ConstraintViolation(_)) => {
+                        self.metadata_control.release_gc_protection(
+                            self.owner_id,
+                            AGGREGATE_GC_PROTECTION_ID,
+                            timeout,
+                        )?;
+                        register(floor, deadline_ms)?
+                    }
+                    outcome => outcome?,
                 }
             }
             GcProtectionPublication::Update { floor, deadline_ms } => {
@@ -320,6 +328,10 @@ impl TransactionRuntime {
         Ok(())
     }
 
+    pub(crate) fn ensure_gc_protected(&self, txn_id: TxnId) -> Result<()> {
+        self.gc_protection_tracker.ensure_protected(txn_id)
+    }
+
     pub fn release_gc_protection(&self, txn_id: TxnId) -> Result<()> {
         let started = Instant::now();
         self.gc_protection_tracker.release_local(txn_id);
@@ -354,8 +366,11 @@ impl TransactionRuntime {
             |publication| {
                 self.publish_gc_protection(publication, now_ms, self.config.metadata_timeout)
             },
-        )?;
-        match publication {
+        );
+        if publication.is_err() {
+            tracker.evict_if_expired(conservative_now_ms)?;
+        }
+        match publication? {
             Some(GcProtectionPublication::Release) => {
                 metrics::counter_inc("ragnordb_txn_gc_protection_aggregate_release_total");
             }
