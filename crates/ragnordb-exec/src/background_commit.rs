@@ -13,11 +13,11 @@ pub(super) struct BackgroundCommit {
     pub(super) command: CommitCommand,
 }
 
-struct Slot;
+struct Slot(usize);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        OUTSTANDING_KEYS.fetch_sub(1, Ordering::AcqRel);
+        OUTSTANDING_KEYS.fetch_sub(self.0, Ordering::AcqRel);
     }
 }
 
@@ -60,7 +60,10 @@ fn queue() -> Option<&'static mpsc::Sender<(BackgroundCommit, Slot)>> {
 }
 
 pub(super) fn try_submit(commits: Vec<BackgroundCommit>) -> bool {
-    let keys = commits.len();
+    let keys = commits
+        .iter()
+        .map(|commit| commit.command.keys.len())
+        .sum::<usize>();
     let Some(queue) = queue() else { return false };
     if OUTSTANDING_KEYS
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -71,20 +74,32 @@ pub(super) fn try_submit(commits: Vec<BackgroundCommit>) -> bool {
         return false;
     }
     for commit in commits {
-        let _ = queue.send((commit, Slot));
+        let slot = Slot(commit.command.keys.len());
+        let _ = queue.send((commit, slot));
     }
     true
 }
 
 impl BackgroundCommit {
     fn run(self) -> Result<()> {
-        let row_key = decode_row_key(&self.command.keys[0])?;
         let mut context =
             TabletRequestContext::new(self.logical_command_id.client_request_id.client_id)?;
         context.set_timeout(TIMEOUT);
-        let route = self
-            .gateway
-            .lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
+        let mut routes = self.command.keys.iter().map(|key| {
+            let row_key = decode_row_key(key)?;
+            self.gateway
+                .lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)
+        });
+        let route = routes
+            .next()
+            .ok_or_else(|| Error::InvalidArgument("background commit has no keys".to_string()))??;
+        for other in routes {
+            if other?.tablet_id != route.tablet_id {
+                return Err(Error::TabletUnavailable {
+                    reason: "background commit keys moved to different tablets".to_string(),
+                });
+            }
+        }
         let request_id =
             request_id_for_logical_command(self.logical_command_id, route.raft_group_id)
                 .map_err(|error| Error::InvalidArgument(error.to_string()))?;

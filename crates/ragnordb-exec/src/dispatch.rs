@@ -164,18 +164,20 @@ impl GatewayTransactionDispatcher {
         )
     }
 
-    fn dispatch_participant_key(
+    fn dispatch_participants(
         &self,
-        plan: &ParticipantCommandPlan,
+        participants: &[&ParticipantCommandPlan],
         command: TabletCommand,
     ) -> std::result::Result<TabletCommandApplyOutcome, ParticipantDispatchError> {
-        let route = self.tablet_route_for_plan(plan)?;
-        self.dispatch_one(
-            &route,
-            plan.request_id.clone(),
-            plan.logical_command_id,
-            command,
-        )
+        let logical_command_id = batch_command_id(participants)?;
+        let mut route = None;
+        for participant in participants {
+            route = Some(self.tablet_route_for_plan(participant)?);
+        }
+        let route = route.expect("batch_command_id rejects empty batches");
+        let request_id = request_id_for_logical_command(logical_command_id, route.raft_group_id)
+            .map_err(rejected)?;
+        self.dispatch_one(&route, request_id, logical_command_id, command)
     }
 
     fn dispatch_rollback_batch(
@@ -196,17 +198,88 @@ impl GatewayTransactionDispatcher {
             .collect::<Vec<_>>();
         keys.sort_by_key(|(key, _)| key.as_slice() != plan.command.keys[0].as_slice());
 
-        keys.into_iter()
-            .map(|(key, participant)| {
+        command_batches(keys, |(key, _)| key.len())
+            .into_iter()
+            .map(|batch| {
+                let (keys, participants): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
                 let command = TabletCommand::Rollback(RollbackCommand {
                     txn_id: plan.command.txn_id,
                     start_timestamp: plan.command.start_timestamp,
-                    keys: vec![key.clone()],
+                    keys: keys.into_iter().cloned().collect(),
                 });
-                self.dispatch_participant_key(participant, command)
+                self.dispatch_participants(&participants, command)
             })
             .collect()
     }
+}
+
+const MAX_BATCH_KEYS: usize = 128;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+
+fn command_batches<T>(items: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let mut batches: Vec<Vec<T>> = Vec::new();
+    let mut bytes = 0;
+    for item in items {
+        let item_bytes = size(&item);
+        match batches.last_mut() {
+            Some(batch)
+                if batch.len() < MAX_BATCH_KEYS && bytes + item_bytes <= MAX_BATCH_BYTES =>
+            {
+                bytes += item_bytes;
+                batch.push(item);
+            }
+            _ => {
+                bytes = item_bytes;
+                batches.push(vec![item]);
+            }
+        }
+    }
+    batches
+}
+
+fn write_size(write: &WriteEntry) -> usize {
+    let row = write.row.as_ref().map_or(0, |row| {
+        row.values
+            .iter()
+            .map(|value| match value {
+                Value::Text(text) => text.len() + 16,
+                _ => 16,
+            })
+            .sum()
+    });
+    write.key.len() + row + 16
+}
+
+fn rejected(reason: &str) -> ParticipantDispatchError {
+    ParticipantDispatchError::Rejected {
+        reason: reason.to_string(),
+    }
+}
+
+fn batch_command_id(
+    participants: &[&ParticipantCommandPlan],
+) -> std::result::Result<LogicalCommandId, ParticipantDispatchError> {
+    let first = match participants {
+        [] => return Err(rejected("participant batch is empty")),
+        [participant] => return Ok(participant.logical_command_id),
+        [first, ..] => first,
+    };
+    let mut keys = participants
+        .iter()
+        .map(|participant| participant.command_id.logical_mutation_id().as_key())
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    let mut identity = vec![u8::MAX];
+    for key in keys {
+        identity.extend_from_slice(&(key.len() as u64).to_be_bytes());
+        identity.extend_from_slice(key);
+    }
+    participant_logical_command_id(
+        first.command_id.txn_id(),
+        first.command_id.phase(),
+        &identity,
+    )
+    .map_err(rejected)
 }
 
 fn dispatch_prewrite_batch(
@@ -227,23 +300,27 @@ fn dispatch_prewrite_batch(
         .collect::<Vec<_>>();
     writes.sort_by_key(|(write, _)| write.key.as_slice() != plan.command.primary_key.as_slice());
 
-    let mut outcomes = Vec::with_capacity(writes.len());
-    for (write, participant) in writes {
-        let is_primary = write.key == plan.command.primary_key;
+    let mut outcomes = Vec::new();
+    for batch in command_batches(writes, |(write, _)| write_size(write)) {
+        let (writes, participants): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let includes_primary = writes
+            .iter()
+            .any(|write| write.key == plan.command.primary_key);
         let command = TabletCommand::Prewrite(PrewriteCommand {
             txn_id: plan.command.txn_id,
             start_timestamp: plan.command.start_timestamp,
-            writes: vec![write.clone()],
+            writes: writes.into_iter().cloned().collect(),
             primary_key: plan.command.primary_key.clone(),
             ttl_ms: plan.command.ttl_ms,
-            pending_status: if is_primary {
+            pending_status: if includes_primary {
                 plan.command.pending_status.clone()
             } else {
                 None
             },
         });
-        let outcome = dispatcher.dispatch_participant_key(participant, command)?;
-        dispatcher.primary_prewrite_applied |= is_primary && plan.command.pending_status.is_some();
+        let outcome = dispatcher.dispatch_participants(&participants, command)?;
+        dispatcher.primary_prewrite_applied |=
+            includes_primary && plan.command.pending_status.is_some();
         dispatcher.read_floor = dispatcher.read_floor.max(outcome.read_floor);
         outcomes.push(outcome);
     }
@@ -290,13 +367,24 @@ impl CommitPhaseDispatcher for GatewayTransactionDispatcher {
         &mut self,
         plans: &[ragnordb_txn::CommitBatchPlan],
     ) -> Vec<std::result::Result<Self::SecondaryOutput, ParticipantDispatchError>> {
-        let keys = plans
-            .iter()
-            .flat_map(|plan| plan.command.keys.iter().zip(&plan.participant_plans))
-            .map(|(key, participant)| (key, participant.logical_command_id));
         if self.primary_commit_applied
             && let Some(plan) = plans.first()
-            && self.commit_in_background(&plan.command, keys)
+            && self.commit_in_background(
+                &plan.command,
+                plans
+                    .iter()
+                    .flat_map(|plan| {
+                        command_batches(
+                            plan.command
+                                .keys
+                                .iter()
+                                .zip(&plan.participant_plans)
+                                .collect(),
+                            |(key, _)| key.len(),
+                        )
+                    })
+                    .collect(),
+            )
         {
             return plans.iter().map(|_| Ok(Vec::new())).collect();
         }
@@ -357,27 +445,29 @@ impl GatewayTransactionDispatcher {
         results
     }
 
-    fn commit_in_background<'a>(
+    fn commit_in_background(
         &self,
         template: &CommitCommand,
-        keys: impl Iterator<Item = (&'a Vec<u8>, LogicalCommandId)>,
+        batches: Vec<Vec<(&Vec<u8>, &ParticipantCommandPlan)>>,
     ) -> bool {
-        background_commit::try_submit(
-            keys.map(
-                |(key, logical_command_id)| background_commit::BackgroundCommit {
+        let commits = batches
+            .into_iter()
+            .map(|batch| {
+                let (keys, participants): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+                Ok(background_commit::BackgroundCommit {
                     gateway: Arc::clone(&self.gateway),
-                    logical_command_id,
+                    logical_command_id: batch_command_id(&participants)?,
                     command: CommitCommand {
                         txn_id: template.txn_id,
                         start_timestamp: template.start_timestamp,
                         commit_timestamp: template.commit_timestamp,
-                        keys: vec![key.clone()],
+                        keys: keys.into_iter().cloned().collect(),
                         committed_status: None,
                     },
-                },
-            )
-            .collect(),
-        )
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, ParticipantDispatchError>>();
+        commits.is_ok_and(background_commit::try_submit)
     }
 
     fn dispatch_commit_batch(
@@ -402,37 +492,27 @@ impl GatewayTransactionDispatcher {
             keys.sort_by_key(|(key, _)| key.as_slice() != primary_key);
         }
 
-        let mut outcomes = Vec::with_capacity(keys.len());
-        for (index, (key, participant)) in keys.iter().copied().enumerate() {
-            let is_primary_key = primary_key.is_some_and(|primary| key.as_slice() == primary);
+        let mut outcomes = Vec::new();
+        let mut batches = command_batches(keys, |(key, _)| key.len()).into_iter();
+        while let Some(batch) = batches.next() {
+            let (keys, participants): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let includes_primary =
+                primary_key.is_some_and(|primary| keys.iter().any(|key| key.as_slice() == primary));
             let command = TabletCommand::Commit(CommitCommand {
                 txn_id: plan.command.txn_id,
                 start_timestamp: plan.command.start_timestamp,
                 commit_timestamp: plan.command.commit_timestamp,
-                keys: vec![key.clone()],
-                committed_status: is_primary_key.then(|| {
-                    committed_status
-                        .expect("primary key status is present")
-                        .clone()
-                }),
+                keys: keys.into_iter().cloned().collect(),
+                committed_status: committed_status.filter(|_| includes_primary).cloned(),
             });
-            let outcome = self.dispatch_participant_key(participant, command)?;
-            if is_primary_batch && is_primary_key {
+            outcomes.push(self.dispatch_participants(&participants, command)?);
+            if is_primary_batch && includes_primary {
                 self.primary_commit_applied = true;
-            }
-            outcomes.push(outcome);
-            let remaining = &keys[index + 1..];
-            if is_primary_batch
-                && is_primary_key
-                && !remaining.is_empty()
-                && self.commit_in_background(
-                    &plan.command,
-                    remaining
-                        .iter()
-                        .map(|(key, participant)| (*key, participant.logical_command_id)),
-                )
-            {
-                break;
+                if batches.len() > 0
+                    && self.commit_in_background(&plan.command, batches.as_slice().to_vec())
+                {
+                    break;
+                }
             }
         }
         Ok(outcomes)
@@ -795,5 +875,64 @@ pub(super) fn participant_dispatch_error_to_error(error: ParticipantDispatchErro
         }
         ParticipantDispatchError::WriteConflict { reason } => Error::WriteConflict(reason),
         ParticipantDispatchError::Rejected { reason } => Error::ConstraintViolation(reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_identity_names_the_exact_key_set() {
+        let keys = [1, 2, 3].map(|id| {
+            ragnordb_storage::key::encode_row_key(&RowKey {
+                table_id: TableId(1),
+                primary_key_bytes: ragnordb_storage::key::encode_primary_key(&[Value::Int(id)])
+                    .unwrap(),
+            })
+            .unwrap()
+        });
+        let mut transaction = Transaction::new(TxnId(7), Timestamp(7)).unwrap();
+        transaction
+            .buffer_batch(
+                keys.iter()
+                    .map(|key| (key.clone(), Mutation::Delete))
+                    .collect(),
+            )
+            .unwrap();
+        let mut coordinator = DistributedTransactionCoordinator::new(
+            transaction,
+            TabletRequestContext::new(1).unwrap().root_request_id(),
+            keys[0].clone(),
+        )
+        .unwrap();
+        let plans = keys
+            .iter()
+            .map(|key| {
+                coordinator
+                    .set_participant_route(
+                        key.clone(),
+                        ParticipantRoute {
+                            tablet_id: TabletId(1),
+                            tablet_epoch: 1,
+                            raft_group_id: RaftGroupId(2),
+                            leader_replica_id: ragnordb_common::ids::ReplicaId(1),
+                        },
+                    )
+                    .unwrap();
+                coordinator
+                    .participant_command_plan(ParticipantCommandPhase::Commit, key)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let id = |indexes: &[usize]| {
+            batch_command_id(&indexes.iter().map(|&at| &plans[at]).collect::<Vec<_>>()).unwrap()
+        };
+
+        assert_eq!(id(&[0]), plans[0].logical_command_id);
+        assert_eq!(id(&[0, 1, 2]), id(&[2, 0, 1]));
+        assert_ne!(id(&[0, 1, 2]), id(&[0, 1]));
+        assert_ne!(id(&[0, 1]), id(&[0]));
+        assert_eq!(id(&[0, 1]).transaction_id(), Some(TxnId(7)));
     }
 }
