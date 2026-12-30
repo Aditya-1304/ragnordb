@@ -9,6 +9,17 @@ if [ -e "$OUTPUT_DIR" ]; then
   exit 2
 fi
 
+if [ -z "${M6_SLEEP_INHIBITED:-}" ]; then
+  command -v systemd-inhibit >/dev/null 2>&1 || {
+    printf 'required command is missing: systemd-inhibit\n' >&2
+    exit 2
+  }
+  export M6_SLEEP_INHIBITED=1
+  exec systemd-inhibit --what=idle:sleep:handle-lid-switch --mode=block \
+    --who=ragnordb-bench --why="Milestone 6 benchmark" \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
