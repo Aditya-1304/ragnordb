@@ -1638,7 +1638,7 @@ fn scan_page_is_ordered_bounded_and_resume_after_is_exclusive() {
         first.rows.iter().map(|(key, _)| key).collect::<Vec<_>>(),
         vec![&keys[0], &keys[1]]
     );
-    assert!(first.has_more);
+    assert!(first.resume_after.is_some());
 
     let second = engine
         .scan_page(
@@ -1654,7 +1654,7 @@ fn scan_page_is_ordered_bounded_and_resume_after_is_exclusive() {
         second.rows.iter().map(|(key, _)| key).collect::<Vec<_>>(),
         vec![&keys[2], &keys[3]]
     );
-    assert!(!second.has_more);
+    assert!(second.resume_after.is_none());
 
     let byte_budget = keys[0].len() + rows[0].len();
     let byte_page = engine
@@ -1665,7 +1665,7 @@ fn scan_page_is_ordered_bounded_and_resume_after_is_exclusive() {
         byte_page.rows[0].0.len() + byte_page.rows[0].1.len(),
         byte_budget
     );
-    assert!(byte_page.has_more);
+    assert!(byte_page.resume_after.is_some());
 }
 
 #[test]

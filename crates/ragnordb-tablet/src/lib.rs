@@ -66,8 +66,8 @@ pub struct TabletScanPage {
     /// Rows visible at the transaction snapshot, ordered by canonical row key.
     pub rows: Vec<(RowKey, Row)>,
 
-    /// Whether another visible row remains after the final returned key.
-    pub has_more: bool,
+    /// Exclusive cursor for the next page, absent once the range is exhausted.
+    pub resume_after: Option<RowKey>,
 }
 
 /// Result of a point read that encountered a transaction intent.
@@ -590,7 +590,7 @@ impl<S: MvccStorage> Tablet<S> {
         {
             return Ok(TabletScanPage {
                 rows: Vec::new(),
-                has_more: false,
+                resume_after: None,
             });
         }
 
@@ -626,46 +626,42 @@ impl<S: MvccStorage> Tablet<S> {
         let mut storage_index = 0_usize;
         let mut rows = Vec::new();
         let mut encoded_bytes = 0_usize;
+        let mut last_key = None;
 
         loop {
-            if storage_index == storage_page.rows.len() && storage_page.has_more {
-                let last_key = storage_page
-                    .rows
-                    .last()
-                    .map(|(key, _)| key.clone())
-                    .ok_or_else(|| {
-                        Error::CorruptData(
-                            "MVCC scan page reported more rows without a continuation key"
-                                .to_string(),
-                        )
-                    })?;
-                storage_page = self.storage.scan_page(
-                    start.as_deref(),
-                    end.as_deref(),
-                    Some(&last_key),
-                    transaction.start_ts(),
-                    max_rows,
-                    usize::MAX,
-                )?;
-                storage_index = 0;
-                if storage_page.rows.is_empty() && storage_page.has_more {
-                    return Err(Error::CorruptData(
-                        "MVCC scan page made no progress while reporting more rows".to_string(),
-                    ));
-                }
-                continue;
-            }
-
             let pending_key = next_pending.map(|(key, _)| key.as_slice());
             let storage_key = storage_page
                 .rows
                 .get(storage_index)
                 .map(|(key, _)| key.as_slice());
-            if pending_key.is_none() && storage_key.is_none() {
-                return Ok(TabletScanPage {
-                    rows,
-                    has_more: false,
-                });
+            if storage_key.is_none() {
+                match (pending_key, storage_page.resume_after.as_deref()) {
+                    (None, None) => {
+                        return Ok(TabletScanPage {
+                            rows,
+                            resume_after: None,
+                        });
+                    }
+                    (pending_key, Some(cursor)) if pending_key.is_none_or(|key| key > cursor) => {
+                        if storage_page.rows.len() == max_rows && rows.len() < max_rows {
+                            storage_page = self.storage.scan_page(
+                                start.as_deref(),
+                                end.as_deref(),
+                                storage_page.resume_after.as_deref(),
+                                transaction.start_ts(),
+                                max_rows,
+                                usize::MAX,
+                            )?;
+                            storage_index = 0;
+                            continue;
+                        }
+                        return Ok(TabletScanPage {
+                            rows,
+                            resume_after: Some(decode_row_key(cursor)?),
+                        });
+                    }
+                    _ => {}
+                }
             }
 
             let take_pending = match (pending_key, storage_key) {
@@ -715,7 +711,10 @@ impl<S: MvccStorage> Tablet<S> {
 
             let row = match pending_mutation {
                 Some(Mutation::Put(row)) => row,
-                Some(Mutation::Delete) => continue,
+                Some(Mutation::Delete) => {
+                    last_key = Some(key);
+                    continue;
+                }
                 None => storage_row.expect("storage row is required without a pending mutation"),
             };
 
@@ -733,7 +732,7 @@ impl<S: MvccStorage> Tablet<S> {
                 }
                 return Ok(TabletScanPage {
                     rows,
-                    has_more: true,
+                    resume_after: last_key.as_deref().map(decode_row_key).transpose()?,
                 });
             }
 
@@ -742,6 +741,7 @@ impl<S: MvccStorage> Tablet<S> {
             let row = decode_row(&row)?;
             encoded_bytes = next_bytes;
             rows.push((row_key, row));
+            last_key = Some(key);
         }
     }
 
@@ -1379,7 +1379,7 @@ mod tests {
                 (third_key.clone(), row(3, "third"))
             ]
         );
-        assert!(first_page.has_more);
+        assert!(first_page.resume_after.is_some());
 
         let second_page = tablet
             .scan_page(
@@ -1392,7 +1392,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second_page.rows, vec![(fourth_key, row(4, "fourth"))]);
-        assert!(!second_page.has_more);
+        assert!(second_page.resume_after.is_none());
+    }
+
+    #[test]
+    fn scan_page_bounds_work_over_deleted_rows() {
+        let mut tablet = tablet();
+        let mut seed = transaction(1, 1);
+        for id in 1..=5_000 {
+            tablet.insert(&mut seed, &key(id), &row(id, "row")).unwrap();
+        }
+        tablet.commit(seed, Timestamp(2)).unwrap();
+        let mut delete = transaction(2, 3);
+        for id in 1..5_000 {
+            assert!(tablet.delete(&mut delete, &key(id)).unwrap());
+        }
+        tablet.commit(delete, Timestamp(4)).unwrap();
+
+        let mut reader = transaction(3, 5);
+        tablet
+            .insert(&mut reader, &key(6_000), &row(6_000, "pending"))
+            .unwrap();
+        let mut rows = Vec::new();
+        let mut cursor = None;
+        let mut empty_pages = 0;
+        loop {
+            let page = tablet
+                .scan_page(&reader, None, None, cursor.as_ref(), 2, usize::MAX)
+                .unwrap();
+            empty_pages += usize::from(page.rows.is_empty());
+            rows.extend(page.rows);
+            if page.resume_after.is_none() {
+                break;
+            }
+            assert!(page.resume_after > cursor);
+            cursor = page.resume_after;
+        }
+
+        assert!(empty_pages >= 4);
+        assert_eq!(
+            rows,
+            vec![
+                (key(5_000), row(5_000, "row")),
+                (key(6_000), row(6_000, "pending"))
+            ]
+        );
     }
 
     #[test]

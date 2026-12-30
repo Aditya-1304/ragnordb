@@ -126,12 +126,6 @@ impl LocalExecutor {
                     TABLET_SCAN_PAGE_BYTES as usize,
                 )?;
                 check_active()?;
-                if page.rows.is_empty() && page.has_more {
-                    return Err(Error::CorruptData(format!(
-                        "tablet {} returned a non-progressing scan page",
-                        tablet_id.0
-                    )));
-                }
                 for (key, row) in page.rows {
                     check_active()?;
                     if self.route_row_key(&key)? != tablet_id {
@@ -140,10 +134,10 @@ impl LocalExecutor {
                             tablet_id.0, table_id.0
                         )));
                     }
-                    resume_after = Some(key.clone());
                     emit(key, row)?;
                 }
-                if !page.has_more {
+                resume_after = page.resume_after;
+                if resume_after.is_none() {
                     break;
                 }
             }
@@ -192,15 +186,12 @@ impl LocalExecutor {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let next_resume_after = page
-            .has_more
-            .then(|| rows.last().map(|row| row.key.clone()))
-            .flatten();
+        let next_resume_after = page.resume_after.map(|key| key.primary_key_bytes);
         Ok(TabletScanBatch {
             rows,
             intents: Vec::new(),
+            exhausted: next_resume_after.is_none(),
             next_resume_after,
-            exhausted: !page.has_more,
         })
     }
 
@@ -342,14 +333,6 @@ impl LocalExecutor {
                 // committed rows cannot be skipped by advancing past a lock.
                 work.push_front(pending);
                 continue;
-            }
-            if batch.rows.is_empty() && !batch.exhausted {
-                return Err(scan_failure(
-                    pending.route.route.tablet_id,
-                    Error::CorruptData(
-                        "tablet returned a non-progressing distributed scan page".to_string(),
-                    ),
-                ));
             }
 
             for scan_row in batch.rows {
@@ -574,14 +557,6 @@ impl LocalExecutor {
                 }
                 work.push_front(pending);
                 continue;
-            }
-            if batch.rows.is_empty() && !batch.exhausted {
-                return Err(scan_failure(
-                    pending.route.route.tablet_id,
-                    Error::CorruptData(
-                        "tablet returned a non-progressing distributed scan page".to_string(),
-                    ),
-                ));
             }
             for scan_row in &batch.rows {
                 request_context.check_active()?;

@@ -1268,15 +1268,16 @@ where
                         request,
                         reply,
                         deadline,
-                    } => admit_scan_request(
-                        request,
-                        &tablet,
-                        serving_leader,
-                        ready_loop.raft().leader_id().map(|id| id.get()),
-                        &identity,
-                        reply,
-                        deadline,
-                    ),
+                    } => {
+                        let _ = reply.send(evaluate_scan_request(
+                            request,
+                            &tablet,
+                            serving_leader,
+                            ready_loop.raft().leader_id().map(|id| id.get()),
+                            &identity,
+                            deadline,
+                        ));
+                    }
                     HostRequest::OutcomeQuery {
                         request,
                         reply,

@@ -361,6 +361,9 @@ pub(super) fn scan_conflicting_intents<R: MvccReadGeneration + ?Sized>(
     }
 }
 
+const SCAN_KEYS_EXAMINED_PER_ROW: usize = 16;
+const MIN_SCAN_KEYS_EXAMINED: usize = 1024;
+
 pub(super) fn scan_page_from<R: MvccReadGeneration + ?Sized>(
     generation: &R,
     start: Option<&[u8]>,
@@ -378,7 +381,7 @@ pub(super) fn scan_page_from<R: MvccReadGeneration + ?Sized>(
         if end.is_some_and(|end| resume_after >= end) {
             return Ok(MvccScanPage {
                 rows: Vec::new(),
-                has_more: false,
+                resume_after: None,
             });
         }
     }
@@ -388,24 +391,38 @@ pub(super) fn scan_page_from<R: MvccReadGeneration + ?Sized>(
     let mut writes = MvccFamilyKeyCursor::new(MvccKeyFamily::Writes, resume_after);
     let mut locks = MvccFamilyKeyCursor::new(MvccKeyFamily::Locks, resume_after);
 
+    let max_examined = max_rows
+        .saturating_mul(SCAN_KEYS_EXAMINED_PER_ROW)
+        .max(MIN_SCAN_KEYS_EXAMINED);
+    let mut examined = 0_usize;
+    let mut last_key = None;
+
     loop {
+        if examined >= max_examined {
+            return Ok(MvccScanPage {
+                rows,
+                resume_after: last_key,
+            });
+        }
         let Some(key) = next_candidate_key(generation, &mut writes, &mut locks, start, end)? else {
             return Ok(MvccScanPage {
                 rows,
-                has_more: false,
+                resume_after: None,
             });
         };
 
         // Locks must participate even when they have no committed history;
         // otherwise a scan could pass a locked insertion.
         let Some(row) = read_visible_version(generation, &key, read_ts)? else {
+            examined += 1;
+            last_key = Some(key);
             continue;
         };
 
         if rows.len() >= max_rows {
             return Ok(MvccScanPage {
                 rows,
-                has_more: true,
+                resume_after: last_key,
             });
         }
 
@@ -423,11 +440,13 @@ pub(super) fn scan_page_from<R: MvccReadGeneration + ?Sized>(
             }
             return Ok(MvccScanPage {
                 rows,
-                has_more: true,
+                resume_after: last_key,
             });
         }
 
         encoded_bytes = next_bytes;
+        examined += 1;
+        last_key = Some(key.clone());
         rows.push((key, row));
     }
 }

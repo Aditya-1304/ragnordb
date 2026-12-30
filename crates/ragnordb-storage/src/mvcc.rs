@@ -169,8 +169,8 @@ pub struct MvccScanPage {
     /// Rows visible at the requested snapshot, ordered by encoded row key.
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
 
-    /// Whether another visible row remains after the final returned key.
-    pub has_more: bool,
+    /// Exclusive cursor for the next page, absent once the range is exhausted.
+    pub resume_after: Option<Vec<u8>>,
 }
 
 /// One bounded, ordered scan response over unresolved transaction intents.

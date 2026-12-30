@@ -788,10 +788,9 @@ impl TabletScanBatch {
             };
         }
         match (&self.rows.last(), &self.next_resume_after) {
-            (Some(last_row), Some(next_resume_after)) if last_row.key != *next_resume_after => {
-                Err("tablet scan resume cursor must equal the last row key")
+            (Some(last_row), Some(next_resume_after)) if last_row.key > *next_resume_after => {
+                Err("tablet scan resume cursor must not precede the last row key")
             }
-            (None, Some(_)) => Err("empty tablet scan batch cannot publish a resume cursor"),
             (Some(_), None) if !self.exhausted => {
                 Err("non-exhausted tablet scan batch must publish a resume cursor")
             }
@@ -884,6 +883,12 @@ impl TabletScanBatch {
                 .is_some_and(|end_key| next_resume_after >= end_key)
         {
             return Err("tablet scan resume cursor must be before end_key");
+        }
+        if self.next_resume_after.is_some()
+            && (self.next_resume_after <= request.resume_after
+                || self.next_resume_after < request.start_key)
+        {
+            return Err("tablet scan resume cursor must advance");
         }
         Ok(())
     }

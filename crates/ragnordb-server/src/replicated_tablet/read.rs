@@ -997,15 +997,12 @@ pub(super) fn evaluate_scan_request(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let next_resume_after = page
-                .has_more
-                .then(|| rows.last().map(|row| row.key.clone()))
-                .flatten();
+            let next_resume_after = page.resume_after.map(|key| key.primary_key_bytes);
             let batch = TabletScanBatch {
                 rows,
                 intents: Vec::new(),
+                exhausted: next_resume_after.is_none(),
                 next_resume_after,
-                exhausted: !page.has_more,
             };
             batch
                 .validate_for(&request)
@@ -1127,137 +1124,5 @@ pub(super) fn admit_point_inspection_request<S: MvccStorage>(
         identity,
         deadline,
     );
-    let _ = reply.send(result);
-}
-
-/// Execute a bounded range page after the same Ready-owner admission checks
-/// used by point reads. No scan request can bypass leader activation, target
-/// identity, tablet epoch, or the caller's fixed MVCC timestamp.
-pub(super) fn admit_scan_request(
-    request: TabletScanRequest,
-    tablet: &TabletCommandApplier<impl MvccStorage>,
-    serving_leader: bool,
-    leader_replica_id: Option<u64>,
-    identity: &TabletRuntimeIdentity,
-    reply: mpsc::SyncSender<Result<TabletScanBatch>>,
-    deadline: Instant,
-) {
-    if deadline <= Instant::now() {
-        let _ = reply.send(Err(Error::ProposalUnavailable {
-            reason: "tablet scan deadline elapsed before admission".to_string(),
-        }));
-        return;
-    }
-    if !serving_leader {
-        let _ = reply.send(Err(Error::NotLeader {
-            leader_id: leader_replica_id,
-        }));
-        return;
-    }
-    if let Err(error) = request.validate() {
-        let _ = reply.send(Err(Error::InvalidArgument(error.to_string())));
-        return;
-    }
-    if request.request_id.raft_group_id != identity.target.raft_group_id {
-        let _ = reply.send(Err(Error::InvalidArgument(
-            "tablet scan request targets a different Raft group".to_string(),
-        )));
-        return;
-    }
-    if request.tablet_id != identity.target.tablet_id {
-        let _ = reply.send(Err(Error::InvalidArgument(
-            "tablet scan request targets a different tablet".to_string(),
-        )));
-        return;
-    }
-    if request.tablet_epoch != identity.target.tablet_epoch {
-        let _ = reply.send(Err(Error::StaleTabletEpoch {
-            current_epoch: identity.target.tablet_epoch,
-            expected_epoch: request.tablet_epoch,
-        }));
-        return;
-    }
-
-    let transaction_id = TxnId((request.request_id.client_id as u64).max(1));
-    let transaction = match ragnordb_txn::Transaction::new(transaction_id, request.read_timestamp) {
-        Ok(transaction) => transaction,
-        Err(error) => {
-            let _ = reply.send(Err(error));
-            return;
-        }
-    };
-    let table_id = identity.target.table_id;
-    let start = request
-        .start_key
-        .as_ref()
-        .map(|primary_key_bytes| ragnordb_common::ids::RowKey {
-            table_id,
-            primary_key_bytes: primary_key_bytes.clone(),
-        });
-    let end = request
-        .end_key
-        .as_ref()
-        .map(|primary_key_bytes| ragnordb_common::ids::RowKey {
-            table_id,
-            primary_key_bytes: primary_key_bytes.clone(),
-        });
-    let resume_after =
-        request
-            .resume_after
-            .as_ref()
-            .map(|primary_key_bytes| ragnordb_common::ids::RowKey {
-                table_id,
-                primary_key_bytes: primary_key_bytes.clone(),
-            });
-
-    let intent_batch = scan_conflicting_intent_batch(
-        tablet.state_machine().tablet().storage(),
-        &request,
-        table_id,
-        start.as_ref(),
-        end.as_ref(),
-        resume_after.as_ref(),
-    );
-    let result = match intent_batch {
-        Ok(Some(batch)) => Ok(batch),
-        Err(error) => Err(error),
-        Ok(None) => tablet
-            .state_machine()
-            .tablet()
-            .scan_page(
-                &transaction,
-                start.as_ref(),
-                end.as_ref(),
-                resume_after.as_ref(),
-                request.max_rows as usize,
-                request.max_bytes as usize,
-            )
-            .and_then(|page| {
-                let rows = page
-                    .rows
-                    .into_iter()
-                    .map(|(key, row)| {
-                        Ok(TabletScanRow {
-                            key: key.primary_key_bytes,
-                            row: encode_row(&row)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let next_resume_after = page
-                    .has_more
-                    .then(|| rows.last().map(|row| row.key.clone()))
-                    .flatten();
-                let batch = TabletScanBatch {
-                    rows,
-                    intents: Vec::new(),
-                    next_resume_after,
-                    exhausted: !page.has_more,
-                };
-                batch
-                    .validate_for(&request)
-                    .map_err(|error| Error::CorruptData(error.to_string()))?;
-                Ok(batch)
-            }),
-    };
     let _ = reply.send(result);
 }
