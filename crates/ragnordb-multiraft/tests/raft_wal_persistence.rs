@@ -804,14 +804,97 @@ fn a_panic_during_an_append_fences_every_wal_writer() {
     let owner = NodeRaftWal::with_durability_gate(PanickingWal, gate.clone());
     let appender = owner.clone();
     assert!(
-        std::thread::spawn(move || appender.append_batch_and_sync(&[]))
+        std::thread::spawn(move || appender.append_batch_and_sync(&[], 0))
             .join()
             .is_err()
     );
     assert!(matches!(
-        owner.append_batch_and_sync(&[]),
+        owner.append_batch_and_sync(&[], 0),
         Err(BatchAppendFailure::NotStaged(_))
     ));
     assert!(owner.recovery_required());
     assert!(!gate.is_healthy());
+}
+
+#[derive(Clone)]
+struct SlowSharedWal {
+    wal: Arc<Mutex<FakeWal>>,
+}
+
+impl RaftWal for SlowSharedWal {
+    fn append_batch_and_sync(
+        &mut self,
+        records: &[(RecordType, &[u8])],
+    ) -> Result<BatchAppendResult, BatchAppendFailure> {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        self.wal.lock().unwrap().append_batch_and_sync(records)
+    }
+}
+
+fn append_from_eight_groups(wal: FakeWal) -> (Arc<Mutex<FakeWal>>, Vec<bool>, bool) {
+    let shared = Arc::new(Mutex::new(wal));
+    let node_wal = NodeRaftWal::new(SlowSharedWal {
+        wal: Arc::clone(&shared),
+    });
+    let writers = (1..=8u8)
+        .map(|group| {
+            let identity =
+                RaftReplicaIdentity::new(RaftGroupId(group.into()), ReplicaId(1)).unwrap();
+            (group, node_wal.group_writer_for(identity).unwrap())
+        })
+        .collect::<Vec<_>>();
+    let writers = writers
+        .into_iter()
+        .map(|(group, mut writer)| {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                (0..20u8).all(|round| {
+                    let (first, second) = ([group, round, 0], [group, round, 1]);
+                    let kind = RaftWalRecordType::LogEntry.as_wal_record_type();
+                    let Ok(result) =
+                        writer.append_batch_and_sync(&[(kind, &first), (kind, &second)])
+                    else {
+                        return false;
+                    };
+                    let wal = shared.lock().unwrap();
+                    let stored = result
+                        .record_extents
+                        .iter()
+                        .map(|extent| {
+                            wal.records
+                                .iter()
+                                .find(|record| record.lsn == extent.start_lsn)
+                                .unwrap()
+                                .payload
+                                .clone()
+                        })
+                        .collect::<Vec<_>>();
+                    stored == [first.to_vec(), second.to_vec()]
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    let succeeded = writers
+        .into_iter()
+        .map(|writer| writer.join().unwrap())
+        .collect();
+    (shared, succeeded, node_wal.recovery_required())
+}
+
+#[test]
+fn concurrent_groups_share_syncs_and_receive_their_own_extents() {
+    let (wal, succeeded, recovery_required) = append_from_eight_groups(FakeWal::healthy());
+    assert_eq!(succeeded, vec![true; 8]);
+    assert!(!recovery_required);
+    let wal = wal.lock().unwrap();
+    assert_eq!(wal.records.len(), 320);
+    assert!(wal.operations.len() < 100);
+}
+
+#[test]
+fn failed_shared_sync_fails_every_group_and_fences_the_node() {
+    let (wal, succeeded, recovery_required) = append_from_eight_groups(FakeWal::failing_sync());
+    assert_eq!(succeeded, vec![false; 8]);
+    assert!(recovery_required);
+    assert_eq!(wal.lock().unwrap().operations.len(), 1);
 }

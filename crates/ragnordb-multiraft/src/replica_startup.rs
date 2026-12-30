@@ -5,6 +5,8 @@
 //! shared-WAL recovery result, restore any referenced tablet snapshot, and
 //! replay only the committed suffix not represented by the snapshot
 
+use std::borrow::Cow;
+
 use raft::{
     core::{node::RaftNode, ready::Ready},
     storage::mem::MemStorage,
@@ -331,6 +333,19 @@ fn restore_local_state<'a>(
     Ok((tablet, frontier, Some((raft_pointer, snapshot))))
 }
 
+fn committed_through_tables(
+    recovered: &RecoveredRaftReplica,
+    applied: Option<AppliedRaftFrontier>,
+) -> Result<Cow<'_, RecoveredRaftReplica>, TabletReplicaStartupError> {
+    let applied = applied.map_or(0, |frontier| frontier.index);
+    recovered.committed_through(applied).ok_or_else(|| {
+        TabletReplicaStartupError::CommitNotReconstructed {
+            commit: recovered.hard_state().map_or(0, |state| state.commit),
+            applied,
+        }
+    })
+}
+
 /// reconstruct an existing tablet replica from durable bootstrap, snapshot, and
 /// shared WAL state without accepting static seed membership as authority
 #[allow(clippy::too_many_arguments)]
@@ -360,6 +375,8 @@ pub fn recover_tablet_replica<W: RaftWal>(
         local_replica_id,
         &memtable_budget,
     )?;
+    let recovered = committed_through_tables(recovered, applied_frontier)?;
+    let recovered = recovered.as_ref();
 
     let commit = recovered
         .hard_state()
@@ -489,6 +506,8 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
         local_replica_id,
         &memtable_budget,
     )?;
+    let recovered = committed_through_tables(recovered, applied_frontier)?;
+    let recovered = recovered.as_ref();
 
     let commit = recovered
         .hard_state()

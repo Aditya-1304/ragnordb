@@ -4,7 +4,10 @@
 //! and then routed by their complete `(raft_group_id, replica_id)` identity so
 //! reused log indexes from different replica lifetimes can never collide
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use raft::types::{ConfState, HardState};
 use wal::{
@@ -40,7 +43,7 @@ impl<F: SegmentFile> RaftWalRecoverySource for WalIterator<F> {
 }
 
 /// recovered durable state for exactly one Raft replica lifetime
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RecoveredRaftReplica {
     log_view: RaftReplicaLogView,
     conf_state: Option<ConfState>,
@@ -66,6 +69,24 @@ impl RecoveredRaftReplica {
             snapshot: None,
             snapshot_pointer_lsn: None,
         }
+    }
+
+    pub(crate) fn committed_through(&self, index: u64) -> Option<Cow<'_, Self>> {
+        let commit = self.hard_state.as_ref().map_or(0, |state| state.commit);
+        if index <= commit {
+            return Some(Cow::Borrowed(self));
+        }
+        for index in commit + 1..=index {
+            if let DurableRaftEntryPayload::Configuration(_) =
+                self.log_view.entry(index)?.record.payload
+            {
+                return None;
+            }
+        }
+        let mut replica = self.clone();
+        replica.hard_state.as_mut()?.commit = index;
+        replica.log_view.advance_commit(index).ok()?;
+        Some(Cow::Owned(replica))
     }
 
     /// return the immutable identity owning this recovered state

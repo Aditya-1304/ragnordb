@@ -30,7 +30,7 @@ use ragnordb_multiraft::{
 };
 use ragnordb_storage::{
     key::{encode_row_key, make_row_key},
-    lsm::{DEFAULT_NODE_MEMTABLE_BUDGET_BYTES, NodeMemtableBudget},
+    lsm::{DEFAULT_NODE_MEMTABLE_BUDGET_BYTES, NodeMemtableBudget, TableStore},
 };
 use ragnordb_tablet::{
     Tablet,
@@ -401,4 +401,85 @@ fn restart_restores_snapshot_then_replays_committed_suffix() {
     ));
 
     fs::remove_dir_all(snapshot_root).unwrap();
+}
+
+#[test]
+fn restart_accepts_flushed_tables_ahead_of_the_durable_commit() {
+    let requested = bootstrap();
+    let (identity, conf_state) = initial_recovery_configuration(&requested, REPLICA_ID).unwrap();
+    let wal = DurableTestWal::new();
+    let mut persistence = RaftWalStorage::new(wal.clone(), identity);
+    let root = unique_directory("tables-ahead");
+    let budget = || {
+        let budget = NodeMemtableBudget::new(DEFAULT_NODE_MEMTABLE_BUDGET_BYTES).unwrap();
+        budget
+            .attach_table_store(TableStore::open(root.join("tables")).unwrap())
+            .unwrap();
+        budget
+    };
+
+    let mut state_machine = TabletStateMachine::new_with_replica(
+        Tablet::new_with_memtable_budget(TABLET_ID, TABLE_ID, budget(), 2048).unwrap(),
+        TABLET_EPOCH,
+        RAFT_GROUP_ID,
+        REPLICA_ID,
+    )
+    .unwrap();
+    let mut entries = Vec::new();
+    for index in 1..=20 {
+        let bytes = command(41, index, index as i64, 10 * index + 1, 10 * index + 5).0;
+        state_machine
+            .apply_committed_at(TabletCommandEnvelope::decode(&bytes).unwrap(), index, 1)
+            .unwrap();
+        entries.push(LogEntry::normal_with_size(
+            index,
+            1,
+            bytes.clone(),
+            bytes.len(),
+        ));
+    }
+    persistence
+        .persist(RaftPersistenceBatch {
+            snapshot: None,
+            entries,
+            hard_state: Some(HardState {
+                current_term: 1,
+                voted_for: Some(CoreReplicaId::must(1)),
+                commit: 1,
+            }),
+        })
+        .unwrap();
+    let manifest = root.join(format!(
+        "tables/{}-{}/MANIFEST",
+        RAFT_GROUP_ID.0, REPLICA_ID.0
+    ));
+    for _ in 0..200 {
+        if manifest.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(state_machine);
+
+    let mut source = RecordSource(wal.records().into_iter());
+    let configurations = BTreeMap::from([(identity, conf_state)]);
+    let recovered = recover_raft_storage_with_configurations(&mut source, &configurations).unwrap();
+    let started = recover_tablet_replica(
+        requested,
+        REPLICA_ID,
+        wal.clone(),
+        wal.durable_end_lsn(),
+        recovered.replica(identity).unwrap(),
+        &FileTabletSnapshotStore::new(root.join("snapshots"), 1024 * 1024).unwrap(),
+        &target(),
+        5,
+        2,
+        budget(),
+    )
+    .unwrap();
+
+    let applied = started.ready_loop.applied_frontier().unwrap().index;
+    assert!(applied > 1);
+    assert_eq!(started.ready_loop.raft().commit_index(), applied);
+    fs::remove_dir_all(root).unwrap();
 }

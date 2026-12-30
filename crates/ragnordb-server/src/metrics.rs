@@ -102,6 +102,10 @@ fn describe_metrics() {
         "Live durable MVCC history protections at the latest safe-point sweep"
     );
     metrics::describe_counter!(
+        "ragnordb_txn_idle_expired_total",
+        "Connections closed because an open transaction reached its maximum age"
+    );
+    metrics::describe_counter!(
         "ragnordb_txn_gc_protection_release_failures_total",
         "Transaction history protections left to expire after release failures"
     );
@@ -284,6 +288,10 @@ fn describe_metrics() {
     metrics::describe_histogram!(
         "ragnordb_awal_sync_latency_seconds",
         "A-WAL append-and-sync latency, one observation per physical sync"
+    );
+    metrics::describe_histogram!(
+        "ragnordb_awal_lock_wait_seconds",
+        "Time one append waits for the node-wide A-WAL lock"
     );
     metrics::describe_histogram!(
         "ragnordb_awal_records_per_sync",

@@ -10,9 +10,10 @@ use raft::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use wal::{
     error::{BatchAppendFailure, WalError},
@@ -94,6 +95,13 @@ pub trait RaftWal {
         records: &[(RecordType, &[u8])],
     ) -> Result<BatchAppendResult, BatchAppendFailure>;
 
+    fn append_batch_unsynced(
+        &mut self,
+        records: &[(RecordType, &[u8])],
+    ) -> Result<BatchAppendResult, BatchAppendFailure> {
+        self.append_batch_and_sync(records)
+    }
+
     /// protect the WAL prefix needed by a snapshot or follower catch-up
     /// operation. Lightweight test WALs use the default no op guard
     fn acquire_retention_pin(
@@ -129,6 +137,13 @@ where
         WalHandle::append_batch_and_sync(self, records)
     }
 
+    fn append_batch_unsynced(
+        &mut self,
+        records: &[(RecordType, &[u8])],
+    ) -> Result<BatchAppendResult, BatchAppendFailure> {
+        WalHandle::append_batch_and_flush(self, records)
+    }
+
     fn acquire_retention_pin(
         &self,
         holder_name: &str,
@@ -155,12 +170,160 @@ where
 /// outcome permanently fences all handles until restart and shared recovery.
 pub struct NodeRaftWal<W> {
     state: Arc<Mutex<NodeRaftWalState<W>>>,
+    group_commit: Arc<GroupCommit>,
     tail: Arc<AtomicU64>,
+    recovery_required: Arc<AtomicBool>,
+    durability_gate: Option<DurabilityGate>,
+}
+
+type AppendOutcome = Result<BatchAppendResult, BatchAppendFailure>;
+
+struct QueuedAppend {
+    ticket: u64,
+    owner: RaftReplicaIdentity,
+    records: Vec<(RecordType, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct GroupCommitQueue {
+    next_ticket: u64,
+    syncing: bool,
+    waiting: Vec<QueuedAppend>,
+    finished: BTreeMap<u64, AppendOutcome>,
+}
+
+#[derive(Default)]
+struct GroupCommit {
+    queue: Mutex<GroupCommitQueue>,
+    turn_over: Condvar,
+}
+
+impl GroupCommit {
+    fn lock(&self) -> MutexGuard<'_, GroupCommitQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn append<W: RaftWal>(
+        &self,
+        state: &Mutex<NodeRaftWalState<W>>,
+        owner: RaftReplicaIdentity,
+        records: &[(RecordType, &[u8])],
+    ) -> AppendOutcome {
+        let mut queue = self.lock();
+        let ticket = queue.next_ticket;
+        queue.next_ticket += 1;
+        queue.waiting.push(QueuedAppend {
+            ticket,
+            owner,
+            records: records
+                .iter()
+                .map(|(record_type, payload)| (*record_type, payload.to_vec()))
+                .collect(),
+        });
+        while queue.syncing {
+            queue = self
+                .turn_over
+                .wait(queue)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(outcome) = queue.finished.remove(&ticket) {
+                return outcome;
+            }
+        }
+        queue.syncing = true;
+        let requests = std::mem::take(&mut queue.waiting);
+        drop(queue);
+
+        let _turn = GroupCommitTurn(self);
+        let finished = append_group(state, requests);
+        let mut queue = self.lock();
+        queue.finished.extend(finished);
+        queue
+            .finished
+            .remove(&ticket)
+            .unwrap_or_else(|| Err(broken_durability()))
+    }
+}
+
+struct GroupCommitTurn<'a>(&'a GroupCommit);
+
+impl Drop for GroupCommitTurn<'_> {
+    fn drop(&mut self) {
+        self.0.lock().syncing = false;
+        self.0.turn_over.notify_all();
+    }
+}
+
+fn broken_durability() -> BatchAppendFailure {
+    BatchAppendFailure::NotStaged(WalError::BrokenDurabilityContract)
+}
+
+fn append_group<W: RaftWal>(
+    state: &Mutex<NodeRaftWalState<W>>,
+    requests: Vec<QueuedAppend>,
+) -> Vec<(u64, AppendOutcome)> {
+    fn borrowed(request: &QueuedAppend) -> impl Iterator<Item = (RecordType, &[u8])> {
+        request
+            .records
+            .iter()
+            .map(|(record_type, payload)| (*record_type, payload.as_slice()))
+    }
+
+    let Ok(mut state) = lock_for_append(state) else {
+        return requests
+            .into_iter()
+            .map(|request| (request.ticket, Err(broken_durability())))
+            .collect();
+    };
+    let (requests, unregistered): (Vec<_>, Vec<_>) = requests
+        .into_iter()
+        .partition(|request| state.retention_floors.contains_key(&request.owner));
+    let mut finished = unregistered
+        .into_iter()
+        .map(|request| (request.ticket, Err(broken_durability())))
+        .collect::<Vec<_>>();
+
+    if requests.len() > 1 {
+        let records = requests.iter().flat_map(borrowed).collect::<Vec<_>>();
+        let (extents, synced) =
+            match append_batch_and_sync_locked(&mut state, &records, requests.len()) {
+                Ok(result) => (result.record_extents, true),
+                Err(BatchAppendFailure::OutcomeUnknown { result, .. }) => {
+                    (result.record_extents, false)
+                }
+                Err(BatchAppendFailure::NotStaged(_)) => (Vec::new(), false),
+            };
+        if synced || state.recovery_required.load(Ordering::Acquire) {
+            let mut extents = extents.into_iter();
+            for request in requests {
+                let own = extents.by_ref().take(request.records.len()).collect();
+                let outcome = match BatchAppendResult::from_extents(own) {
+                    Some(result) if synced => Ok(result),
+                    Some(result) => Err(BatchAppendFailure::OutcomeUnknown {
+                        result,
+                        source: WalError::BrokenDurabilityContract,
+                    }),
+                    None => Err(broken_durability()),
+                };
+                finished.push((request.ticket, outcome));
+            }
+            return finished;
+        }
+    }
+    for request in requests {
+        let records = borrowed(&request).collect::<Vec<_>>();
+        finished.push((
+            request.ticket,
+            append_batch_and_sync_locked(&mut state, &records, 1),
+        ));
+    }
+    finished
 }
 
 struct NodeRaftWalState<W> {
     wal: W,
-    recovery_required: bool,
+    recovery_required: Arc<AtomicBool>,
     durability_gate: Option<DurabilityGate>,
     database_retention_floor: Option<Lsn>,
     retention_floors: BTreeMap<RaftReplicaIdentity, Option<Lsn>>,
@@ -177,7 +340,7 @@ struct NodeRaftWalState<W> {
 /// prefix. Once the common DurabilityGate is fenced, every Raft writer must
 /// stop even if the uncertainty was first observed outside NodeRaftWal.
 fn refresh_recovery_fence<W>(state: &mut NodeRaftWalState<W>) -> bool {
-    if state.recovery_required {
+    if state.recovery_required.load(Ordering::Acquire) {
         return true;
     }
 
@@ -186,20 +349,25 @@ fn refresh_recovery_fence<W>(state: &mut NodeRaftWalState<W>) -> bool {
         .as_ref()
         .is_some_and(|gate| !gate.is_healthy())
     {
-        state.recovery_required = true;
+        state.recovery_required.store(true, Ordering::Release);
+        return true;
     }
 
-    state.recovery_required
+    false
 }
 
 impl<W> NodeRaftWal<W> {
     pub fn new(wal: W) -> Self {
         let tail = Arc::new(AtomicU64::new(0));
+        let recovery_required = Arc::new(AtomicBool::new(false));
         Self {
+            recovery_required: Arc::clone(&recovery_required),
+            durability_gate: None,
             tail: Arc::clone(&tail),
+            group_commit: Arc::default(),
             state: Arc::new(Mutex::new(NodeRaftWalState {
                 wal,
-                recovery_required: false,
+                recovery_required,
                 durability_gate: None,
                 database_retention_floor: None,
                 retention_floors: BTreeMap::new(),
@@ -213,7 +381,8 @@ impl<W> NodeRaftWal<W> {
     /// Construct the shared WAL owner with the database durability gate that
     /// must be fenced whenever a Raft append has an uncertain outcome.
     pub fn with_durability_gate(wal: W, durability_gate: DurabilityGate) -> Self {
-        let owner = Self::new(wal);
+        let mut owner = Self::new(wal);
+        owner.durability_gate = Some(durability_gate.clone());
         owner
             .state
             .lock()
@@ -273,6 +442,7 @@ impl<W> NodeRaftWal<W> {
         state.retention_floors.entry(identity).or_insert(None);
         Ok(NodeRaftWalHandle {
             state: Arc::clone(&self.state),
+            group_commit: Arc::clone(&self.group_commit),
             tail: Arc::clone(&self.tail),
             owner: Some(identity),
         })
@@ -313,6 +483,7 @@ impl<W> NodeRaftWal<W> {
         state.retention_floors.insert(identity, None);
         Ok(NodeRaftWalHandle {
             state: Arc::clone(&self.state),
+            group_commit: Arc::clone(&self.group_commit),
             tail: Arc::clone(&self.tail),
             owner: Some(identity),
         })
@@ -333,10 +504,12 @@ impl<W> NodeRaftWal<W> {
     }
 
     pub fn recovery_required(&self) -> bool {
-        self.state
-            .lock()
-            .map(|mut state| refresh_recovery_fence(&mut state))
-            .unwrap_or(true)
+        self.recovery_required.load(Ordering::Acquire)
+            || self.state.is_poisoned()
+            || self
+                .durability_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.is_healthy())
     }
 
     /// Append one already-ordered node-wide batch through the shared WAL.
@@ -349,13 +522,14 @@ impl<W> NodeRaftWal<W> {
     pub fn append_batch_and_sync(
         &self,
         records: &[(RecordType, &[u8])],
+        groups: usize,
     ) -> Result<BatchAppendResult, BatchAppendFailure>
     where
         W: RaftWal,
     {
         let mut state = lock_for_append(&self.state)?;
 
-        append_batch_and_sync_locked(&mut state, records)
+        append_batch_and_sync_locked(&mut state, records, groups)
     }
 
     /// Fence the shared persistence owner after a post-sync contract violation
@@ -373,13 +547,17 @@ impl<W> Clone for NodeRaftWal<W> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            group_commit: Arc::clone(&self.group_commit),
             tail: Arc::clone(&self.tail),
+            recovery_required: Arc::clone(&self.recovery_required),
+            durability_gate: self.durability_gate.clone(),
         }
     }
 }
 
 pub struct NodeRaftWalHandle<W> {
     state: Arc<Mutex<NodeRaftWalState<W>>>,
+    group_commit: Arc<GroupCommit>,
     tail: Arc<AtomicU64>,
     owner: Option<RaftReplicaIdentity>,
 }
@@ -388,6 +566,7 @@ impl<W> Clone for NodeRaftWalHandle<W> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            group_commit: Arc::clone(&self.group_commit),
             tail: Arc::clone(&self.tail),
             owner: self.owner,
         }
@@ -429,27 +608,39 @@ impl<W: RaftWal> NodeRaftWalHandle<W> {
     }
 }
 
+impl<W> NodeRaftWalHandle<W> {
+    fn lock_registered(&self) -> Result<MutexGuard<'_, NodeRaftWalState<W>>, BatchAppendFailure> {
+        let owner = self.owner.ok_or_else(broken_durability)?;
+        let state = lock_for_append(&self.state)?;
+        if !state.retention_floors.contains_key(&owner) {
+            return Err(broken_durability());
+        }
+        Ok(state)
+    }
+}
+
 impl<W: RaftWal> RaftWal for NodeRaftWalHandle<W> {
     fn append_batch_and_sync(
         &mut self,
         records: &[(RecordType, &[u8])],
     ) -> Result<BatchAppendResult, BatchAppendFailure> {
-        let owner = if let Some(owner) = self.owner {
-            owner
-        } else {
-            return Err(BatchAppendFailure::NotStaged(
-                WalError::BrokenDurabilityContract,
-            ));
-        };
-        let mut state = lock_for_append(&self.state)?;
+        let owner = self.owner.ok_or_else(broken_durability)?;
+        self.group_commit.append(&self.state, owner, records)
+    }
 
-        if !state.retention_floors.contains_key(&owner) {
+    fn append_batch_unsynced(
+        &mut self,
+        records: &[(RecordType, &[u8])],
+    ) -> Result<BatchAppendResult, BatchAppendFailure> {
+        let mut state = self.lock_registered()?;
+        if refresh_recovery_fence(&mut state) {
             return Err(BatchAppendFailure::NotStaged(
                 WalError::BrokenDurabilityContract,
             ));
         }
-
-        append_batch_and_sync_locked(&mut state, records)
+        let result = state.wal.append_batch_unsynced(records);
+        fence_uncertain_append(&mut state, &result);
+        result
     }
 
     fn acquire_retention_pin(
@@ -506,7 +697,7 @@ impl<W: RaftWal> RaftWal for NodeRaftWalHandle<W> {
 }
 
 fn fence_owner<W>(state: &mut NodeRaftWalState<W>, reason: impl Into<String>) {
-    state.recovery_required = true;
+    state.recovery_required.store(true, Ordering::Release);
     if let Some(gate) = &state.durability_gate {
         gate.require_recovery(DurabilityFailureKind::RecoveryRequired, reason.into());
     }
@@ -517,7 +708,10 @@ fn fence_owner<W>(state: &mut NodeRaftWalState<W>, reason: impl Into<String>) {
 fn lock_for_append<W>(
     state: &Mutex<NodeRaftWalState<W>>,
 ) -> Result<MutexGuard<'_, NodeRaftWalState<W>>, BatchAppendFailure> {
-    state.lock().map_err(|poisoned| {
+    let started = Instant::now();
+    let guard = state.lock();
+    metrics::histogram!("ragnordb_awal_lock_wait_seconds").record(started.elapsed().as_secs_f64());
+    guard.map_err(|poisoned| {
         fence_owner(
             &mut poisoned.into_inner(),
             "a thread panicked while appending to the shared A-WAL",
@@ -529,6 +723,7 @@ fn lock_for_append<W>(
 fn append_batch_and_sync_locked<W: RaftWal>(
     state: &mut NodeRaftWalState<W>,
     records: &[(RecordType, &[u8])],
+    groups: usize,
 ) -> Result<BatchAppendResult, BatchAppendFailure> {
     if refresh_recovery_fence(state) {
         return Err(BatchAppendFailure::NotStaged(
@@ -536,21 +731,40 @@ fn append_batch_and_sync_locked<W: RaftWal>(
         ));
     }
 
+    let started = Instant::now();
     let result = state.wal.append_batch_and_sync(records);
+    let elapsed = started.elapsed().as_secs_f64();
+    let bytes = records
+        .iter()
+        .map(|(_, payload)| payload.len())
+        .sum::<usize>();
+    metrics::counter!("ragnordb_awal_sync_calls_total").increment(1);
+    metrics::counter!("ragnordb_awal_sync_records_total").increment(records.len() as u64);
+    metrics::counter!("ragnordb_awal_sync_bytes_total").increment(bytes as u64);
+    metrics::counter!("ragnordb_awal_sync_groups_total").increment(groups as u64);
+    metrics::histogram!("ragnordb_awal_records_per_sync").record(records.len() as f64);
+    metrics::histogram!("ragnordb_awal_bytes_per_sync").record(bytes as f64);
+    metrics::histogram!("ragnordb_awal_groups_per_sync").record(groups as f64);
+    metrics::histogram!("ragnordb_awal_sync_latency_seconds").record(elapsed);
     if let Ok(result) = &result {
         state
             .tail
             .store(result.final_end_lsn.as_u64(), Ordering::Release);
     }
-    if matches!(result, Err(BatchAppendFailure::OutcomeUnknown { .. }))
-        || result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.wal_error().requires_recovery())
-    {
+    fence_uncertain_append(state, &result);
+    result
+}
+
+fn fence_uncertain_append<W>(
+    state: &mut NodeRaftWalState<W>,
+    result: &Result<BatchAppendResult, BatchAppendFailure>,
+) {
+    if result.as_ref().err().is_some_and(|error| {
+        matches!(error, BatchAppendFailure::OutcomeUnknown { .. })
+            || error.wal_error().requires_recovery()
+    }) {
         fence_owner(state, "shared A-WAL Raft persistence outcome is uncertain");
     }
-    result
 }
 
 fn prune_to_slowest_floor<W: RaftWal>(state: &mut NodeRaftWalState<W>) -> Result<usize, String> {
@@ -580,7 +794,7 @@ fn prune_to_slowest_floor<W: RaftWal>(state: &mut NodeRaftWalState<W>) -> Result
             // Physical pruning may have removed a safe prefix before reporting
             // failure. The current fail-stop model cannot prove the resulting
             // on-disk boundary, so every shared-WAL user must stop immediately.
-            state.recovery_required = true;
+            state.recovery_required.store(true, Ordering::Release);
             if let Some(gate) = &state.durability_gate {
                 gate.require_recovery(
                     DurabilityFailureKind::RecoveryRequired,
@@ -774,7 +988,27 @@ impl<W: RaftWal> RaftWalStorage<W> {
         }
 
         let prepared = self.prepare_batch(batch)?;
-        let result = self.append_prepared_batch(&prepared)?;
+        let result = self.append_prepared_batch(&prepared, true)?;
+        self.commit_prepared_batch(prepared, result)
+    }
+
+    pub(crate) fn persist_commit(
+        &mut self,
+        hard_state: HardState,
+    ) -> Result<RaftPersistedBatch, RaftPersistenceError> {
+        if self.recovery_required {
+            return Err(RaftPersistenceError::RecoveryRequired);
+        }
+        let only_commit_moved = self.hard_state.as_ref().is_some_and(|durable| {
+            durable.current_term == hard_state.current_term
+                && durable.voted_for == hard_state.voted_for
+        });
+        let prepared = self.prepare_batch(RaftPersistenceBatch {
+            snapshot: None,
+            entries: Vec::new(),
+            hard_state: Some(hard_state),
+        })?;
+        let result = self.append_prepared_batch(&prepared, !only_commit_moved)?;
         self.commit_prepared_batch(prepared, result)
     }
 
@@ -925,6 +1159,7 @@ impl<W: RaftWal> RaftWalStorage<W> {
     fn append_prepared_batch(
         &mut self,
         prepared: &PreparedBatch,
+        sync: bool,
     ) -> Result<BatchAppendResult, RaftPersistenceError> {
         if prepared.records.is_empty() {
             return Ok(BatchAppendResult {
@@ -939,7 +1174,12 @@ impl<W: RaftWal> RaftWalStorage<W> {
             .map(|record| (record.kind.as_wal_record_type(), record.payload.as_slice()))
             .collect();
 
-        match self.wal.append_batch_and_sync(&borrowed_records) {
+        let appended = if sync {
+            self.wal.append_batch_and_sync(&borrowed_records)
+        } else {
+            self.wal.append_batch_unsynced(&borrowed_records)
+        };
+        match appended {
             Ok(result) => Ok(result),
             Err(BatchAppendFailure::NotStaged(source)) => {
                 let recovery_required = source.requires_recovery();

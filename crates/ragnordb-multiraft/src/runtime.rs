@@ -1167,6 +1167,7 @@ where
         let ready_created_at = Instant::now();
         metrics::counter!("ragnordb_raft_ready_generations_total").increment(1);
         self.record_pipeline_ready_generation();
+        self.record_quorum_observed(ready.committed_entries.iter().map(|entry| entry.index));
 
         match (ready.snapshot.as_ref(), snapshot_pointer.as_ref()) {
             (Some(snapshot), Some(pointer)) => {
@@ -1181,14 +1182,25 @@ where
             (None, None) => {}
         }
 
-        let batch = RaftPersistenceBatch {
-            snapshot: snapshot_pointer,
-            entries: ready.entries_to_persist.clone(),
-            hard_state: ready.hard_state.clone(),
-        };
-
+        let changes_membership = ready
+            .committed_entries
+            .iter()
+            .any(|entry| matches!(entry.payload, EntryPayload::Configuration(_)));
         let persist_started_at = Instant::now();
-        let persistence_result = self.persistence.persist(batch);
+        let persistence_result = match &ready.hard_state {
+            Some(hard_state)
+                if snapshot_pointer.is_none()
+                    && ready.entries_to_persist.is_empty()
+                    && !changes_membership =>
+            {
+                self.persistence.persist_commit(hard_state.clone())
+            }
+            hard_state => self.persistence.persist(RaftPersistenceBatch {
+                snapshot: snapshot_pointer,
+                entries: ready.entries_to_persist.clone(),
+                hard_state: hard_state.clone(),
+            }),
+        };
         self.record_pipeline_wal_persist(
             ready_created_at,
             persist_started_at,
@@ -1709,7 +1721,13 @@ where
             .advance_applied(frontier.index)
             .map_err(ReadyLoopError::Advance)?;
         self.applied_frontier = Some(frontier);
-        self.proposal_timings = self.proposal_timings.split_off(&(frontier.index + 1));
+        let pending = self.proposal_timings.split_off(&(frontier.index + 1));
+        for timing in std::mem::replace(&mut self.proposal_timings, pending).into_values() {
+            if let Some(quorum_observed_at) = timing.quorum_observed_at {
+                metrics::histogram!("ragnordb_raft_quorum_to_apply_seconds")
+                    .record(quorum_observed_at.elapsed().as_secs_f64());
+            }
+        }
         Ok(())
     }
 

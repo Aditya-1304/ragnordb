@@ -364,10 +364,6 @@ fn append_prepared_batch<W: RaftWal>(
         // interpretation between preparation and the durable boundary.
         .map(|record| (record.record_type, record.payload.as_ref()))
         .collect();
-    let total_bytes = groups.iter().fold(0_usize, |total, pending| {
-        total.saturating_add(pending.batch.encoded_bytes())
-    });
-
     let mut outcome = if records.is_empty() {
         Ok(BatchAppendResult {
             record_extents: Vec::new(),
@@ -400,17 +396,8 @@ fn append_prepared_batch<W: RaftWal>(
                 );
             }
         }
-        metrics::counter!("ragnordb_awal_sync_calls_total").increment(1);
-        metrics::counter!("ragnordb_awal_sync_records_total").increment(total_records as u64);
-        metrics::counter!("ragnordb_awal_sync_bytes_total").increment(total_bytes as u64);
-        metrics::counter!("ragnordb_awal_sync_groups_total").increment(groups.len() as u64);
-        metrics::histogram!("ragnordb_awal_records_per_sync").record(total_records as f64);
-        metrics::histogram!("ragnordb_awal_bytes_per_sync").record(total_bytes as f64);
-        metrics::histogram!("ragnordb_awal_groups_per_sync").record(groups.len() as f64);
-        let result = node_wal.append_batch_and_sync(&records);
+        let result = node_wal.append_batch_and_sync(&records, groups.len());
         let sync_elapsed = sync_started_at.elapsed();
-        metrics::histogram!("ragnordb_awal_sync_latency_seconds")
-            .record(sync_elapsed.as_secs_f64());
         if crate::diagnostics::enabled() {
             for pending in groups {
                 if pending.record_count() == 0 {
