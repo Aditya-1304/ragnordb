@@ -290,6 +290,16 @@ impl CommitPhaseDispatcher for GatewayTransactionDispatcher {
         &mut self,
         plans: &[ragnordb_txn::CommitBatchPlan],
     ) -> Vec<std::result::Result<Self::SecondaryOutput, ParticipantDispatchError>> {
+        let keys = plans
+            .iter()
+            .flat_map(|plan| plan.command.keys.iter().zip(&plan.participant_plans))
+            .map(|(key, participant)| (key, participant.logical_command_id));
+        if self.primary_commit_applied
+            && let Some(plan) = plans.first()
+            && self.commit_in_background(&plan.command, keys)
+        {
+            return plans.iter().map(|_| Ok(Vec::new())).collect();
+        }
         self.fan_out(plans, |dispatcher, plan| {
             dispatcher.dispatch_secondary(plan)
         })
@@ -347,6 +357,29 @@ impl GatewayTransactionDispatcher {
         results
     }
 
+    fn commit_in_background<'a>(
+        &self,
+        template: &CommitCommand,
+        keys: impl Iterator<Item = (&'a Vec<u8>, LogicalCommandId)>,
+    ) -> bool {
+        background_commit::try_submit(
+            keys.map(
+                |(key, logical_command_id)| background_commit::BackgroundCommit {
+                    gateway: Arc::clone(&self.gateway),
+                    logical_command_id,
+                    command: CommitCommand {
+                        txn_id: template.txn_id,
+                        start_timestamp: template.start_timestamp,
+                        commit_timestamp: template.commit_timestamp,
+                        keys: vec![key.clone()],
+                        committed_status: None,
+                    },
+                },
+            )
+            .collect(),
+        )
+    }
+
     fn dispatch_commit_batch(
         &mut self,
         plan: &ragnordb_txn::CommitBatchPlan,
@@ -370,7 +403,7 @@ impl GatewayTransactionDispatcher {
         }
 
         let mut outcomes = Vec::with_capacity(keys.len());
-        for (key, participant) in keys {
+        for (index, (key, participant)) in keys.iter().copied().enumerate() {
             let is_primary_key = primary_key.is_some_and(|primary| key.as_slice() == primary);
             let command = TabletCommand::Commit(CommitCommand {
                 txn_id: plan.command.txn_id,
@@ -388,6 +421,19 @@ impl GatewayTransactionDispatcher {
                 self.primary_commit_applied = true;
             }
             outcomes.push(outcome);
+            let remaining = &keys[index + 1..];
+            if is_primary_batch
+                && is_primary_key
+                && !remaining.is_empty()
+                && self.commit_in_background(
+                    &plan.command,
+                    remaining
+                        .iter()
+                        .map(|(key, participant)| (*key, participant.logical_command_id)),
+                )
+            {
+                break;
+            }
         }
         Ok(outcomes)
     }
@@ -554,7 +600,7 @@ pub(super) fn wall_clock_millis() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn submit_with_outcome_recovery(
+pub(super) fn submit_with_outcome_recovery(
     gateway: &dyn TabletGateway,
     route: &TabletRoute,
     request_id: RequestId,
@@ -740,7 +786,7 @@ pub(super) const MAX_FOREGROUND_INTENT_RESOLUTIONS: usize = 3;
 
 pub(super) const MAX_FOREGROUND_SCAN_INTENT_RESOLUTIONS: usize = 256;
 
-fn participant_dispatch_error_to_error(error: ParticipantDispatchError) -> Error {
+pub(super) fn participant_dispatch_error_to_error(error: ParticipantDispatchError) -> Error {
     match error {
         ParticipantDispatchError::RouteRefreshRequired { reason }
         | ParticipantDispatchError::Unavailable { reason } => Error::TabletUnavailable { reason },

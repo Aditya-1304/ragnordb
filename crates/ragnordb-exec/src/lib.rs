@@ -23,6 +23,7 @@ mod result;
 mod session;
 
 mod access_path;
+mod background_commit;
 mod catalog_sync;
 mod dispatch;
 mod gateway;
