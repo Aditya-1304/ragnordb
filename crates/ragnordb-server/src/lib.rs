@@ -747,11 +747,33 @@ where
     }
 }
 
+async fn client_disconnected(reader: &mut tokio::net::tcp::OwnedReadHalf) {
+    if matches!(reader.peek(&mut [0]).await, Ok(1..)) {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn finish_unless_disconnected<T>(
+    mut work: tokio::task::JoinHandle<T>,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    cancelled: &AtomicBool,
+    read_only: bool,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    tokio::select! {
+        finished = &mut work => return finished,
+        _ = client_disconnected(reader), if read_only => {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+    work.await
+}
+
 /// Publishes queued result events in order and returns only rows whose complete
 /// frames were successfully written. Any failure cancels and drops the producer
 /// channel so no later page or terminal-success frame can be published.
 async fn write_streaming_events<W>(
     writer: &mut W,
+    disconnected: impl Future<Output = ()>,
     mut receiver: mpsc::Receiver<StreamingEvent>,
     shutdown: &CancellationToken,
     cancelled: Arc<AtomicBool>,
@@ -761,9 +783,14 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut rows_emitted = 0_u64;
+    tokio::pin!(disconnected);
 
     loop {
         let event = tokio::select! {
+            _ = &mut disconnected => {
+                cancelled.store(true, Ordering::Release);
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
             _ = shutdown.cancelled() => {
                 cancelled.store(true, Ordering::Release);
                 return Ok(rows_emitted);
@@ -814,6 +841,7 @@ async fn handle_streaming_request(
     database: SharedLocalDatabase,
     database_services: Option<SharedDatabaseServices>,
     session: &mut Session,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     shutdown: &CancellationToken,
     statement: String,
@@ -945,8 +973,15 @@ async fn handle_streaming_request(
         })
     };
 
-    let stream_write =
-        write_streaming_events(writer, receiver, shutdown, cancelled, statement_deadline).await;
+    let stream_write = write_streaming_events(
+        writer,
+        client_disconnected(reader),
+        receiver,
+        shutdown,
+        cancelled,
+        statement_deadline,
+    )
+    .await;
 
     // Always join the producer and restore its SQL session before returning a
     // transport error to the connection owner.
@@ -1030,8 +1065,18 @@ async fn handle_connection_with_policy(
     loop {
         request_memory.release();
         session.sql.release_statement_memory();
+        let transaction_expires_at = session.sql.transaction_expires_at();
         let request_frame = tokio::select! {
             _ = shutdown.cancelled() => break,
+            _ = async {
+                match transaction_expires_at {
+                    Some(expiry) => tokio::time::sleep_until(expiry.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                metrics::counter_inc("ragnordb_txn_idle_expired_total");
+                break;
+            }
             frame = read_client_frame(&mut reader, &request_memory) => match frame {
                 Ok(frame) => Ok(frame),
                 Err(error) => match error.downcast::<Error>() {
@@ -1118,6 +1163,7 @@ async fn handle_connection_with_policy(
                 database.clone(),
                 database_services.clone(),
                 &mut session,
+                &mut reader,
                 &mut writer,
                 &shutdown,
                 trimmed,
@@ -1193,19 +1239,24 @@ async fn handle_connection_with_policy(
                     drop(statement_permit);
                     let started = Instant::now();
                     let statement = trimmed.clone();
-                    let (returned_session, result) = tokio::task::spawn_blocking(move || {
-                        let result = match sql_session.remaining_tablet_request_timeout() {
-                            Ok(metadata_timeout) => services.execute_sql(
-                                &mut sql_session,
-                                &statement,
-                                metadata_request_id,
-                                metadata_logical_request_id,
-                                metadata_timeout,
-                            ),
-                            Err(error) => Err(error),
-                        };
-                        (sql_session, result)
-                    })
+                    let (returned_session, result) = finish_unless_disconnected(
+                        tokio::task::spawn_blocking(move || {
+                            let result = match sql_session.remaining_tablet_request_timeout() {
+                                Ok(metadata_timeout) => services.execute_sql(
+                                    &mut sql_session,
+                                    &statement,
+                                    metadata_request_id,
+                                    metadata_logical_request_id,
+                                    metadata_timeout,
+                                ),
+                                Err(error) => Err(error),
+                            };
+                            (sql_session, result)
+                        }),
+                        &mut reader,
+                        &statement_cancelled,
+                        is_latest_read(&trimmed),
+                    )
                     .await?;
                     let status = database.lock().await.status();
                     session.sql = returned_session;
@@ -1263,7 +1314,7 @@ async fn handle_connection_with_policy(
                     )?;
                     let started = Instant::now();
                     let statement = trimmed.clone();
-                    let (returned_session, result, status) =
+                    let (returned_session, result, status) = finish_unless_disconnected(
                         tokio::task::spawn_blocking(move || {
                             let mut database = database_guard;
                             let result = match sql_session.remaining_tablet_request_timeout() {
@@ -1279,8 +1330,12 @@ async fn handle_connection_with_policy(
                             };
                             let status = database.status();
                             (sql_session, result, status)
-                        })
-                        .await?;
+                        }),
+                        &mut reader,
+                        &statement_cancelled,
+                        is_latest_read(&trimmed),
+                    )
+                    .await?;
                     session.sql = returned_session;
                     metrics::histogram_record(
                         "ragnordb_statement_execution_seconds",
@@ -1795,6 +1850,7 @@ mod operational_tests {
 
         let result = write_streaming_events(
             &mut writer,
+            std::future::pending(),
             receiver,
             &shutdown,
             cancelled.clone(),
@@ -1832,6 +1888,7 @@ mod operational_tests {
 
         let result = write_streaming_events(
             &mut writer,
+            std::future::pending(),
             receiver,
             &shutdown,
             cancelled.clone(),
@@ -1875,6 +1932,7 @@ mod operational_tests {
 
         let result = write_streaming_events(
             &mut writer,
+            std::future::pending(),
             receiver,
             &shutdown,
             cancelled.clone(),
@@ -1888,5 +1946,83 @@ mod operational_tests {
         ));
         assert_eq!(writer.write_calls, 0);
         assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    async fn connected_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(client, listener.accept());
+        (client.unwrap(), accepted.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn disconnect_stops_a_stream_that_has_nothing_to_write() {
+        let (client, server) = connected_pair().await;
+        let (mut reader, mut writer) = server.into_split();
+        let (_producer, receiver) = mpsc::channel(2);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
+        drop(client);
+
+        let result = write_streaming_events(
+            &mut writer,
+            client_disconnected(&mut reader),
+            receiver,
+            &shutdown,
+            cancelled.clone(),
+            Instant::now() + Duration::from_secs(30),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), result).await;
+
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_reads_but_not_writes_or_pipelined_requests() {
+        for (read_only, pipelined, expected) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let (mut client, server) = connected_pair().await;
+            let (mut reader, _writer) = server.into_split();
+            if pipelined {
+                client.write_all(b"next").await.unwrap();
+            }
+            drop(client);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&cancelled);
+            let work = tokio::task::spawn_blocking(move || {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline && !observed.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                observed.load(Ordering::Acquire)
+            });
+            let stopped = finish_unless_disconnected(work, &mut reader, &cancelled, read_only)
+                .await
+                .unwrap();
+            assert_eq!(stopped, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_final_frame_ends_at_the_statement_deadline() {
+        let (mut writer, _unread) = tokio::io::duplex(8);
+        let result = write_streaming_frame_until(
+            &mut writer,
+            &StreamingResultFrame::ResultEnd { row_count: 1 },
+            Instant::now() + Duration::from_millis(100),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), result).await;
+
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
     }
 }

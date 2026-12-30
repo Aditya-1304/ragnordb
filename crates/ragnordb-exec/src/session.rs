@@ -144,6 +144,12 @@ impl SqlSession {
         self.current_transaction.is_some()
     }
 
+    pub fn transaction_expires_at(&self) -> Option<Instant> {
+        self.current_transaction
+            .as_ref()
+            .and_then(Transaction::expires_at)
+    }
+
     /// Return the active transaction identifier, if one is attached.
     pub fn current_transaction_id(&self) -> Option<TxnId> {
         self.current_transaction.as_ref().map(Transaction::id)

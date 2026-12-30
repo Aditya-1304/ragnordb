@@ -259,6 +259,13 @@ impl PrewriteBatchDispatcher for GatewayTransactionDispatcher {
     ) -> std::result::Result<Self::Output, ParticipantDispatchError> {
         dispatch_prewrite_batch(self, plan)
     }
+
+    fn dispatch_prewrite_parallel(
+        &mut self,
+        plans: &[ragnordb_txn::PrewriteBatchPlan],
+    ) -> Vec<std::result::Result<Self::Output, ParticipantDispatchError>> {
+        self.fan_out(plans, dispatch_prewrite_batch)
+    }
 }
 
 impl CommitPhaseDispatcher for GatewayTransactionDispatcher {
@@ -278,9 +285,68 @@ impl CommitPhaseDispatcher for GatewayTransactionDispatcher {
     ) -> std::result::Result<Self::SecondaryOutput, ParticipantDispatchError> {
         self.dispatch_commit_batch(plan, None, false)
     }
+
+    fn dispatch_secondary_parallel(
+        &mut self,
+        plans: &[ragnordb_txn::CommitBatchPlan],
+    ) -> Vec<std::result::Result<Self::SecondaryOutput, ParticipantDispatchError>> {
+        self.fan_out(plans, |dispatcher, plan| {
+            dispatcher.dispatch_secondary(plan)
+        })
+    }
 }
 
+const MAX_PARALLEL_PARTICIPANTS: usize = 16;
+
 impl GatewayTransactionDispatcher {
+    fn fan_out<P: Sync, T: Send>(
+        &mut self,
+        plans: &[P],
+        dispatch: impl Fn(&mut Self, &P) -> std::result::Result<T, ParticipantDispatchError> + Sync,
+    ) -> Vec<std::result::Result<T, ParticipantDispatchError>> {
+        if let [plan] = plans {
+            return vec![dispatch(self, plan)];
+        }
+        let mut results = Vec::with_capacity(plans.len());
+        for chunk in plans.chunks(MAX_PARALLEL_PARTICIPANTS) {
+            let mut workers = chunk
+                .iter()
+                .map(|_| {
+                    Self::new(
+                        Arc::clone(&self.gateway),
+                        &self.request_context,
+                        self.primary_prewrite_applied,
+                    )
+                })
+                .collect::<Vec<_>>();
+            std::thread::scope(|scope| {
+                let handles = workers
+                    .iter_mut()
+                    .zip(chunk)
+                    .map(|(worker, plan)| {
+                        let dispatch = &dispatch;
+                        scope.spawn(move || dispatch(worker, plan))
+                    })
+                    .collect::<Vec<_>>();
+                results.extend(handles.into_iter().map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(ParticipantDispatchError::OutcomeUnknown {
+                            reason: "participant dispatch thread panicked".to_string(),
+                        })
+                    })
+                }));
+            });
+            for worker in workers {
+                self.read_floor = self.read_floor.max(worker.read_floor);
+                self.owner_change_after_pending.fetch_or(
+                    worker.owner_change_after_pending.into_inner(),
+                    Ordering::AcqRel,
+                );
+            }
+        }
+        results
+    }
+
     fn dispatch_commit_batch(
         &mut self,
         plan: &ragnordb_txn::CommitBatchPlan,

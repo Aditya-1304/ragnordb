@@ -290,6 +290,20 @@ pub trait CommitPhaseDispatcher {
         &mut self,
         plan: &crate::commit::CommitBatchPlan,
     ) -> std::result::Result<Self::SecondaryOutput, ParticipantDispatchError>;
+
+    fn dispatch_secondary_parallel(
+        &mut self,
+        plans: &[crate::commit::CommitBatchPlan],
+    ) -> Vec<std::result::Result<Self::SecondaryOutput, ParticipantDispatchError>> {
+        let mut results = Vec::with_capacity(plans.len());
+        for plan in plans {
+            results.push(self.dispatch_secondary(plan));
+            if results.last().is_some_and(|result| result.is_err()) {
+                break;
+            }
+        }
+        results
+    }
 }
 
 /// Dispatch the rollback decision in participant-first order.
@@ -863,8 +877,15 @@ impl DistributedTransactionCoordinator {
             let mut secondary_outcomes = Vec::with_capacity(plan.secondary.len());
             let mut restart_secondary_phase = false;
 
-            for batch in plan.secondary.clone() {
-                match dispatcher.dispatch_secondary(&batch) {
+            let batches = plan.secondary.clone();
+            let results = dispatcher.dispatch_secondary_parallel(&batches);
+            if results.len() != batches.len() && results.iter().all(|result| result.is_ok()) {
+                return Err(Error::CorruptData(
+                    "commit dispatcher returned an incomplete secondary result set".to_string(),
+                ));
+            }
+            for (batch, result) in batches.into_iter().zip(results) {
+                match result {
                     Ok(outcome) => secondary_outcomes.push(outcome),
                     Err(ParticipantDispatchError::RouteRefreshRequired { reason }) => {
                         self.refresh_commit_batch_route(

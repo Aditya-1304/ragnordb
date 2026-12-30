@@ -390,6 +390,13 @@ impl Transaction {
         Ok(())
     }
 
+    pub fn expires_at(&self) -> Option<std::time::Instant> {
+        self.created_at
+            .checked_add(std::time::Duration::from_millis(
+                self.footprint_policy.max_age_ms,
+            ))
+    }
+
     pub fn validate_age(&self) -> Result<()> {
         self.validate_age_at(std::time::Instant::now())
     }
