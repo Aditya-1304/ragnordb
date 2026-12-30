@@ -1,0 +1,880 @@
+use super::*;
+
+const TABLET_SCAN_PAGE_ROWS: u32 = 1_024;
+
+pub(super) const MATERIALIZED_ROW_COPIES: usize = 3;
+
+const TABLET_SCAN_PAGE_BYTES: u32 = 256 * 1_024;
+
+const MAX_SCAN_TOPOLOGY_REFRESHES: u32 = 3;
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingScanFragment {
+    pub(super) route: TabletScanRoute,
+    pub(super) resume_after: Option<Vec<u8>>,
+    topology_refreshes: u32,
+}
+
+impl LocalExecutor {
+    pub(super) fn matching_rows(
+        &self,
+        transaction: &mut Transaction,
+        schema: &TableSchema,
+        filter: Option<&BoundExpr>,
+        request_context: Option<&mut TabletRequestContext>,
+    ) -> Result<Vec<KeyedRow>> {
+        let memory = request_context
+            .as_deref()
+            .map(|context| context.memory.clone());
+        let mut rows = Vec::new();
+        self.for_each_match(
+            transaction,
+            schema,
+            filter,
+            request_context,
+            &mut |matched: KeyedRow| {
+                ensure_result_row_limit(rows.len() + 1)?;
+                charge_row(memory.as_ref(), &matched.key, &matched.row)?;
+                rows.push(matched);
+                Ok(())
+            },
+        )?;
+        Ok(rows)
+    }
+
+    pub(super) fn for_each_match(
+        &self,
+        transaction: &mut Transaction,
+        schema: &TableSchema,
+        filter: Option<&BoundExpr>,
+        mut request_context: Option<&mut TabletRequestContext>,
+        visit: &mut dyn FnMut(KeyedRow) -> Result<()>,
+    ) -> Result<()> {
+        let mut emit = |key: RowKey, row: Row| -> Result<()> {
+            let row = KeyedRow { key, row };
+            validate_stored_keyed_row(schema, &row)?;
+            if let Some(filter) = filter
+                && !expression::evaluate_filter(filter, &row.row)?
+            {
+                return Ok(());
+            }
+            visit(row)
+        };
+
+        match choose_access_path(schema, filter)? {
+            AccessPath::Empty => Ok(()),
+            AccessPath::Point(key) => {
+                let Some(row) = self.point_row(transaction, &key, &mut request_context)? else {
+                    return Ok(());
+                };
+                if let Some(context) = request_context.as_deref() {
+                    context.check_active()?;
+                }
+                emit(key, row)
+            }
+            AccessPath::Scan(span) => {
+                transaction.record_read_span(transaction_read_span(schema.id, &span)?)?;
+                if self.is_local_compatibility_table(schema.id) {
+                    self.local_scan_each_row(
+                        transaction,
+                        schema.id,
+                        &span,
+                        request_context.as_deref(),
+                        &mut emit,
+                    )
+                } else {
+                    self.distributed_scan_each_row(
+                        transaction,
+                        schema.id,
+                        &span,
+                        request_context,
+                        &mut emit,
+                    )
+                }
+            }
+        }
+    }
+
+    fn local_scan_each_row(
+        &self,
+        transaction: &Transaction,
+        table_id: TableId,
+        span: &ScanSpan,
+        request_context: Option<&TabletRequestContext>,
+        emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
+    ) -> Result<()> {
+        let check_active = || request_context.map_or(Ok(()), TabletRequestContext::check_active);
+        let bound = |key: &Option<Vec<u8>>| {
+            key.clone().map(|primary_key_bytes| RowKey {
+                table_id,
+                primary_key_bytes,
+            })
+        };
+        let (start, end) = (bound(&span.start_key), bound(&span.end_key));
+        for tablet_id in self.router_for(table_id)?.route_scan() {
+            check_active()?;
+            let tablet = self.local_tablet_for_route(table_id, tablet_id)?;
+            let mut resume_after = None;
+            loop {
+                check_active()?;
+                let page = tablet.scan_page(
+                    transaction,
+                    start.as_ref(),
+                    end.as_ref(),
+                    resume_after.as_ref(),
+                    TABLET_SCAN_PAGE_ROWS as usize,
+                    TABLET_SCAN_PAGE_BYTES as usize,
+                )?;
+                check_active()?;
+                if page.rows.is_empty() && page.has_more {
+                    return Err(Error::CorruptData(format!(
+                        "tablet {} returned a non-progressing scan page",
+                        tablet_id.0
+                    )));
+                }
+                for (key, row) in page.rows {
+                    check_active()?;
+                    if self.route_row_key(&key)? != tablet_id {
+                        return Err(Error::CorruptData(format!(
+                            "tablet {} returned row key routed to another tablet for table {}",
+                            tablet_id.0, table_id.0
+                        )));
+                    }
+                    resume_after = Some(key.clone());
+                    emit(key, row)?;
+                }
+                if !page.has_more {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn local_scan_batch(
+        &self,
+        transaction: &Transaction,
+        table_id: TableId,
+        span: &ScanSpan,
+        resume_after: Option<&[u8]>,
+        max_rows: u32,
+        max_bytes: u32,
+    ) -> Result<TabletScanBatch> {
+        let tablet_id = TabletId(table_id.0);
+        let tablet = self.local_tablet_for_route(table_id, tablet_id)?;
+        let start = span.start_key.as_ref().map(|key| RowKey {
+            table_id,
+            primary_key_bytes: key.clone(),
+        });
+        let end = span.end_key.as_ref().map(|key| RowKey {
+            table_id,
+            primary_key_bytes: key.clone(),
+        });
+        let resume = resume_after.map(|key| RowKey {
+            table_id,
+            primary_key_bytes: key.to_vec(),
+        });
+        let page = tablet.scan_page(
+            transaction,
+            start.as_ref(),
+            end.as_ref(),
+            resume.as_ref(),
+            max_rows as usize,
+            max_bytes as usize,
+        )?;
+        let rows = page
+            .rows
+            .into_iter()
+            .map(|(key, row)| {
+                Ok(ragnordb_common::rpc_codec::TabletScanRow {
+                    key: key.primary_key_bytes,
+                    row: encode_row(&row)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let next_resume_after = page
+            .has_more
+            .then(|| rows.last().map(|row| row.key.clone()))
+            .flatten();
+        Ok(TabletScanBatch {
+            rows,
+            intents: Vec::new(),
+            next_resume_after,
+            exhausted: !page.has_more,
+        })
+    }
+
+    fn distributed_scan_rows(
+        &self,
+        transaction: &Transaction,
+        table_id: TableId,
+        logical_span: &ScanSpan,
+        context: &mut TabletRequestContext,
+    ) -> Result<Vec<(RowKey, Row)>> {
+        let gateway = self.tablet_gateway.clone().ok_or_else(|| {
+            Error::UnsupportedSql(format!(
+                "metadata table {} has no installed tablet gateway",
+                table_id.0
+            ))
+        })?;
+        context.check_active()?;
+        let initial_routes = gateway.lookup_scan_routes(table_id, logical_span)?;
+        context.check_active()?;
+        validate_scan_route_cover(logical_span, &initial_routes)?;
+        let identical_hash_spans = initial_routes.len() > 1
+            && initial_routes
+                .iter()
+                .all(|route| route.span == *logical_span);
+        let mut work = initial_routes
+            .into_iter()
+            .map(|route| PendingScanFragment {
+                route,
+                resume_after: None,
+                topology_refreshes: 0,
+            })
+            .collect::<VecDeque<_>>();
+        let mut progress = ScanProgress::new(transaction.start_ts(), logical_span.clone());
+        let mut committed_rows = BTreeMap::<Vec<u8>, Row>::new();
+        let mut resolved_intents = 0usize;
+
+        while let Some(mut pending) = work.pop_front() {
+            context.check_active()?;
+            let request_id = context.next_read_request_id(pending.route.route.raft_group_id)?;
+            let response =
+                if self.is_local_compatibility_route(table_id, pending.route.route.tablet_id) {
+                    self.local_scan_batch(
+                        transaction,
+                        table_id,
+                        &pending.route.span,
+                        pending.resume_after.as_deref(),
+                        TABLET_SCAN_PAGE_ROWS,
+                        TABLET_SCAN_PAGE_BYTES,
+                    )
+                } else {
+                    gateway.scan_page(
+                        &pending.route.route,
+                        request_id.clone(),
+                        &pending.route.span,
+                        pending.resume_after.as_deref(),
+                        progress.read_ts,
+                        TABLET_SCAN_PAGE_ROWS,
+                        TABLET_SCAN_PAGE_BYTES,
+                        context.remaining_timeout()?,
+                    )
+                };
+
+            let batch = match response {
+                Ok(batch) => batch,
+                Err(Error::StaleTabletEpoch { .. })
+                    if pending.topology_refreshes < MAX_SCAN_TOPOLOGY_REFRESHES =>
+                {
+                    context.check_active()?;
+                    let refreshed = gateway
+                        .lookup_scan_routes(table_id, &pending.route.span)
+                        .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
+                    context.check_active()?;
+                    validate_scan_route_cover(&pending.route.span, &refreshed)
+                        .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
+                    let refreshed = resume_scan_routes(
+                        refreshed,
+                        pending.resume_after.as_deref(),
+                        pending.topology_refreshes + 1,
+                    );
+                    for route in refreshed.into_iter().rev() {
+                        work.push_front(route);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    return Err(scan_failure(pending.route.route.tablet_id, error));
+                }
+            };
+
+            context.check_active()?;
+            let validation_request = ragnordb_common::rpc_codec::TabletScanRequest {
+                request_id,
+                tablet_id: pending.route.route.tablet_id,
+                tablet_epoch: pending.route.route.tablet_epoch,
+                start_key: pending.route.span.start_key.clone(),
+                end_key: pending.route.span.end_key.clone(),
+                resume_after: pending.resume_after.clone(),
+                read_timestamp: progress.read_ts,
+                max_rows: TABLET_SCAN_PAGE_ROWS,
+                max_bytes: TABLET_SCAN_PAGE_BYTES,
+                intent_only: false,
+                rpc_attempt_id: None,
+                deadline_remaining_ms: None,
+            };
+            batch.validate_for(&validation_request).map_err(|error| {
+                scan_failure(
+                    pending.route.route.tablet_id,
+                    Error::CorruptData(error.to_string()),
+                )
+            })?;
+            if !batch.intents.is_empty() {
+                resolved_intents = resolved_intents.saturating_add(batch.intents.len());
+                if resolved_intents > MAX_FOREGROUND_SCAN_INTENT_RESOLUTIONS {
+                    return Err(scan_failure(
+                        pending.route.route.tablet_id,
+                        Error::TabletUnavailable {
+                            reason: "foreground scan exceeded its bounded intent-resolution budget"
+                                .to_string(),
+                        },
+                    ));
+                }
+                for intent in &batch.intents {
+                    let row_key = RowKey {
+                        table_id,
+                        primary_key_bytes: intent.key.clone(),
+                    };
+                    let encoded_key = ragnordb_storage::key::encode_row_key(&row_key)?;
+                    resolve_foreground_intent(
+                        gateway.as_ref(),
+                        &row_key,
+                        &encoded_key,
+                        &intent.lock,
+                        context,
+                    )
+                    .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
+                }
+                // Intent-only responses deliberately carry no cursor. Re-read
+                // the same fragment after replicated resolution so newly
+                // committed rows cannot be skipped by advancing past a lock.
+                work.push_front(pending);
+                continue;
+            }
+            if batch.rows.is_empty() && !batch.exhausted {
+                return Err(scan_failure(
+                    pending.route.route.tablet_id,
+                    Error::CorruptData(
+                        "tablet returned a non-progressing distributed scan page".to_string(),
+                    ),
+                ));
+            }
+
+            for scan_row in batch.rows {
+                let row_key = RowKey {
+                    table_id,
+                    primary_key_bytes: scan_row.key,
+                };
+                let encoded_key = ragnordb_storage::key::encode_row_key(&row_key)?;
+                let row = decode_row(&scan_row.row)?;
+                charge_row(Some(&context.memory), &row_key, &row)?;
+                if committed_rows.insert(encoded_key, row).is_some() {
+                    return Err(scan_failure(
+                        pending.route.route.tablet_id,
+                        Error::CorruptData(
+                            "distributed scan returned the same logical row more than once"
+                                .to_string(),
+                        ),
+                    ));
+                }
+            }
+
+            if batch.exhausted && !identical_hash_spans {
+                progress.mark_completed(pending.route.span)?;
+            } else {
+                if !batch.exhausted {
+                    pending.resume_after = batch.next_resume_after;
+                    work.push_front(pending);
+                }
+            }
+        }
+
+        if identical_hash_spans {
+            progress.mark_completed(logical_span.clone())?;
+        }
+
+        if !progress.remaining.is_empty() {
+            return Err(Error::CorruptData(
+                "distributed scan exhausted its route work with logical spans remaining"
+                    .to_string(),
+            ));
+        }
+
+        // Remote tablet reads contain committed state only. Overlay the
+        // transaction's deterministic write set after every required span has
+        // succeeded so V1 still publishes an all-or-nothing result while
+        // preserving read-your-writes for inserts, updates, and deletes.
+        for (encoded_key, mutation) in transaction.write_set() {
+            let row_key = decode_row_key(encoded_key)?;
+            if row_key.table_id != table_id
+                || !span_contains(logical_span, &row_key.primary_key_bytes)
+            {
+                continue;
+            }
+            match mutation {
+                Mutation::Put(encoded_row) => {
+                    committed_rows.insert(encoded_key.clone(), decode_row(encoded_row)?);
+                }
+                Mutation::Delete => {
+                    committed_rows.remove(encoded_key);
+                }
+            }
+        }
+
+        committed_rows
+            .into_iter()
+            .map(|(encoded_key, row)| decode_row_key(&encoded_key).map(|key| (key, row)))
+            .collect()
+    }
+
+    fn distributed_scan_each_row(
+        &self,
+        transaction: &Transaction,
+        table_id: TableId,
+        logical_span: &ScanSpan,
+        request_context: Option<&mut TabletRequestContext>,
+        emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
+    ) -> Result<()> {
+        let gateway = self.tablet_gateway.clone().ok_or_else(|| {
+            Error::UnsupportedSql(format!(
+                "metadata table {} has no installed tablet gateway",
+                table_id.0
+            ))
+        })?;
+        let request_context = request_context.ok_or_else(|| {
+            Error::InvalidArgument("distributed scans require a tablet request context".to_string())
+        })?;
+        request_context.check_active()?;
+        let initial_routes = gateway.lookup_scan_routes(table_id, logical_span)?;
+        request_context.check_active()?;
+        validate_scan_route_cover(logical_span, &initial_routes)?;
+        if initial_routes.len() > 1
+            && initial_routes
+                .iter()
+                .all(|route| route.span == *logical_span)
+        {
+            for (key, row) in
+                self.distributed_scan_rows(transaction, table_id, logical_span, request_context)?
+            {
+                request_context.check_active()?;
+                emit(key, row)?;
+            }
+            return Ok(());
+        }
+        let mut overlay = Vec::new();
+        for (encoded_key, mutation) in transaction.write_set() {
+            let key = decode_row_key(encoded_key)?;
+            if key.table_id == table_id && span_contains(logical_span, &key.primary_key_bytes) {
+                overlay.push((key, mutation));
+            }
+        }
+        let mut overlay = overlay.into_iter().peekable();
+        let mut work = initial_routes
+            .into_iter()
+            .map(|route| PendingScanFragment {
+                route,
+                resume_after: None,
+                topology_refreshes: 0,
+            })
+            .collect::<VecDeque<_>>();
+        let mut progress = ScanProgress::new(transaction.start_ts(), logical_span.clone());
+        let mut last_key = None::<Vec<u8>>;
+        let mut resolved_intents = 0usize;
+
+        while let Some(mut pending) = work.pop_front() {
+            request_context.check_active()?;
+            let request_id =
+                request_context.next_read_request_id(pending.route.route.raft_group_id)?;
+            let response =
+                if self.is_local_compatibility_route(table_id, pending.route.route.tablet_id) {
+                    self.local_scan_batch(
+                        transaction,
+                        table_id,
+                        &pending.route.span,
+                        pending.resume_after.as_deref(),
+                        TABLET_SCAN_PAGE_ROWS,
+                        TABLET_SCAN_PAGE_BYTES,
+                    )
+                } else {
+                    gateway.scan_page(
+                        &pending.route.route,
+                        request_id.clone(),
+                        &pending.route.span,
+                        pending.resume_after.as_deref(),
+                        progress.read_ts,
+                        TABLET_SCAN_PAGE_ROWS,
+                        TABLET_SCAN_PAGE_BYTES,
+                        request_context.remaining_timeout()?,
+                    )
+                };
+            let batch = match response {
+                Ok(batch) => batch,
+                Err(Error::StaleTabletEpoch { .. })
+                    if pending.topology_refreshes < MAX_SCAN_TOPOLOGY_REFRESHES =>
+                {
+                    request_context.check_active()?;
+                    let refreshed = gateway
+                        .lookup_scan_routes(table_id, &pending.route.span)
+                        .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
+                    request_context.check_active()?;
+                    validate_scan_route_cover(&pending.route.span, &refreshed)
+                        .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
+                    for route in resume_scan_routes(
+                        refreshed,
+                        pending.resume_after.as_deref(),
+                        pending.topology_refreshes + 1,
+                    )
+                    .into_iter()
+                    .rev()
+                    {
+                        work.push_front(route);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(scan_failure(pending.route.route.tablet_id, error)),
+            };
+            request_context.check_active()?;
+            let validation_request = ragnordb_common::rpc_codec::TabletScanRequest {
+                request_id,
+                tablet_id: pending.route.route.tablet_id,
+                tablet_epoch: pending.route.route.tablet_epoch,
+                start_key: pending.route.span.start_key.clone(),
+                end_key: pending.route.span.end_key.clone(),
+                resume_after: pending.resume_after.clone(),
+                read_timestamp: progress.read_ts,
+                max_rows: TABLET_SCAN_PAGE_ROWS,
+                max_bytes: TABLET_SCAN_PAGE_BYTES,
+                intent_only: false,
+                rpc_attempt_id: None,
+                deadline_remaining_ms: None,
+            };
+            batch.validate_for(&validation_request).map_err(|error| {
+                scan_failure(
+                    pending.route.route.tablet_id,
+                    Error::CorruptData(error.to_string()),
+                )
+            })?;
+            if !batch.intents.is_empty() {
+                resolved_intents = resolved_intents.saturating_add(batch.intents.len());
+                if resolved_intents > MAX_FOREGROUND_SCAN_INTENT_RESOLUTIONS {
+                    return Err(scan_failure(
+                        pending.route.route.tablet_id,
+                        Error::TabletUnavailable {
+                            reason: "foreground scan exceeded its bounded intent-resolution budget"
+                                .to_string(),
+                        },
+                    ));
+                }
+                for intent in &batch.intents {
+                    let row_key = RowKey {
+                        table_id,
+                        primary_key_bytes: intent.key.clone(),
+                    };
+                    let encoded_key = ragnordb_storage::key::encode_row_key(&row_key)?;
+                    resolve_foreground_intent(
+                        gateway.as_ref(),
+                        &row_key,
+                        &encoded_key,
+                        &intent.lock,
+                        request_context,
+                    )
+                    .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
+                }
+                work.push_front(pending);
+                continue;
+            }
+            if batch.rows.is_empty() && !batch.exhausted {
+                return Err(scan_failure(
+                    pending.route.route.tablet_id,
+                    Error::CorruptData(
+                        "tablet returned a non-progressing distributed scan page".to_string(),
+                    ),
+                ));
+            }
+            for scan_row in &batch.rows {
+                request_context.check_active()?;
+                if last_key
+                    .as_deref()
+                    .is_some_and(|last_key| scan_row.key.as_slice() <= last_key)
+                {
+                    return Err(scan_failure(
+                        pending.route.route.tablet_id,
+                        Error::CorruptData(
+                            "ordered distributed scan returned a duplicate or regressing key"
+                                .to_string(),
+                        ),
+                    ));
+                }
+                last_key = Some(scan_row.key.clone());
+                while let Some((key, mutation)) =
+                    overlay.next_if(|(key, _)| key.primary_key_bytes < scan_row.key)
+                {
+                    emit_pending(key, mutation, emit)?;
+                }
+                if let Some((key, mutation)) =
+                    overlay.next_if(|(key, _)| key.primary_key_bytes == scan_row.key)
+                {
+                    emit_pending(key, mutation, emit)?;
+                    continue;
+                }
+                let row_key = RowKey {
+                    table_id,
+                    primary_key_bytes: scan_row.key.clone(),
+                };
+                emit(row_key, decode_row(&scan_row.row)?)?;
+            }
+            if batch.exhausted {
+                progress.mark_completed(pending.route.span)?;
+            } else {
+                pending.resume_after = batch.next_resume_after;
+                work.push_front(pending);
+            }
+        }
+        if !progress.remaining.is_empty() {
+            return Err(Error::CorruptData(
+                "streaming distributed scan left logical spans unfinished".to_string(),
+            ));
+        }
+        for (key, mutation) in overlay {
+            request_context.check_active()?;
+            emit_pending(key, mutation, emit)?;
+        }
+        Ok(())
+    }
+
+    /// Read one row from the local compatibility tablet or the server gateway,
+    /// overlaying a transaction's own pending mutation before consulting
+    /// committed remote state.
+    pub(super) fn point_row(
+        &self,
+        transaction: &mut Transaction,
+        row_key: &RowKey,
+        request_context: &mut Option<&mut TabletRequestContext>,
+    ) -> Result<Option<Row>> {
+        if let Some(context) = request_context.as_deref_mut() {
+            context.check_active()?;
+        }
+        let encoded_key = ragnordb_storage::key::encode_row_key(row_key)?;
+        transaction.record_read(encoded_key.clone())?;
+        if let Some(mutation) = transaction.pending_write(&encoded_key) {
+            return match mutation {
+                Mutation::Put(encoded_row) => decode_row(encoded_row).map(Some),
+                Mutation::Delete => Ok(None),
+            };
+        }
+
+        let tablet_id = self.route_row_key(row_key)?;
+        if self.is_local_compatibility_route(row_key.table_id, tablet_id) {
+            let row = self
+                .local_tablet_for_route(row_key.table_id, tablet_id)?
+                .get(transaction, row_key);
+            if let Some(context) = request_context.as_deref_mut() {
+                context.check_active()?;
+            }
+            return row;
+        }
+
+        let gateway = self.tablet_gateway.clone().ok_or_else(|| {
+            Error::UnsupportedSql(format!(
+                "tablet {} for table {} is not installed on this SQL gateway",
+                tablet_id.0, row_key.table_id.0
+            ))
+        })?;
+        let route = gateway.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
+        route
+            .validate()
+            .map_err(|error| Error::CorruptData(error.to_string()))?;
+        if route.tablet_id != tablet_id {
+            return Err(Error::CorruptData(format!(
+                "gateway route selected tablet {}, but SQL plan selected tablet {}",
+                route.tablet_id.0, tablet_id.0
+            )));
+        }
+
+        let request_context = match request_context {
+            Some(context) => &mut **context,
+            None => {
+                return Err(Error::InvalidArgument(
+                    "metadata-routed tablet access requires a request identity".to_string(),
+                ));
+            }
+        };
+        let encoded_key = ragnordb_storage::key::encode_row_key(row_key)?;
+        for resolution_attempt in 0..=MAX_FOREGROUND_INTENT_RESOLUTIONS {
+            let route =
+                gateway.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
+            route
+                .validate()
+                .map_err(|error| Error::CorruptData(error.to_string()))?;
+            let inspection = gateway.inspect_point(
+                &route,
+                request_context.next_read_request_id(route.raft_group_id)?,
+                row_key.clone(),
+                transaction.start_ts(),
+                request_context.remaining_timeout()?,
+            )?;
+            request_context.check_active()?;
+
+            let Some(lock) = inspection.intent else {
+                return inspection
+                    .visible_row
+                    .map(|encoded_row| decode_row(&encoded_row))
+                    .transpose();
+            };
+
+            if resolution_attempt == MAX_FOREGROUND_INTENT_RESOLUTIONS {
+                return Err(Error::TabletUnavailable {
+                    reason: format!(
+                        "row {} repeatedly acquired a new intent during foreground resolution",
+                        lock.txn_id.0
+                    ),
+                });
+            }
+            resolve_foreground_intent(
+                gateway.as_ref(),
+                row_key,
+                &encoded_key,
+                &lock,
+                request_context,
+            )?;
+        }
+
+        Err(Error::TabletUnavailable {
+            reason: "foreground intent resolution exceeded its bounded attempt count".to_string(),
+        })
+    }
+}
+
+fn validate_scan_route_cover(span: &ScanSpan, routes: &[TabletScanRoute]) -> Result<()> {
+    if routes.is_empty() {
+        return Err(Error::CorruptData(
+            "metadata returned no owners for a non-empty logical scan span".to_string(),
+        ));
+    }
+
+    let mut tablet_ids = BTreeSet::new();
+    for route in routes {
+        route
+            .route
+            .validate()
+            .map_err(|error| Error::CorruptData(error.to_string()))?;
+        route.span.validate()?;
+        if !tablet_ids.insert(route.route.tablet_id) {
+            return Err(Error::CorruptData(format!(
+                "metadata returned tablet {} more than once for one scan span",
+                route.route.tablet_id.0
+            )));
+        }
+    }
+
+    // Legacy hash metadata cannot express ordered ownership intervals. Every
+    // bucket therefore receives the complete logical span and the executor
+    // performs a final ordered merge. Authoritative range metadata instead
+    // must form one exact adjacent cover.
+    if routes.iter().all(|route| route.span == *span) {
+        return Ok(());
+    }
+
+    let mut next_start = span.start_key.clone();
+    for (index, route) in routes.iter().enumerate() {
+        if route.span.start_key != next_start {
+            return Err(Error::CorruptData(
+                "metadata scan routes contain a gap, overlap, or are out of order".to_string(),
+            ));
+        }
+        if route.span.end_key.is_none() && index + 1 != routes.len() {
+            return Err(Error::CorruptData(
+                "an unbounded scan fragment was followed by another route".to_string(),
+            ));
+        }
+        next_start = route.span.end_key.clone();
+    }
+    if next_start != span.end_key {
+        return Err(Error::CorruptData(
+            "metadata scan routes do not cover the complete requested span".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn resume_scan_routes(
+    routes: Vec<TabletScanRoute>,
+    resume_after: Option<&[u8]>,
+    topology_refreshes: u32,
+) -> Vec<PendingScanFragment> {
+    routes
+        .into_iter()
+        .filter_map(|route| {
+            let route_is_finished = resume_after.is_some_and(|resume_after| {
+                route
+                    .span
+                    .end_key
+                    .as_deref()
+                    .is_some_and(|end_key| end_key <= resume_after)
+            });
+            if route_is_finished {
+                return None;
+            }
+            let resume_for_route = resume_after
+                .filter(|resume_after| {
+                    route
+                        .span
+                        .start_key
+                        .as_deref()
+                        .is_none_or(|start_key| start_key <= *resume_after)
+                })
+                .map(ToOwned::to_owned);
+            Some(PendingScanFragment {
+                route,
+                resume_after: resume_for_route,
+                topology_refreshes,
+            })
+        })
+        .collect()
+}
+
+fn scan_failure(tablet_id: TabletId, error: Error) -> Error {
+    if matches!(
+        error,
+        Error::DistributedScanFailed { .. } | Error::WriteConflict(_)
+    ) {
+        // A transaction conflict carries restart-transaction semantics and
+        // must not be flattened into the scan transport retry contract.
+        return error;
+    }
+    let retryable = error.retry_action() == ragnordb_common::RetryAction::RetrySameRequest;
+    Error::DistributedScanFailed {
+        tablet_id,
+        retryable,
+        reason: error.to_string(),
+    }
+}
+
+/// One row and its stable primary-key identity.
+#[derive(Debug)]
+pub(super) struct KeyedRow {
+    pub(super) key: RowKey,
+    pub(super) row: Row,
+}
+
+fn emit_pending(
+    key: RowKey,
+    mutation: &Mutation,
+    emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
+) -> Result<()> {
+    match mutation {
+        Mutation::Put(row) => emit(key, decode_row(row)?),
+        Mutation::Delete => Ok(()),
+    }
+}
+
+pub(super) fn span_contains(span: &ScanSpan, key: &[u8]) -> bool {
+    span.start_key.as_deref().is_none_or(|start| start <= key)
+        && span.end_key.as_deref().is_none_or(|end| key < end)
+}
+
+fn transaction_read_span(table_id: TableId, span: &ScanSpan) -> Result<TransactionReadSpan> {
+    let encode = |key: &Option<Vec<u8>>| {
+        key.clone()
+            .map(|primary_key_bytes| {
+                ragnordb_storage::key::encode_row_key(&RowKey {
+                    table_id,
+                    primary_key_bytes,
+                })
+            })
+            .transpose()
+    };
+    TransactionReadSpan::new(table_id, encode(&span.start_key)?, encode(&span.end_key)?)
+}
