@@ -840,8 +840,29 @@ async fn run_worker(
         if operation_success {
             stats.record_success(operation_start.elapsed())?;
         } else {
-            stats
-                .record_failure(failure_code.unwrap_or_else(|| "UNKNOWN_SERVER_ERROR".to_string()));
+            stats.record_failure(
+                failure_code
+                    .clone()
+                    .unwrap_or_else(|| "UNKNOWN_SERVER_ERROR".to_string()),
+            );
+        }
+        if !transport_failed
+            && !operation_success
+            && statements.len() > 1
+            && failure_code.as_deref() != Some("WRITE_CONFLICT")
+        {
+            let _ = execute_benchmark_request(
+                &mut client,
+                options.protocol,
+                worker_client_id,
+                options.session_epoch,
+                request_sequence,
+                "ROLLBACK",
+            )
+            .await;
+            request_sequence = request_sequence
+                .checked_add(1)
+                .context("benchmark request sequence exhausted")?;
         }
         if transport_failed {
             // The TCP stream may no longer be synchronized after a framing,
