@@ -400,8 +400,14 @@ pub fn record_memory() {
             .set(memory.used_by(usage) as f64);
     }
     gauge_set("ragnordb_memory_limit_bytes", memory.limit_bytes() as f64);
-    gauge_set("ragnordb_memory_general_limit_bytes", memory.general_bytes() as f64);
-    gauge_set("ragnordb_memory_general_used_bytes", memory.used_bytes() as f64);
+    gauge_set(
+        "ragnordb_memory_general_limit_bytes",
+        memory.general_bytes() as f64,
+    );
+    gauge_set(
+        "ragnordb_memory_general_used_bytes",
+        memory.used_bytes() as f64,
+    );
     gauge_set("ragnordb_memory_rejections", memory.rejections() as f64);
     if let Some(bytes) = process_rss_bytes() {
         gauge_set("ragnordb_process_rss_bytes", bytes as f64);

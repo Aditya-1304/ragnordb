@@ -5412,6 +5412,15 @@ mod tests {
                         route.span.end_key.as_ref().is_none_or(|end| end > start)
                     })
                 })
+                .map(|mut route| {
+                    let owned = &mut route.span;
+                    owned.start_key = owned.start_key.take().max(span.start_key.clone());
+                    owned.end_key = [owned.end_key.take(), span.end_key.clone()]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    route
+                })
                 .collect())
         }
 
@@ -5419,7 +5428,7 @@ mod tests {
             &self,
             route: &TabletRoute,
             _request_id: RequestId,
-            _span: &ScanSpan,
+            span: &ScanSpan,
             resume_after: Option<&[u8]>,
             read_timestamp: Timestamp,
             _max_rows: u32,
@@ -5448,6 +5457,7 @@ mod tests {
             let rows = if resume_after.is_none() {
                 self.rows
                     .get(&route.tablet_id)
+                    .filter(|row| span_contains(span, &row.key))
                     .cloned()
                     .into_iter()
                     .collect()
@@ -5888,6 +5898,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn metadata_scan_merges_buffered_writes_in_key_order() {
+        let (mut executor, _) = remote_scan_executor(None);
+        let mut transaction = Transaction::new(TxnId(1), Timestamp(77)).unwrap();
+        let mut context = TabletRequestContext::new(903).unwrap();
+        let key = |id| {
+            ragnordb_storage::key::encode_row_key(
+                &make_row_key(TableId(52), &[Value::Int(id)]).unwrap(),
+            )
+            .unwrap()
+        };
+        let row = |id, name: &str| Row {
+            values: vec![Value::Int(id), Value::Text(name.to_string())],
+        };
+        for (id, name) in [(0, "before"), (1, "updated"), (3, "after")] {
+            transaction
+                .buffer_put(key(id), encode_row(&row(id, name)).unwrap())
+                .unwrap();
+        }
+        transaction.buffer_delete(key(2)).unwrap();
+
+        let mut run = |sql: &str| {
+            let plan = build(&executor, sql);
+            executor
+                .execute_with_request_context(plan, Some(&mut transaction), &mut context)
+                .unwrap()
+        };
+        let mut rows = |sql: &str| match run(sql) {
+            ExecutionResult::Query(result) => result.rows,
+            other => panic!("expected query result, got {other:?}"),
+        };
+        assert_eq!(
+            rows("SELECT id, name FROM remote_scan"),
+            vec![row(0, "before"), row(1, "updated"), row(3, "after")]
+        );
+        assert_eq!(
+            rows("SELECT id, name FROM remote_scan WHERE id > 0 AND id < 3"),
+            vec![row(1, "updated")]
+        );
+        assert_eq!(
+            rows("SELECT id, name FROM remote_scan WHERE id >= 2"),
+            vec![row(3, "after")]
+        );
+        run("UPDATE remote_scan SET name = 'changed' WHERE id >= 2");
+        run("DELETE FROM remote_scan WHERE id < 1");
+        let mut rows = |sql: &str| match run(sql) {
+            ExecutionResult::Query(result) => result.rows,
+            other => panic!("expected query result, got {other:?}"),
+        };
+        assert_eq!(
+            rows("SELECT id, name FROM remote_scan"),
+            vec![row(1, "updated"), row(3, "changed")]
+        );
+    }
+
     /// Realistic bug caught: a stale epoch during a partially consumed tablet
     /// range could restart the whole scan or keep the stale tablet ID, causing
     /// duplicate rows or an omitted split successor.
@@ -6036,9 +6101,8 @@ mod tests {
         let mut executor = LocalExecutor::new();
         create_memberships(&mut executor);
         let span = |start: &[Value], end: &[Value]| {
-            let encode = |values: &[Value]| {
-                Some(ragnordb_storage::key::encode_primary_key(values).unwrap())
-            };
+            let encode =
+                |values: &[Value]| Some(ragnordb_storage::key::encode_primary_key(values).unwrap());
             ScanSpan::new(encode(start), encode(end)).unwrap()
         };
 

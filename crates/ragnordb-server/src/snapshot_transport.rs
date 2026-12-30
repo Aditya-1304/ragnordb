@@ -751,6 +751,7 @@ mod tests {
             node_1_addr,
             BTreeMap::from([(NodeId(2), node_2_addr)]),
             SnapshotWorkController::new(limits).unwrap(),
+            ragnordb_common::disk::NodeDisk::unlimited(),
             64 * 1024,
         )
         .unwrap();
@@ -759,6 +760,7 @@ mod tests {
             node_2_addr,
             BTreeMap::from([(NodeId(1), node_1_addr)]),
             SnapshotWorkController::new(limits).unwrap(),
+            ragnordb_common::disk::NodeDisk::unlimited(),
             64 * 1024,
         )
         .unwrap();
@@ -841,6 +843,7 @@ mod tests {
             unused_address(),
             BTreeMap::new(),
             SnapshotWorkController::default(),
+            ragnordb_common::disk::NodeDisk::unlimited(),
             64 * 1024,
         )
         .unwrap();

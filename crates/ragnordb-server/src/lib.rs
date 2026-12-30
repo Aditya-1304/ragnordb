@@ -610,7 +610,10 @@ pub async fn handle_connection(
 }
 
 enum StreamingEvent {
-    Start { columns: Vec<String>, read_ts: u64 },
+    Start {
+        columns: Vec<String>,
+        read_ts: u64,
+    },
     Batch {
         rows: Vec<Vec<u8>>,
         byte_count: u32,
@@ -773,9 +776,11 @@ where
         };
 
         let (frame, rows_in_frame, _memory) = match event {
-            StreamingEvent::Start { columns, read_ts } => {
-                (StreamingResultFrame::ResultStart { columns, read_ts }, 0, None)
-            }
+            StreamingEvent::Start { columns, read_ts } => (
+                StreamingResultFrame::ResultStart { columns, read_ts },
+                0,
+                None,
+            ),
             StreamingEvent::Batch {
                 rows,
                 byte_count,

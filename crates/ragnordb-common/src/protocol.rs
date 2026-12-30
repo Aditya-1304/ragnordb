@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub use crate::result::StreamingResultFrame;
 use crate::memory::MemoryCharge;
+pub use crate::result::StreamingResultFrame;
 
 const LEN_SIZE: usize = 4;
 const REQUEST_COPIES: usize = 3;

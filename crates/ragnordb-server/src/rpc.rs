@@ -4015,8 +4015,10 @@ fn response_error(response: TabletCommandResponse) -> Error {
         };
     }
     if response.error_code == "RESOURCE_EXHAUSTED" {
+        let message = response.error_message;
+        let reason = message.strip_prefix("resource exhausted: ");
         return Error::ResourceExhausted {
-            reason: response.error_message,
+            reason: reason.unwrap_or(&message).to_string(),
         };
     }
     if response.retryable {
