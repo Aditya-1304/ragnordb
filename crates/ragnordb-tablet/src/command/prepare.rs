@@ -84,6 +84,9 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             TabletCommand::ExpirePendingTransactionStatus(command) => {
                 self.prepare_expire_pending_transaction_status(command)
             }
+            TabletCommand::PruneTransactionStatuses(command) => {
+                Ok(self.prepare_prune_transaction_statuses(command))
+            }
             TabletCommand::Rollback(command) => self.prepare_rollback(command),
             TabletCommand::ResolveIntent(command) => self.prepare_resolve_intent(command),
             // Catalog publication is materialized by the server catalog owner.
@@ -149,6 +152,16 @@ impl<S: MvccStorage> TabletStateMachine<S> {
     ) -> Result<PreparedTabletCommand, TabletCommandApplyError> {
         let txn_id = command.txn_id;
         let start_timestamp = command.start_timestamp;
+        if let Some(floor) = self.retry_floor(TRANSACTION_FLOOR_SESSION)
+            && start_timestamp.0 < floor
+        {
+            return Err(TabletCommandApplyError::WriteConflict {
+                reason: format!(
+                    "transaction start {} is below the tablet transaction floor {floor}",
+                    start_timestamp.0
+                ),
+            });
+        }
         let primary_key = command.primary_key.clone();
         let pending_status = command.pending_status.clone();
         let mut mutations = BTreeMap::new();
@@ -197,6 +210,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             result: TabletCommandApplyResult::Prewrite,
             mvcc,
             transaction_status_edits,
+            retry_floor_edits: Vec::new(),
         })
     }
 
@@ -308,6 +322,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             result: TabletCommandApplyResult::Commit,
             mvcc,
             transaction_status_edits,
+            retry_floor_edits: Vec::new(),
         })
     }
 
@@ -330,6 +345,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             result: TabletCommandApplyResult::PublishAbortedTransactionStatus,
             mvcc: MvccDelta::default(),
             transaction_status_edits,
+            retry_floor_edits: Vec::new(),
         })
     }
 
@@ -362,7 +378,60 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 txn_id: expected.txn_id,
                 status: command.next_status,
             }],
+            retry_floor_edits: Vec::new(),
         })
+    }
+
+    fn prepare_prune_transaction_statuses(
+        &self,
+        command: PruneTransactionStatuses,
+    ) -> PreparedTabletCommand {
+        let resolved = command
+            .resolved_tablet_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let staged = self
+            .staged_command_delta
+            .iter()
+            .flat_map(|delta| &delta.transaction_status_edits)
+            .map(status_edit_txn_id)
+            .collect::<BTreeSet<_>>();
+        let transaction_status_edits = self
+            .transaction_statuses
+            .iter()
+            .filter(|(txn_id, status)| {
+                status.status != TxnStatus::Pending
+                    && status.start_timestamp < command.prune_below
+                    && !staged.contains(txn_id)
+                    && status
+                        .participant_tablet_ids
+                        .iter()
+                        .all(|tablet| resolved.contains(tablet))
+            })
+            .take(STATUS_PRUNE_BATCH)
+            .map(|(txn_id, _)| TxnStatusEdit::Delete { txn_id: *txn_id })
+            .collect::<Vec<_>>();
+        let (client_id, session_epoch) = TRANSACTION_FLOOR_SESSION;
+        let retry_floor_edits = self
+            .retry_floor(TRANSACTION_FLOOR_SESSION)
+            .is_none_or(|current| current < command.floor.0)
+            .then_some(RetryFloorEdit::Advance {
+                client_id,
+                session_epoch,
+                acknowledged_through: command.floor.0,
+            })
+            .into_iter()
+            .collect();
+        PreparedTabletCommand {
+            result: if transaction_status_edits.is_empty() {
+                TabletCommandApplyResult::Noop
+            } else {
+                TabletCommandApplyResult::PruneTransactionStatuses
+            },
+            mvcc: MvccDelta::default(),
+            transaction_status_edits,
+            retry_floor_edits,
+        }
     }
 
     fn prepare_expire_pending_transaction_status(
@@ -404,6 +473,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 txn_id: expected.txn_id,
                 status: aborted,
             }],
+            retry_floor_edits: Vec::new(),
         })
     }
 

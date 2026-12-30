@@ -299,6 +299,9 @@ impl<S: MvccStorage> InMemoryTabletStateBackend<S> {
                 TxnStatusEdit::Put { txn_id, status } => {
                     self.transaction_statuses.insert(txn_id, status);
                 }
+                TxnStatusEdit::Delete { txn_id } => {
+                    self.transaction_statuses.remove(&txn_id);
+                }
             }
         }
         for edit in metadata.logical_outcome_edits {

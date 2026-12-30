@@ -4,9 +4,9 @@ use ragnordb_common::{
     command_codec::{
         CachedTabletCommandOutcome, CachedTabletCommandRejection, CachedTabletCommandRejectionKind,
         CachedTabletCommandResult, CommitCommand, ExpirePendingTransactionStatus,
-        HeartbeatTransactionStatus, NoopCommand, PrewriteCommand, PublishAbortedTransactionStatus,
-        ResolveIntentCommand, RollbackCommand, SingleShardCommitCommand, TabletCommand,
-        TabletCommandEnvelope, WriteEntry,
+        HeartbeatTransactionStatus, NoopCommand, PrewriteCommand, PruneTransactionStatuses,
+        PublishAbortedTransactionStatus, ResolveIntentCommand, RollbackCommand,
+        SingleShardCommitCommand, TabletCommand, TabletCommandEnvelope, WriteEntry,
     },
     ids::{
         ClientRequestId, CommandKind, LogicalCommandId, RaftGroupId, ReplicaId, RequestId, TableId,
@@ -2087,4 +2087,110 @@ fn resolve_intent_applies_the_recorded_abort_outcome() {
 
     let reader = Transaction::new(TxnId(102), Timestamp(100)).unwrap();
     assert_eq!(state_machine.tablet().get(&reader, &key).unwrap(), None);
+}
+
+#[test]
+fn pruned_status_stays_gone_and_its_late_prewrite_is_rejected() {
+    fn prewrite(id: i64, participants: Vec<u64>) -> (PrewriteCommand, TxnStatusRecord) {
+        let key = encode_row_key(&make_row_key(TableId(9), &[Value::Int(id)]).unwrap()).unwrap();
+        let status = TxnStatusRecord {
+            txn_id: TxnId(id as u64),
+            start_timestamp: Timestamp(id as u64),
+            commit_timestamp: None,
+            status: TxnStatus::Pending,
+            primary_key: key.clone(),
+            participant_tablet_ids: participants,
+            last_heartbeat_timestamp: None,
+            lease_deadline_ms: None,
+        };
+        let command = PrewriteCommand {
+            txn_id: status.txn_id,
+            start_timestamp: status.start_timestamp,
+            writes: vec![WriteEntry {
+                key: key.clone(),
+                row: Some(test_row(id, "v")),
+                op: WriteKind::Put,
+            }],
+            primary_key: key,
+            ttl_ms: 30_000,
+            pending_status: Some(status.clone()),
+        };
+        (command, status)
+    }
+    let prune = |floor, prune_below| {
+        TabletCommand::PruneTransactionStatuses(PruneTransactionStatuses {
+            floor: Timestamp(floor),
+            prune_below: Timestamp(prune_below),
+            resolved_tablet_ids: vec![LOCAL_TABLET_ID.0, 42],
+        })
+    };
+
+    let local = LOCAL_TABLET_ID.0;
+    let mut state_machine = state_machine();
+    let mut sequence = 0;
+    let mut apply = |state_machine: &mut TabletStateMachine, command| {
+        sequence += 1;
+        state_machine.apply(command_envelope(sequence, command))
+    };
+    let transactions = [
+        (10, vec![local, 42], true),
+        (11, vec![local, 43], true),
+        (12, vec![local, 42], false),
+        (20, vec![local, 42], true),
+    ];
+    for (id, participants, committed) in transactions {
+        let (command, status) = prewrite(id, participants);
+        let keys = vec![command.primary_key.clone()];
+        apply(&mut state_machine, TabletCommand::Prewrite(command)).unwrap();
+        if committed {
+            let commit_timestamp = Timestamp(id as u64 + 100);
+            let commit = CommitCommand {
+                txn_id: status.txn_id,
+                start_timestamp: status.start_timestamp,
+                commit_timestamp,
+                keys,
+                committed_status: Some(TxnStatusRecord {
+                    commit_timestamp: Some(commit_timestamp),
+                    status: TxnStatus::Committed,
+                    ..status
+                }),
+            };
+            apply(&mut state_machine, TabletCommand::Commit(commit)).unwrap();
+        }
+    }
+
+    let remaining = |state_machine: &TabletStateMachine| {
+        [10, 11, 12, 20].map(|id| {
+            state_machine
+                .transaction_status(TxnId(id))
+                .unwrap()
+                .is_some()
+        })
+    };
+    let outcome = apply(&mut state_machine, prune(20, 0)).unwrap();
+    assert_eq!(outcome.result, TabletCommandApplyResult::Noop);
+    assert_eq!(remaining(&state_machine), [true; 4]);
+    let outcome = apply(&mut state_machine, prune(20, 20)).unwrap();
+    assert_eq!(
+        outcome.result,
+        TabletCommandApplyResult::PruneTransactionStatuses
+    );
+    assert_eq!(remaining(&state_machine), [false, true, true, true]);
+    let outcome = apply(&mut state_machine, prune(15, 15)).unwrap();
+    assert_eq!(outcome.result, TabletCommandApplyResult::Noop);
+
+    let snapshot = state_machine.encode_snapshot_state().unwrap();
+    let mut restored = TabletStateMachine::restore_from_snapshot_for_local_reference(
+        Tablet::new(LOCAL_TABLET_ID, TableId(9)).unwrap(),
+        &snapshot,
+    )
+    .unwrap();
+    assert_eq!(remaining(&restored), [false, true, true, true]);
+    let late = prewrite(19, vec![local, 42]).0;
+    assert!(matches!(
+        apply(&mut restored, TabletCommand::Prewrite(late)),
+        Err(TabletCommandApplyError::WriteConflict { .. })
+    ));
+    let current = prewrite(21, vec![local, 42]).0;
+    apply(&mut restored, TabletCommand::Prewrite(current)).unwrap();
 }

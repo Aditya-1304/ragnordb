@@ -10,6 +10,7 @@ mod gateway;
 mod gc_protection;
 mod heartbeat;
 mod registry;
+mod status_pruner;
 
 pub use cleaner::*;
 pub use config::*;
@@ -17,6 +18,7 @@ pub use gateway::*;
 pub use gc_protection::*;
 pub use heartbeat::*;
 pub use registry::*;
+pub use status_pruner::*;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

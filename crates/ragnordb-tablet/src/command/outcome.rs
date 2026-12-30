@@ -301,6 +301,8 @@ pub enum TabletCommandApplyResult {
 
     /// One pending transaction lease was durably extended at its status tablet.
     HeartbeatTransactionStatus,
+
+    PruneTransactionStatuses,
 }
 
 impl From<TabletCommandApplyResult> for CachedTabletCommandResult {
@@ -318,6 +320,7 @@ impl From<TabletCommandApplyResult> for CachedTabletCommandResult {
             TabletCommandApplyResult::HeartbeatTransactionStatus => {
                 Self::HeartbeatTransactionStatus
             }
+            TabletCommandApplyResult::PruneTransactionStatuses => Self::PruneTransactionStatuses,
         }
     }
 }
@@ -337,6 +340,7 @@ impl From<CachedTabletCommandResult> for TabletCommandApplyResult {
             CachedTabletCommandResult::HeartbeatTransactionStatus => {
                 Self::HeartbeatTransactionStatus
             }
+            CachedTabletCommandResult::PruneTransactionStatuses => Self::PruneTransactionStatuses,
         }
     }
 }

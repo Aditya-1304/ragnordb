@@ -382,6 +382,7 @@ pub(super) fn decode_command_outcome(bytes: &[u8]) -> Result<TabletCommandApplyO
         5 => TabletCommandApplyResult::ResolveIntent,
         6 => TabletCommandApplyResult::PublishAbortedTransactionStatus,
         7 => TabletCommandApplyResult::HeartbeatTransactionStatus,
+        8 => TabletCommandApplyResult::PruneTransactionStatuses,
         _ => {
             return Err(Error::CorruptData(
                 "tablet command response contains an unknown result".to_string(),
@@ -405,5 +406,6 @@ const fn command_result_code(result: TabletCommandApplyResult) -> u8 {
         TabletCommandApplyResult::ResolveIntent => 5,
         TabletCommandApplyResult::PublishAbortedTransactionStatus => 6,
         TabletCommandApplyResult::HeartbeatTransactionStatus => 7,
+        TabletCommandApplyResult::PruneTransactionStatuses => 8,
     }
 }

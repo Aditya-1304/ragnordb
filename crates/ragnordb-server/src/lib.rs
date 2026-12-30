@@ -52,7 +52,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use transaction_lifecycle::{
     IntentCleanerProgress, LifecycleTabletGateway, TransactionRuntime, TransactionRuntimeConfig,
-    clean_intents_once, run_gc_safe_point_loop, run_transaction_heartbeat_loop,
+    clean_intents_once, run_gc_safe_point_loop, run_status_pruner_loop,
+    run_transaction_heartbeat_loop,
 };
 
 const STREAMED_BATCH_COPIES: usize = 4;
@@ -294,6 +295,13 @@ impl Server {
                     warn!(error = %error, "MVCC GC safe-point loop stopped with an error");
                 }
             });
+
+            background_tasks.spawn(run_status_pruner_loop(
+                transaction_runtime.clone(),
+                replicated_runtime.tablet_rpc_client(),
+                replicated_runtime.host_status_handle(),
+                background_shutdown.clone(),
+            ));
 
             let cleaner_shutdown = background_shutdown.clone();
             let cleaner_gateway = replicated_runtime.tablet_rpc_client();

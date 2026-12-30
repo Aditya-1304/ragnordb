@@ -213,10 +213,17 @@ pub(super) fn generation_records(
         records.push((row_prefix(RecordNamespace::Lock, key), Value::Encoded(None)));
     }
     if let Some(metadata) = &generation.command_metadata {
-        for TxnStatusEdit::Put { txn_id, status } in &metadata.transaction_status_edits {
+        for edit in &metadata.transaction_status_edits {
+            let (txn_id, value) = match edit {
+                TxnStatusEdit::Put { txn_id, status } => (
+                    txn_id,
+                    encoded(ValueRecordV1::TransactionStatus(status.clone()))?,
+                ),
+                TxnStatusEdit::Delete { txn_id } => (txn_id, Value::Encoded(None)),
+            };
             records.push((
                 InternalKeyV1::for_txn_primary_status(*txn_id)?.encode()?,
-                encoded(ValueRecordV1::TransactionStatus(status.clone()))?,
+                value,
             ));
         }
         for edit in &metadata.logical_outcome_edits {

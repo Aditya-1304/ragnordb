@@ -27,9 +27,10 @@ use ragnordb_common::{
         CachedTabletCommandOutcome, CachedTabletCommandRejection, CachedTabletCommandRejectionKind,
         CachedTabletCommandResult, ClientDeduplicationSnapshot, CommitCommand,
         ExpirePendingTransactionStatus, HeartbeatTransactionStatus, PrewriteCommand,
-        PublishAbortedTransactionStatus, ResolveIntentCommand, RollbackCommand,
-        SingleShardCommitCommand, TabletCommand, TabletCommandEnvelope, TabletCommandEnvelopeError,
-        TabletStateMachineSnapshot, TabletStateMachineSnapshotError,
+        PruneTransactionStatuses, PublishAbortedTransactionStatus, ResolveIntentCommand,
+        RollbackCommand, STATUS_PRUNER_CLIENT_ID, SingleShardCommitCommand, TabletCommand,
+        TabletCommandEnvelope, TabletCommandEnvelopeError, TabletStateMachineSnapshot,
+        TabletStateMachineSnapshotError,
     },
     encoding::encode_row,
     ids::{ClientRequestId, CommandKind, LogicalCommandId, RaftGroupId, ReplicaId, TabletId},
@@ -248,6 +249,13 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             TabletCommand::ExpirePendingTransactionStatus(command) => {
                 self.validate_status_authority(&command.expected_status)?;
             }
+            TabletCommand::PruneTransactionStatuses(command) => {
+                command
+                    .validate()
+                    .map_err(|reason| TabletCommandApplyError::InvalidCommand {
+                        reason: reason.to_string(),
+                    })?
+            }
             TabletCommand::Catalog(_) | TabletCommand::Noop(_) => {}
         }
 
@@ -258,22 +266,18 @@ impl<S: MvccStorage> TabletStateMachine<S> {
         &self,
         txn_id: ragnordb_common::ids::TxnId,
     ) -> Option<TxnStatusRecord> {
-        self.staged_command_delta
-            .as_ref()
-            .and_then(|delta| {
-                delta
-                    .transaction_status_edits
-                    .iter()
-                    .rev()
-                    .find_map(|edit| match edit {
-                        TxnStatusEdit::Put {
-                            txn_id: edited_id,
-                            status,
-                        } if *edited_id == txn_id => Some(status.clone()),
-                        _ => None,
-                    })
-            })
-            .or_else(|| self.transaction_statuses.get(&txn_id).cloned())
+        let staged = self.staged_command_delta.as_ref().and_then(|delta| {
+            delta
+                .transaction_status_edits
+                .iter()
+                .rev()
+                .find(|edit| status_edit_txn_id(edit) == txn_id)
+        });
+        match staged {
+            Some(TxnStatusEdit::Put { status, .. }) => Some(status.clone()),
+            Some(TxnStatusEdit::Delete { .. }) => None,
+            None => self.transaction_statuses.get(&txn_id).cloned(),
+        }
     }
 }
 
@@ -290,7 +294,12 @@ struct PreparedTabletCommand {
     result: TabletCommandApplyResult,
     mvcc: MvccDelta,
     transaction_status_edits: Vec<TxnStatusEdit>,
+    retry_floor_edits: Vec<RetryFloorEdit>,
 }
+
+const STATUS_PRUNE_BATCH: usize = 4096;
+
+const TRANSACTION_FLOOR_SESSION: (u128, u64) = (STATUS_PRUNER_CLIENT_ID, 1);
 
 impl PreparedTabletCommand {
     fn without_edits(result: TabletCommandApplyResult) -> Self {
@@ -298,6 +307,7 @@ impl PreparedTabletCommand {
             result,
             mvcc: MvccDelta::default(),
             transaction_status_edits: Vec::new(),
+            retry_floor_edits: Vec::new(),
         }
     }
 
@@ -306,6 +316,7 @@ impl PreparedTabletCommand {
             result,
             mvcc,
             transaction_status_edits: Vec::new(),
+            retry_floor_edits: Vec::new(),
         }
     }
 }

@@ -39,6 +39,9 @@ pub enum TxnStatusEdit {
         txn_id: ragnordb_common::ids::TxnId,
         status: TxnStatusRecord,
     },
+    Delete {
+        txn_id: ragnordb_common::ids::TxnId,
+    },
 }
 
 /// A route-independent logical command retry outcome edit.
@@ -128,10 +131,15 @@ fn outcome_charge(outcome: &CachedTabletCommandOutcome) -> usize {
 
 impl CommandMetadataEdit for TxnStatusEdit {
     fn entry(&self) -> (CommandMetadataKey, usize) {
-        let Self::Put { txn_id, status } = self;
-        let payload = size_of_val(status)
-            + status.primary_key.len()
-            + status.participant_tablet_ids.len() * size_of::<u64>();
+        let (txn_id, payload) = match self {
+            Self::Put { txn_id, status } => (
+                txn_id,
+                size_of_val(status)
+                    + status.primary_key.len()
+                    + status.participant_tablet_ids.len() * size_of::<u64>(),
+            ),
+            Self::Delete { txn_id } => (txn_id, 0),
+        };
         (
             CommandMetadataKey::TxnStatus(*txn_id),
             metadata_record_charge(size_of::<TxnId>(), payload),
@@ -334,13 +342,15 @@ impl CommandDelta {
 
         let mut transaction_ids = std::collections::BTreeSet::new();
         for edit in &self.transaction_status_edits {
+            let (TxnStatusEdit::Put { txn_id, .. } | TxnStatusEdit::Delete { txn_id }) = edit;
+            if !transaction_ids.insert(*txn_id) {
+                return Err(invalid(
+                    "command delta repeats a transaction-status identity",
+                ));
+            }
             match edit {
+                TxnStatusEdit::Delete { .. } => {}
                 TxnStatusEdit::Put { txn_id, status } => {
-                    if !transaction_ids.insert(*txn_id) {
-                        return Err(invalid(
-                            "command delta repeats a transaction-status identity",
-                        ));
-                    }
                     if status.txn_id != *txn_id {
                         return Err(invalid(
                             "transaction-status edit key differs from its record",
@@ -461,6 +471,7 @@ impl CommandDelta {
         }
         for edit in &self.transaction_status_edits {
             match edit {
+                TxnStatusEdit::Delete { .. } => size = add_record_size(size, 8, 0)?,
                 TxnStatusEdit::Put { status, .. } => {
                     let participants = status
                         .participant_tablet_ids

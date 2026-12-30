@@ -78,6 +78,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             TabletCommand::ExpirePendingTransactionStatus(command) => {
                 add_status_record_bound(&mut size, &command.expected_status)?;
             }
+            TabletCommand::PruneTransactionStatuses(_) => {
+                add_delta_record_bound(&mut size, 32, 32)?;
+                size += STATUS_PRUNE_BATCH * 144;
+            }
             TabletCommand::Noop(_) | TabletCommand::Catalog(_) => {}
         }
 
@@ -191,6 +195,11 @@ fn add_status_record_bound(
     add_delta_record_bound(total, 8, value_bytes)
 }
 
+pub(super) fn status_edit_txn_id(edit: &TxnStatusEdit) -> ragnordb_common::ids::TxnId {
+    let (TxnStatusEdit::Put { txn_id, .. } | TxnStatusEdit::Delete { txn_id }) = edit;
+    *txn_id
+}
+
 pub(super) fn merge_command_delta(
     staged: &mut CommandDelta,
     mut next: CommandDelta,
@@ -205,12 +214,10 @@ pub(super) fn merge_command_delta(
     }
 
     for edit in next.transaction_status_edits {
-        let txn_id = match &edit {
-            TxnStatusEdit::Put { txn_id, .. } => *txn_id,
-        };
-        staged.transaction_status_edits.retain(|existing| {
-            !matches!(existing, TxnStatusEdit::Put { txn_id: existing_id, .. } if *existing_id == txn_id)
-        });
+        let txn_id = status_edit_txn_id(&edit);
+        staged
+            .transaction_status_edits
+            .retain(|existing| status_edit_txn_id(existing) != txn_id);
         staged.transaction_status_edits.push(edit);
     }
 

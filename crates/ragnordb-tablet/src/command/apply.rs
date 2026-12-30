@@ -229,6 +229,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
         delta
             .transaction_status_edits
             .extend(prepared.transaction_status_edits);
+        delta.retry_floor_edits.extend(prepared.retry_floor_edits);
         let result = prepared.result;
         let outcome = CachedTabletCommandOutcome::Applied(result.into());
         if let Some(id) = logical_command_id {

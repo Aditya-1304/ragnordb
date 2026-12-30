@@ -36,7 +36,10 @@ pub struct TabletCommandBatchEnvelope {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TabletCommand {
-    #[prost(oneof = "tablet_command::Command", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "tablet_command::Command",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+    )]
     pub command: ::core::option::Option<tablet_command::Command>,
 }
 /// Nested message and enum types in `TabletCommand`.
@@ -63,6 +66,8 @@ pub mod tablet_command {
         HeartbeatTransactionStatus(super::HeartbeatTransactionStatus),
         #[prost(message, tag = "10")]
         ExpirePendingTransactionStatus(super::ExpirePendingTransactionStatus),
+        #[prost(message, tag = "11")]
+        PruneTransactionStatuses(super::PruneTransactionStatuses),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -123,6 +128,15 @@ pub struct ExpirePendingTransactionStatus {
     pub expected_status: ::core::option::Option<super::mvcc::TxnStatusRecord>,
     #[prost(uint64, tag = "2")]
     pub now_ms: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PruneTransactionStatuses {
+    #[prost(uint64, tag = "1")]
+    pub floor: u64,
+    #[prost(uint64, tag = "2")]
+    pub prune_below: u64,
+    #[prost(uint64, repeated, tag = "3")]
+    pub resolved_tablet_ids: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RollbackCommand {
@@ -305,6 +319,7 @@ pub enum CachedTabletCommandResult {
     ResolveIntent = 6,
     PublishAbortedTransactionStatus = 7,
     HeartbeatTransactionStatus = 8,
+    PruneTransactionStatuses = 9,
 }
 impl CachedTabletCommandResult {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -326,6 +341,9 @@ impl CachedTabletCommandResult {
             Self::HeartbeatTransactionStatus => {
                 "CACHED_TABLET_COMMAND_RESULT_HEARTBEAT_TRANSACTION_STATUS"
             }
+            Self::PruneTransactionStatuses => {
+                "CACHED_TABLET_COMMAND_RESULT_PRUNE_TRANSACTION_STATUSES"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -345,6 +363,9 @@ impl CachedTabletCommandResult {
             }
             "CACHED_TABLET_COMMAND_RESULT_HEARTBEAT_TRANSACTION_STATUS" => {
                 Some(Self::HeartbeatTransactionStatus)
+            }
+            "CACHED_TABLET_COMMAND_RESULT_PRUNE_TRANSACTION_STATUSES" => {
+                Some(Self::PruneTransactionStatuses)
             }
             _ => None,
         }

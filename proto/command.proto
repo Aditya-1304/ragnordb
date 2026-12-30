@@ -45,6 +45,7 @@ message TabletCommand {
         PublishAbortedTransactionStatus publish_aborted_transaction_status = 8;
         HeartbeatTransactionStatus heartbeat_transaction_status = 9;
         ExpirePendingTransactionStatus expire_pending_transaction_status = 10;
+        PruneTransactionStatuses prune_transaction_statuses = 11;
     }
 }
 
@@ -90,6 +91,12 @@ message HeartbeatTransactionStatus {
 message ExpirePendingTransactionStatus {
     ragnordb.mvcc.TxnStatusRecord expected_status = 1;
     uint64 now_ms = 2;
+}
+
+message PruneTransactionStatuses {
+    uint64 floor = 1;
+    uint64 prune_below = 2;
+    repeated uint64 resolved_tablet_ids = 3;
 }
 
 message RollbackCommand {
@@ -200,4 +207,5 @@ enum CachedTabletCommandResult {
     CACHED_TABLET_COMMAND_RESULT_RESOLVE_INTENT = 6;
     CACHED_TABLET_COMMAND_RESULT_PUBLISH_ABORTED_TRANSACTION_STATUS = 7;
     CACHED_TABLET_COMMAND_RESULT_HEARTBEAT_TRANSACTION_STATUS = 8;
+    CACHED_TABLET_COMMAND_RESULT_PRUNE_TRANSACTION_STATUSES = 9;
 }

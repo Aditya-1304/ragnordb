@@ -481,6 +481,7 @@ pub enum CachedTabletCommandResult {
     ResolveIntent,
     PublishAbortedTransactionStatus,
     HeartbeatTransactionStatus,
+    PruneTransactionStatuses,
 }
 
 impl CachedTabletCommandResult {
@@ -497,6 +498,9 @@ impl CachedTabletCommandResult {
             }
             Self::HeartbeatTransactionStatus => {
                 command::CachedTabletCommandResult::HeartbeatTransactionStatus
+            }
+            Self::PruneTransactionStatuses => {
+                command::CachedTabletCommandResult::PruneTransactionStatuses
             }
         }
     }
@@ -516,6 +520,9 @@ impl CachedTabletCommandResult {
             }
             command::CachedTabletCommandResult::HeartbeatTransactionStatus => {
                 Ok(Self::HeartbeatTransactionStatus)
+            }
+            command::CachedTabletCommandResult::PruneTransactionStatuses => {
+                Ok(Self::PruneTransactionStatuses)
             }
             command::CachedTabletCommandResult::Unspecified => {
                 Err(TabletStateMachineSnapshotError::UnspecifiedCachedResult)
@@ -1553,6 +1560,46 @@ impl ExpirePendingTransactionStatus {
     }
 }
 
+pub const STATUS_PRUNER_CLIENT_ID: u128 = u128::MAX;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneTransactionStatuses {
+    pub floor: Timestamp,
+    pub prune_below: Timestamp,
+    pub resolved_tablet_ids: Vec<u64>,
+}
+
+impl PruneTransactionStatuses {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.floor.0 == 0 {
+            return Err("transaction floor must be non-zero");
+        }
+        if self.prune_below > self.floor {
+            return Err("status prune bound exceeds the transaction floor");
+        }
+        Ok(())
+    }
+
+    pub fn to_proto(&self) -> Result<command::PruneTransactionStatuses, &'static str> {
+        self.validate()?;
+        Ok(command::PruneTransactionStatuses {
+            floor: self.floor.0,
+            prune_below: self.prune_below.0,
+            resolved_tablet_ids: self.resolved_tablet_ids.clone(),
+        })
+    }
+
+    pub fn from_proto(proto: command::PruneTransactionStatuses) -> Result<Self, &'static str> {
+        let prune = Self {
+            floor: Timestamp(proto.floor),
+            prune_below: Timestamp(proto.prune_below),
+            resolved_tablet_ids: proto.resolved_tablet_ids,
+        };
+        prune.validate()?;
+        Ok(prune)
+    }
+}
+
 fn same_transaction_status_identity(left: &TxnStatusRecord, right: &TxnStatusRecord) -> bool {
     left.txn_id == right.txn_id
         && left.start_timestamp == right.start_timestamp
@@ -1923,6 +1970,7 @@ pub enum TabletCommand {
     PublishAbortedTransactionStatus(PublishAbortedTransactionStatus),
     HeartbeatTransactionStatus(HeartbeatTransactionStatus),
     ExpirePendingTransactionStatus(ExpirePendingTransactionStatus),
+    PruneTransactionStatuses(PruneTransactionStatuses),
 }
 
 impl TabletCommand {
@@ -1954,6 +2002,7 @@ impl TabletCommand {
             }
             TabletCommand::HeartbeatTransactionStatus(_) => "heartbeat-transaction-status",
             TabletCommand::ExpirePendingTransactionStatus(_) => "expire-pending-transaction-status",
+            TabletCommand::PruneTransactionStatuses(_) => "prune-transaction-statuses",
         }
     }
 
@@ -1993,6 +2042,9 @@ impl TabletCommand {
                 command::tablet_command::Command::ExpirePendingTransactionStatus(
                     command.to_proto()?,
                 ),
+            ),
+            TabletCommand::PruneTransactionStatuses(command) => Some(
+                command::tablet_command::Command::PruneTransactionStatuses(command.to_proto()?),
             ),
         };
 
@@ -2037,6 +2089,9 @@ impl TabletCommand {
                     ExpirePendingTransactionStatus::from_proto(c)?,
                 ))
             }
+            Some(command::tablet_command::Command::PruneTransactionStatuses(c)) => Ok(
+                TabletCommand::PruneTransactionStatuses(PruneTransactionStatuses::from_proto(c)?),
+            ),
             None => Err("missing tablet command"),
         }
     }

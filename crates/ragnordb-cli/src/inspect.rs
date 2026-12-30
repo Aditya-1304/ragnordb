@@ -290,6 +290,7 @@ fn transaction_command_identity(command: &TabletCommand) -> (&'static str, Optio
             "expire_pending_status",
             Some(command.expected_status.txn_id.0),
         ),
+        TabletCommand::PruneTransactionStatuses(_) => ("prune_statuses", None),
         TabletCommand::Catalog(_) => ("catalog", None),
         TabletCommand::Noop(_) => ("noop", None),
     }

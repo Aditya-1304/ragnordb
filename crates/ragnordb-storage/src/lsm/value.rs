@@ -360,6 +360,7 @@ fn encode_result(result: CachedTabletCommandResult) -> u8 {
         CachedTabletCommandResult::ResolveIntent => 6,
         CachedTabletCommandResult::PublishAbortedTransactionStatus => 7,
         CachedTabletCommandResult::HeartbeatTransactionStatus => 8,
+        CachedTabletCommandResult::PruneTransactionStatuses => 9,
     }
 }
 
@@ -373,6 +374,7 @@ fn decode_result(value: u8) -> Result<CachedTabletCommandResult> {
         6 => Ok(CachedTabletCommandResult::ResolveIntent),
         7 => Ok(CachedTabletCommandResult::PublishAbortedTransactionStatus),
         8 => Ok(CachedTabletCommandResult::HeartbeatTransactionStatus),
+        9 => Ok(CachedTabletCommandResult::PruneTransactionStatuses),
         _ => Err(corrupt("unknown or reserved cached command result")),
     }
 }

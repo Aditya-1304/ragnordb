@@ -251,6 +251,7 @@ pub(super) fn command_memory_class(
         | TabletCommand::PublishAbortedTransactionStatus(_)
         | TabletCommand::HeartbeatTransactionStatus(_)
         | TabletCommand::ExpirePendingTransactionStatus(_)
+        | TabletCommand::PruneTransactionStatuses(_)
         | TabletCommand::Catalog(_) => Some(MemoryClass::Progress),
         TabletCommand::SingleShardCommit(_) | TabletCommand::Prewrite(_) => Some(MemoryClass::User),
     }

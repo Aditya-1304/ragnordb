@@ -351,7 +351,9 @@ impl TabletRpcClient {
             TabletCommand::ExpirePendingTransactionStatus(command) => {
                 command.expected_status.primary_key.as_slice()
             }
-            TabletCommand::Catalog(_) | TabletCommand::Noop(_) => return None,
+            TabletCommand::PruneTransactionStatuses(_)
+            | TabletCommand::Catalog(_)
+            | TabletCommand::Noop(_) => return None,
         };
         let row_key = ragnordb_storage::key::decode_row_key(key).ok()?;
         self.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)

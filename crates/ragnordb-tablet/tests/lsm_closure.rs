@@ -8,8 +8,9 @@ use std::{
 use ragnordb_common::{
     codec::{Row, TxnStatus, TxnStatusRecord, Value, WriteKind},
     command_codec::{
-        CommitCommand, PrewriteCommand, ResolveIntentCommand, RollbackCommand,
-        SingleShardCommitCommand, TabletCommand, TabletCommandEnvelope, WriteEntry,
+        CommitCommand, PrewriteCommand, PruneTransactionStatuses, ResolveIntentCommand,
+        RollbackCommand, SingleShardCommitCommand, TabletCommand, TabletCommandEnvelope,
+        WriteEntry,
     },
     ids::{
         ClientRequestId, CommandKind, LogicalCommandId, RaftGroupId, ReplicaId, RequestId, TableId,
@@ -161,6 +162,14 @@ impl Workload {
     }
 
     fn command(&mut self) -> TabletCommand {
+        if self.random.below(40) == 0 {
+            let floor = self.clock.saturating_sub(40).max(1);
+            return TabletCommand::PruneTransactionStatuses(PruneTransactionStatuses {
+                floor: Timestamp(floor),
+                prune_below: Timestamp(floor.saturating_sub(self.random.below(80))),
+                resolved_tablet_ids: vec![TABLET.0],
+            });
+        }
         let choice = self.random.below(10);
         if choice >= 6
             && let Some(command) = self.finish()
@@ -210,6 +219,7 @@ impl Workload {
             TabletCommand::Commit(_) => CommandKind::Commit,
             TabletCommand::Rollback(_) => CommandKind::Rollback,
             TabletCommand::ResolveIntent(_) => CommandKind::ResolveIntent,
+            TabletCommand::PruneTransactionStatuses(_) => CommandKind::Catalog,
             _ => CommandKind::SingleShardCommit,
         };
         let client_id = 1 + u128::from(self.sequence % 3);
@@ -438,6 +448,11 @@ fn run(seed: u64) {
         store.advance_gc_safe_point(Timestamp(safe_point));
     }
     assert!(recovered_from_tables > 40);
+    let pruned = outcomes
+        .iter()
+        .filter(|o| o.contains("PruneTransactionStatuses"))
+        .count();
+    assert!(pruned > 20, "{pruned} prunes");
     let accepted = outcomes.iter().filter(|o| o.starts_with("Ok")).count();
     assert!(accepted > outcomes.len() / 3, "{accepted} accepted");
 }
