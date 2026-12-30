@@ -1022,3 +1022,22 @@ fn gc_protection_admission_blocks_safe_point_until_registration_finishes() {
         .expect("safe-point sweep did not enter after transaction admission");
     sweep.join().unwrap();
 }
+
+#[test]
+fn a_panic_during_gc_publication_fences_readers_and_refuses_new_ones() {
+    let tracker = GcProtectionTracker::default();
+    assert!(tracker.register(TxnId(1), Timestamp(20), 1_000));
+    let publisher = tracker.clone();
+    let panicked = std::thread::spawn(move || {
+        publisher.register_with_publish(TxnId(2), Timestamp(10), 1_000, 0, 500, |_| {
+            panic!("publication stopped halfway")
+        })
+    })
+    .join();
+    assert!(panicked.is_err());
+
+    let refused = tracker.register_with_publish(TxnId(3), Timestamp(30), 1_000, 0, 500, |_| Ok(()));
+    assert!(matches!(refused, Err(Error::RecoveryRequired { .. })));
+    assert!(!tracker.lease_health().load(Ordering::Acquire));
+    assert!(!tracker.release_local(TxnId(1)));
+}

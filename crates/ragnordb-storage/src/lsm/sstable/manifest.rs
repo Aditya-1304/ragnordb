@@ -109,13 +109,23 @@ impl TabletFiles {
         write().map_err(storage)
     }
 
+    /// A panic while publishing can leave the manifest ahead of the tables in
+    /// memory. Publishing again would drop tables, so only a restart may.
+    pub(super) fn publication_guard(&self) -> Result<MutexGuard<'_, ()>> {
+        self.publication
+            .lock()
+            .map_err(|_| storage("a thread panicked while publishing tables; restart to recover"))
+    }
+
     pub(super) fn publish(
         &self,
         table: Arc<Table>,
         edit: impl FnOnce(&mut Vec<Arc<Table>>, Arc<Table>) -> Vec<Arc<Table>>,
         flushed: Option<(u64, RecoveryFrontier)>,
     ) -> Result<bool> {
-        let _publication = lock(&self.publication);
+        let _publication = self.publication_guard().inspect_err(|_| {
+            let _ = fs::remove_file(&table.path);
+        })?;
         let (mut tables, frontier, closed) = {
             let state = lock(&self.state);
             (state.tables.clone(), state.frontier, state.closed)

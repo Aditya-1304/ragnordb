@@ -140,7 +140,7 @@ impl TabletFilesOwner {
         target: &Path,
         minimum_index: u64,
     ) -> Result<Option<TableCheckpoint>> {
-        let _publication = lock(&self.0.publication);
+        let _publication = self.0.publication_guard()?;
         let (tables, frontier) = {
             let state = lock(&self.0.state);
             if !state.published || state.closed {
@@ -203,10 +203,10 @@ impl TabletFilesOwner {
     }
 
     fn close(&self, discard: bool) {
-        let _publication = lock(&self.0.publication);
+        let publication = self.0.publication.lock();
         let mut state = lock(&self.0.state);
         state.closed = true;
-        if discard || !state.published {
+        if discard || (publication.is_ok() && !state.published) {
             for table in state.tables.drain(..) {
                 let _ = fs::remove_file(&table.path);
             }

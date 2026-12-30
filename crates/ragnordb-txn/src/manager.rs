@@ -1080,7 +1080,10 @@ where
         let reservation = self
             .provider
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map_err(|_| Error::RecoveryRequired {
+                reason: "a thread panicked while reserving timestamps; restart to recover"
+                    .to_string(),
+            })?
             .reserve_timestamps(Timestamp(requested_until))?;
         if reservation.reserved_from <= Timestamp(current)
             || reservation.reserved_until < Timestamp(requested_until)

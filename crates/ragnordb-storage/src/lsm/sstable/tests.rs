@@ -134,3 +134,40 @@ fn table_verification_detects_changed_content_and_reads_the_old_format() {
     fs::write(&path, &old).unwrap();
     assert!(previous.verify(root.path()).is_err());
 }
+
+#[test]
+fn an_interrupted_publication_blocks_later_ones_and_keeps_the_files() {
+    let root = tempfile::tempdir().unwrap();
+    let store = TableStore::open(root.path()).unwrap();
+    let owner = store.create(TabletStorageIdentity {
+        tablet_id: TabletId(1),
+        table_id: TableId(1),
+        raft_group_id: RaftGroupId(1),
+        replica_id: ReplicaId(1),
+    });
+    let mut generation = ImmutableMemtableGeneration::default();
+    generation.frontier = Some(RecoveryFrontier::ReplicatedTablet {
+        raft_group_id: RaftGroupId(1),
+        replica_id: ReplicaId(1),
+        applied_index: 1,
+        applied_term: 1,
+    });
+    owner.0.flush(&generation).unwrap();
+    let files = || fs::read_dir(&owner.0.directory).unwrap().count();
+    let durable = files();
+    lock(&owner.0.state).published = false;
+
+    let interrupted = owner.0.clone();
+    let publisher = thread::spawn(move || {
+        let _publication = interrupted.publication_guard().unwrap();
+        panic!("publication stopped halfway");
+    });
+    assert!(publisher.join().is_err());
+
+    assert!(owner.0.flush(&generation).is_err());
+    assert!(owner.checkpoint(&root.path().join("copy"), 0).is_err());
+    assert_eq!(files(), durable);
+    let directory = owner.0.directory.clone();
+    drop(owner);
+    assert_eq!(fs::read_dir(directory).unwrap().count(), durable);
+}

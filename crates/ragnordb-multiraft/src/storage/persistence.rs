@@ -10,7 +10,7 @@ use raft::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -353,10 +353,7 @@ impl<W> NodeRaftWal<W> {
     where
         W: RaftWal,
     {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| BatchAppendFailure::NotStaged(WalError::BrokenDurabilityContract))?;
+        let mut state = lock_for_append(&self.state)?;
 
         append_batch_and_sync_locked(&mut state, records)
     }
@@ -364,12 +361,11 @@ impl<W> NodeRaftWal<W> {
     /// Fence the shared persistence owner after a post-sync contract violation
     /// that makes the returned durable frontier untrustworthy.
     pub(crate) fn require_recovery(&self, reason: impl Into<String>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.recovery_required = true;
-            if let Some(gate) = &state.durability_gate {
-                gate.require_recovery(DurabilityFailureKind::RecoveryRequired, reason.into());
-            }
-        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        fence_owner(&mut state, reason);
     }
 }
 
@@ -445,10 +441,7 @@ impl<W: RaftWal> RaftWal for NodeRaftWalHandle<W> {
                 WalError::BrokenDurabilityContract,
             ));
         };
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| BatchAppendFailure::NotStaged(WalError::BrokenDurabilityContract))?;
+        let mut state = lock_for_append(&self.state)?;
 
         if !state.retention_floors.contains_key(&owner) {
             return Err(BatchAppendFailure::NotStaged(
@@ -512,6 +505,27 @@ impl<W: RaftWal> RaftWal for NodeRaftWalHandle<W> {
     }
 }
 
+fn fence_owner<W>(state: &mut NodeRaftWalState<W>, reason: impl Into<String>) {
+    state.recovery_required = true;
+    if let Some(gate) = &state.durability_gate {
+        gate.require_recovery(DurabilityFailureKind::RecoveryRequired, reason.into());
+    }
+}
+
+/// A panic inside an append leaves its durable outcome unknown to every writer
+/// of the shared WAL, not only to Raft.
+fn lock_for_append<W>(
+    state: &Mutex<NodeRaftWalState<W>>,
+) -> Result<MutexGuard<'_, NodeRaftWalState<W>>, BatchAppendFailure> {
+    state.lock().map_err(|poisoned| {
+        fence_owner(
+            &mut poisoned.into_inner(),
+            "a thread panicked while appending to the shared A-WAL",
+        );
+        BatchAppendFailure::NotStaged(WalError::BrokenDurabilityContract)
+    })
+}
+
 fn append_batch_and_sync_locked<W: RaftWal>(
     state: &mut NodeRaftWalState<W>,
     records: &[(RecordType, &[u8])],
@@ -534,13 +548,7 @@ fn append_batch_and_sync_locked<W: RaftWal>(
             .err()
             .is_some_and(|error| error.wal_error().requires_recovery())
     {
-        state.recovery_required = true;
-        if let Some(gate) = &state.durability_gate {
-            gate.require_recovery(
-                DurabilityFailureKind::RecoveryRequired,
-                "shared A-WAL Raft persistence outcome is uncertain",
-            );
-        }
+        fence_owner(state, "shared A-WAL Raft persistence outcome is uncertain");
     }
     result
 }

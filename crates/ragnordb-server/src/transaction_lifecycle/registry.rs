@@ -120,15 +120,19 @@ impl TransactionLifecycleRegistry {
         })
     }
 
+    fn admission_state(&self) -> Result<MutexGuard<'_, RegistryState>> {
+        self.state.lock().map_err(|_| Error::RecoveryRequired {
+            reason: "a thread panicked while changing the transaction registry; restart to recover"
+                .to_string(),
+        })
+    }
+
     pub(super) fn prepare_primary_status(
         &self,
         status: &TxnStatusRecord,
         now_ms: u64,
     ) -> Result<TxnStatusRecord> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.admission_state()?;
         if let Some(existing) = state
             .active
             .get(&status.txn_id)
@@ -222,10 +226,7 @@ impl TransactionLifecycleRegistry {
         txn_id: TxnId,
         footprint: TransactionFootprint,
     ) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.admission_state()?;
         if let Some(tracked) = state.active.get_mut(&txn_id) {
             tracked.write_keys = footprint.write_keys;
             tracked.write_bytes = footprint.write_bytes;
@@ -293,11 +294,10 @@ impl TransactionLifecycleRegistry {
     }
 
     pub fn is_active(&self, txn_id: TxnId) -> bool {
+        // Unknown ownership must keep the transaction's history pin.
         self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .active
-            .contains_key(&txn_id)
+            .map_or(true, |state| state.active.contains_key(&txn_id))
     }
 
     pub(super) fn heartbeat_candidates(

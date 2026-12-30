@@ -786,3 +786,32 @@ fn external_shared_wal_fence_stops_every_raft_writer() {
             if source.requires_recovery()
     ));
 }
+
+struct PanickingWal;
+
+impl RaftWal for PanickingWal {
+    fn append_batch_and_sync(
+        &mut self,
+        _records: &[(RecordType, &[u8])],
+    ) -> Result<BatchAppendResult, BatchAppendFailure> {
+        panic!("append stopped halfway")
+    }
+}
+
+#[test]
+fn a_panic_during_an_append_fences_every_wal_writer() {
+    let gate = DurabilityGate::new();
+    let owner = NodeRaftWal::with_durability_gate(PanickingWal, gate.clone());
+    let appender = owner.clone();
+    assert!(
+        std::thread::spawn(move || appender.append_batch_and_sync(&[]))
+            .join()
+            .is_err()
+    );
+    assert!(matches!(
+        owner.append_batch_and_sync(&[]),
+        Err(BatchAppendFailure::NotStaged(_))
+    ));
+    assert!(owner.recovery_required());
+    assert!(!gate.is_healthy());
+}

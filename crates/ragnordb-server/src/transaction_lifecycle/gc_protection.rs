@@ -52,7 +52,19 @@ impl GcProtectionTracker {
     pub(super) fn admission_guard(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
         self.admission
             .write()
-            .expect("GC protection admission lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A panic while changing the tracker leaves the published floor unknown.
+    /// Fence every protected reader and refuse further transitions.
+    fn lock_state(&self) -> Result<MutexGuard<'_, GcProtectionTrackerState>> {
+        self.state.lock().map_err(|_| {
+            self.lease_healthy.store(false, Ordering::Release);
+            Error::RecoveryRequired {
+                reason: "a thread panicked while changing GC protection; restart to recover"
+                    .to_string(),
+            }
+        })
     }
 
     #[cfg(test)]
@@ -74,7 +86,7 @@ impl GcProtectionTracker {
     where
         F: FnOnce(GcProtectionPublication) -> Result<()>,
     {
-        let mut state = self.state.lock().expect("GC protection tracker poisoned");
+        let mut state = self.lock_state()?;
 
         // A duplicate attempt belongs to the existing admission and must not
         // replace that transaction's snapshot timestamp.
@@ -182,7 +194,9 @@ impl GcProtectionTracker {
     /// remains conservative until the background reconciler raises or releases
     /// it after the configured idle grace period.
     pub(super) fn release_local(&self, txn_id: TxnId) -> bool {
-        let mut state = self.state.lock().expect("GC protection tracker poisoned");
+        let Ok(mut state) = self.lock_state() else {
+            return false;
+        };
         if state.active.remove(&txn_id).is_none() {
             return false;
         }
@@ -207,7 +221,7 @@ impl GcProtectionTracker {
     where
         F: FnOnce(GcProtectionPublication) -> Result<()>,
     {
-        let mut state = self.state.lock().expect("GC protection tracker poisoned");
+        let mut state = self.lock_state()?;
         let publication = match state.active.values().min().copied() {
             Some(floor) => {
                 state.idle_since = None;
@@ -302,7 +316,7 @@ impl GcProtectionTracker {
     where
         F: FnOnce() -> Result<()>,
     {
-        let mut state = self.state.lock().expect("GC protection tracker poisoned");
+        let mut state = self.lock_state()?;
         let Some(previous_deadline_ms) = state.published_deadline_ms else {
             return Ok(false);
         };

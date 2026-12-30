@@ -23,7 +23,7 @@ connected end to end.
 | `ragnordb-sql` | working | `sqlparser-rs` adapter, semantic analyzer, binder, typed expressions, wildcard expansion, unsupported-SQL rejection, and parser-independent logical planning |
 | `ragnordb-catalog` | working durably | Immutable schema snapshots, stable table/column/node/tablet identities, deterministic table enumeration, primary-key metadata, metadata lifecycle publication, and recovery-safe allocator restoration |
 | `ragnordb-txn` | working durably | Monotonic local transaction IDs and timestamps, snapshot start timestamps, deterministic ordered write sets, complete commit preflight, serialized WAL-before-MVCC commit coordination, and recovery-restored allocator floors |
-| `ragnordb-storage` | working durably | Canonical ordered keys, in-memory MVCC, versioned database WAL records, A-WAL adapters, semantic replay, checksummed snapshot files, checkpoint publication, retention pins, and fail-closed recovery validation |
+| `ragnordb-storage` | working durably | Canonical ordered keys, in-memory MVCC, an LSM engine with memtables, sorted tables, compaction and MVCC garbage collection, versioned database WAL records, A-WAL adapters, semantic replay, checksummed snapshot files, checkpoint publication, retention pins, and fail-closed recovery validation |
 | `ragnordb-tablet` | working durably | Tablet ownership validation, point reads, ordered scans, read-your-writes overlays, statement-level mutation batches, replicated command/state-machine interfaces, snapshot state, and atomic local commits |
 | `ragnordb-exec` | working durably | Logical-plan execution, expression evaluation, local and routed tablet access paths, typed results, detached distributed execution views, autocommit and explicit transactions, and durable commit/failure integration |
 | `ragnordb-server` | working durably | Exclusive data-directory ownership, private startup recovery, SQL gateway, V1/V2 protocol handling, metadata bootstrap, MultiRaft runtime, immutable schema/routing publication, evented RPC dispatch, lifecycle control, `/status`, `/status/groups`, and `/metrics` |
@@ -31,7 +31,7 @@ connected end to end.
 | `ragnordb-multiraft` | working | Many Raft groups per process, fixed ownership reactors, fair group scheduling, sparse timers, bounded message/proposal/apply queues, shared A-WAL persistence, Ready ordering, snapshots, membership, ReadIndex, leadership transfer, status, and recovery fencing |
 | A-WAL | integrated | Exact append extents, append-and-sync, typed failure outcomes, segmented recovery, retention pins, pruning, and the shared persistence authority for local database and Raft records |
 | Raft | integrated | Election, replication, current-term commit, ReadIndex, ConfState, snapshots, leadership transfer, crash/restart recovery, and deterministic transport are hosted by RagnorDB's MultiRaft runtime |
-| Bloom Bloom | integrated dependency | Serialization and deserialization are smoke-tested; immutable-segment filtering is outside the current mutable MVCC path |
+| Bloom Bloom | integrated dependency | Each sorted table carries a filter that lets point reads skip it |
 
 The complete workspace test suite covers unit, integration, TCP, MVCC,
 transaction, WAL, checkpoint, recovery, inspection, metadata, replicated
@@ -90,8 +90,8 @@ The architecture belongs to the same broad family as CockroachDB and TiDB/TiKV:
 - metadata and timestamp allocation are themselves replicated;
 - transactions carry stable start and commit timestamps;
 - client requests carry stable logical identity across routes and retries;
-- cross-tablet transaction coordination is deliberately not advertised as a
-  current guarantee;
+- transactions that write several tablets use a prewrite, commit and
+  intent-resolution protocol;
 - storage recovery and consensus recovery share one authoritative log model.
 
 The goal is not to imitate the surface syntax of those systems. The goal is to
@@ -192,9 +192,10 @@ data/n1/
     └── snapshot-<snapshot-id>.ragnor
 ```
 
-The live catalog and MVCC maps remain in memory for execution speed, but every
-acknowledged catalog change and data mutation is recoverable from A-WAL or from
-a validated checkpoint plus its WAL suffix.
+In this single-node mode the catalog and MVCC maps stay in memory; every
+acknowledged change is recoverable from A-WAL or from a validated checkpoint
+plus its WAL suffix. Replicated tablets instead flush memtables to sorted tables
+on disk and recover from those tables plus the retained Raft log.
 
 For a replicated cluster, start each configured node with its validated TOML
 file:
@@ -328,7 +329,7 @@ SELECT id, name FROM users WHERE id = 1;
 COMMIT;
 ```
 
-The `SELECT` inside the transaction sees `"Ada Lovelace"` before commit. The
+The `SELECT` inside the transaction sees `"Aditya Mandal"` before commit. The
 pending update lives in the transaction's ordered write set, and the tablet
 checks that write set before consulting committed MVCC state.
 
@@ -342,7 +343,7 @@ ROLLBACK;
 SELECT id, name FROM users WHERE id = 1;
 ```
 
-The final query still returns `"Ada Lovelace"`.
+The final query still returns `"Aditya Mandal"`.
 
 Inspect the catalog:
 
@@ -514,6 +515,11 @@ panicking or wrapping.
 - Replicated command decoding and deterministic state-machine application.
 - Tablet snapshots with applied-index and identity validation.
 - Linearizable leader reads through Raft ReadIndex.
+- Replicated tablets on an LSM engine: bounded memtables, checksummed sorted
+  tables, atomic manifest replacement, compaction, and garbage collection of
+  versions below the protected safe point.
+- One node-wide memory budget and a free-disk reserve that refuse user writes
+  before the node runs out.
 
 ### Server and protocol
 
@@ -1018,7 +1024,7 @@ owner.
 
 ### MVCC uses `default`, `lock`, and `write`
 
-The in-memory engine models three logical maps:
+Both storage engines model three logical maps:
 
 ```text
 default/{row_key}/{start_ts} -> encoded row
@@ -1164,19 +1170,16 @@ local tablet together.
 This is a deliberately narrow contract. Transactional schema changes require
 metadata coordination and an explicit schema-evolution protocol.
 
-### Cross-table writes fail before being claimed as atomic
+### One statement writes one tablet; one transaction may write several
 
-The local transaction type can technically buffer encoded rows from more than
-one table. The current executor refuses to commit a write set spanning multiple
-tablets.
+A statement whose rows belong to more than one tablet is rejected before it
+buffers anything. An explicit transaction may write several replicated tablets:
+it prewrites every participant, commits its primary, and then resolves the
+remaining intents. After a crash, readers and the cleaner decide leftover
+intents from the primary's durable status.
 
-A cross-table transaction requires coordination between independent owners. In
-the distributed design that means prewrite, transaction status, commit,
-rollback, retry, and crash recovery.
-
-Locally applying tablet A and then tablet B would create a partial-commit window
-and teach callers a guarantee the current distributed engine does not provide.
-The current engine returns a clear unsupported error instead.
+Local compatibility tables have no such coordinator, so a write set spanning
+several of them is refused instead of being applied one tablet at a time.
 
 ### Ordered storage encoding is not protobuf encoding
 
@@ -1809,6 +1812,10 @@ The configuration model validates cluster identity, bootstrap, static seed
 membership, dedicated snapshot addresses, placement labels, connection limits,
 snapshot limits, and reactor counts before startup.
 
+`memory_limit_bytes` (default 2 GiB, minimum 512 MiB) sets the node memory
+budget. `disk_reserve_bytes` (default 1 GiB, 0 disables the check) is the free
+space kept for commits and compaction.
+
 Unknown fields, duplicate seed identities, duplicate addresses, zero node IDs,
 empty cluster identities, invalid port derivation, zero connection limits, and
 zero reactor counts are rejected. Replicated tablet state is assigned to this
@@ -1897,11 +1904,10 @@ transport are integrated and covered by focused tests.
 - a branchless missing-heavy lookup path.
 
 
-Bloom filters do not belong in the current in-memory MVCC path. They are
-available for immutable sorted-segment integration, while the live mutable
-state machine performs exact MVCC lookups.
+Each sorted table stores one filter over its keys. Memtables and the
+single-node in-memory path perform exact lookups without a filter.
 
-The intended read contract is:
+The read contract is:
 
 ```text
 Bloom says false -> skip this segment
@@ -1916,10 +1922,10 @@ A Bloom result is never proof that a row exists.
 
 ### Database durability today
 
-The execution state is memory-resident, but acknowledged catalog and MVCC
-changes are durable. The local compatibility path uses database WAL records;
-the replicated path uses Raft log, hard-state, and snapshot records persisted
-through the same A-WAL authority.
+The single-node path keeps execution state in memory and recovers it from
+database WAL records and checkpoints. The replicated path persists Raft log,
+hard-state, and snapshot records through the same A-WAL authority and flushes
+tablet state to sorted tables; the Raft log is pruned only behind that state.
 
 A successful mutating statement means one of two explicit contracts:
 
@@ -2187,8 +2193,8 @@ key-value layer. Its keyspace is split into ranges, each replicated by Raft.
 RagnorDB follows a similar separation between SQL, transaction, distribution,
 replication, and storage. Its current implementation includes metadata-backed
 ordered tablet routing, replicated single-tablet commands, Raft quorum/apply,
-and retry-safe request identity; cross-tablet atomic transactions and
-serializable transactions are not claimed.
+retry-safe request identity, and cross-tablet commit under snapshot isolation.
+Serializable transactions are not claimed.
 
 The value of the comparison is structural. RagnorDB's `Tablet`, router,
 metadata group, and one-log rule make distribution extend the local engine
@@ -2202,7 +2208,7 @@ uses a Percolator-derived transaction protocol.
 
 This is the closest reference for RagnorDB's transaction architecture.
 
-RagnorDB already implements the local form of:
+RagnorDB stores the same three record families:
 
 ```text
 default/{key}/{start_ts}
@@ -2210,17 +2216,9 @@ lock/{key}
 write/{key}/{commit_ts}
 ```
 
-The following distributed-transaction features are not current guarantees:
-
-- metadata-backed timestamps;
-- prewrite;
-- durable locks;
-- transaction status;
-- primary and secondary commit;
-- rollback records;
-- intent resolution;
-- participant heartbeats;
-- abandoned-transaction cleanup.
+It also implements metadata-backed timestamps, prewrite with durable locks,
+transaction status on the primary, secondary commit, rollback records, intent
+resolution, heartbeats, and cleanup of abandoned transactions.
 
 RagnorDB is not implementing TiKV compatibility. It is using the same family of
 ideas because they provide explicit failure and recovery states for distributed
@@ -2237,7 +2235,7 @@ storage.
 
 RagnorDB borrows those mechanics where they fit but not Cassandra's transaction
 or replication model. The current system is transactional SQL with Raft-backed
-ownership and explicit single-tablet atomicity.
+ownership and atomic commit within and across tablets.
 
 ### FoundationDB
 
@@ -2339,7 +2337,10 @@ That gives RagnorDB several concrete engineering themes:
 | Commit preflight | The complete batch is validated before timestamp allocation or WAL append |
 | Local commit durability | Success requires A-WAL durability through the commit record's exact `end_lsn` |
 | Replicated commit durability | Success requires Raft persistence, quorum commit, ordered apply, and the applied result |
-| Commit atomicity | One local or replicated tablet durably records and applies the complete batch or none |
+| Commit atomicity | One tablet durably records and applies the complete batch or none; an explicit transaction over several replicated tablets commits or aborts as a whole |
+| Tablet storage | Sorted tables and the manifest are checksummed; crash recovery and an in-memory reference engine are compared in tests |
+| Interrupted state changes | A panic while changing the executor, shared WAL, published tables, GC protection, or timestamp reservations stops the affected work until restart |
+| Resource limits | User requests are refused with `RESOURCE_EXHAUSTED` when the node memory budget or disk reserve is reached |
 | Conflict detection | Newer committed writes reject stale conflicting commits |
 | Unknown outcome | Post-staging I/O uncertainty is non-retryable and fail-stops writes until recovery |
 | Catalog durability | Metadata changes become visible only after the metadata command is committed and applied |
@@ -2368,7 +2369,8 @@ That gives RagnorDB several concrete engineering themes:
 
 ### Explicitly not claimed
 
-- cross-tablet atomic transactions;
+- one statement that writes several tablets;
+- behaviour on a completely full disk or after real power loss, which is untested;
 - serializable isolation;
 - strict serializability;
 - external consistency;
@@ -2378,7 +2380,6 @@ That gives RagnorDB several concrete engineering themes:
 - online schema changes;
 - PostgreSQL wire compatibility;
 - arbitrary SQL support;
-- automatic checkpoint scheduling;
 - an online WAL inspector;
 - backup, archive, or point-in-time recovery;
 - production-ready security;
@@ -2898,7 +2899,6 @@ The following capabilities are outside the current implementation boundary:
 - safe follower reads;
 - PostgreSQL-compatible wire support;
 - prepared statements;
-- streaming result frames;
 - cost-based query optimization;
 - joins and aggregation;
 - online schema changes;
@@ -2909,7 +2909,7 @@ The following capabilities are outside the current implementation boundary:
 
 They are intentionally not presented as current guarantees. The supported
 system boundary is the SQL frontend, metadata and ordered tablet routing,
-single-tablet MVCC transactions, replicated Raft apply, A-WAL durability,
+MVCC transactions, replicated Raft apply, A-WAL durability, LSM tablet storage,
 recovery, and bounded operational control described above.
 
 ---

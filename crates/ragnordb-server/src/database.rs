@@ -13,8 +13,9 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, LockResult, Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock, RwLockReadGuard,
+        RwLockWriteGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -26,7 +27,7 @@ use ragnordb_catalog::Catalog;
 use ragnordb_common::{
     Error, Result,
     command_codec::SingleShardCommitCommand,
-    durability::DurabilityGate,
+    durability::{DurabilityFailureKind, DurabilityGate},
     ids::{NodeId, RequestId, TableId, Timestamp, TxnId},
     proto::snapshot as snapshot_proto,
 };
@@ -124,12 +125,19 @@ impl DatabaseServices {
             let mut adapter = SharedTransactionManagerAdapter { manager };
             operation(&mut adapter)
         } else {
-            let mut manager = self
-                .transaction_manager
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut manager = fail_closed(
+                &self.durability_gate,
+                "transaction manager",
+                self.transaction_manager.lock(),
+            )?;
             operation(&mut **manager)
         }
+    }
+
+    fn gc_lease_state(&self) -> Option<(Arc<AtomicBool>, Arc<AtomicU64>, u64)> {
+        self.transaction_runtime
+            .as_ref()
+            .map(|runtime| runtime.gc_protection_lease_state())
     }
 
     fn begin_transaction(&self) -> Result<ragnordb_txn::Transaction> {
@@ -196,11 +204,7 @@ impl DatabaseServices {
                 Ok(())
             }
             Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                let mut executor = poisoned.into_inner();
-                let _ = executor.refresh_metadata_catalog_changed()?;
-                self.published_view_generation
-                    .store(executor.published_view().generation(), Ordering::Release);
-                Ok(())
+                fail_closed(&self.durability_gate, "SQL executor", Err(poisoned)).map(drop)
             }
         }
     }
@@ -274,16 +278,102 @@ impl DatabaseServices {
         self.published_view_generation.load(Ordering::Acquire)
     }
 
+    fn read_executor(&self) -> Result<RwLockReadGuard<'_, LocalExecutor>> {
+        fail_closed(&self.durability_gate, "SQL executor", self.executor.read())
+    }
+
+    fn write_executor(&self) -> Result<RwLockWriteGuard<'_, LocalExecutor>> {
+        fail_closed(&self.durability_gate, "SQL executor", self.executor.write())
+    }
+
+    /// Detach metadata-table work from the executor lock; only compatibility
+    /// tables keep the guard, which must be dropped before commit.
+    fn statement_executor(&self, plan: &Plan) -> Result<StatementExecutor<'_>> {
+        let executor = self.read_executor()?;
+        let remote =
+            data_plan_table_id(plan).is_some_and(|table_id| executor.is_metadata_table(table_id));
+        Ok(if remote {
+            StatementExecutor::Detached(Box::new(executor.detached_remote_execution_view()))
+        } else {
+            StatementExecutor::Shared(executor)
+        })
+    }
+
     fn plan_statement(&self, sql: &str) -> Result<Plan> {
-        let executor = self
-            .executor
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let schema = executor.schema_snapshot();
-        let parsed = parse_one(sql)?;
-        drop(executor);
-        let bound = analyze(&parsed, schema.as_ref())?;
+        let schema = self.read_executor()?.schema_snapshot();
+        let bound = analyze(&parse_one(sql)?, schema.as_ref())?;
         Ok(plan(bound))
+    }
+
+    /// The single outer boundary of every distributed statement: admission,
+    /// planning, the final read-lease check, durability classification and
+    /// metrics happen here on every path.
+    fn run_statement<R>(
+        &self,
+        session: &mut SqlSession,
+        sql: &str,
+        statement: impl FnOnce(&mut SqlSession, Plan) -> Result<R>,
+    ) -> Result<R> {
+        let result = self.run_admitted_statement(session, sql, statement);
+        if let Err(error) = &result {
+            self.durability_gate.observe_error(error);
+        }
+        self.record_timestamp_metrics();
+        result
+    }
+
+    fn run_admitted_statement<R>(
+        &self,
+        session: &mut SqlSession,
+        sql: &str,
+        statement: impl FnOnce(&mut SqlSession, Plan) -> Result<R>,
+    ) -> Result<R> {
+        session.set_tablet_request_gc_protection_health(self.gc_lease_state(), false);
+        self.durability_gate.ensure_healthy()?;
+        self.refresh_metadata_catalog()?;
+        let plan = self.plan_statement(sql)?;
+        let protected = session.has_active_transaction()
+            && (data_plan_table_id(&plan).is_some() || matches!(plan, Plan::Commit));
+        let read = matches!(plan, Plan::Select(_));
+        if protected {
+            session.set_tablet_request_gc_protection_health(self.gc_lease_state(), true);
+            session.remaining_tablet_request_timeout()?;
+        }
+        let result = statement(session, plan)?;
+        if read {
+            session.remaining_tablet_request_timeout()?;
+        }
+        Ok(result)
+    }
+
+    /// Run one statement in its own transaction. The history pin is released
+    /// on every exit unless durable recovery state took it over.
+    fn run_autocommit<R>(
+        &self,
+        session: &mut SqlSession,
+        statement: impl FnOnce(&mut SqlSession, &mut ragnordb_txn::Transaction) -> Result<R>,
+    ) -> Result<R> {
+        let mut transaction = self.with_gc_protection_admission(|| {
+            let mut transaction = self.begin_transaction()?;
+            transaction.set_footprint_policy(
+                self.transaction_runtime
+                    .as_ref()
+                    .map_or_else(Default::default, |runtime| runtime.config.footprint),
+            )?;
+            if let Some(runtime) = &self.transaction_runtime {
+                runtime.register_gc_protection(transaction.id(), transaction.start_ts())?;
+            }
+            Ok(transaction)
+        })?;
+        let _gc_protection_ownership = self
+            .transaction_runtime
+            .as_ref()
+            .map(|runtime| runtime.gc_protection_ownership(transaction.id()));
+        session.set_tablet_request_gc_protection_health(self.gc_lease_state(), true);
+        session.remaining_tablet_request_timeout()?;
+        let result = statement(session, &mut transaction)?;
+        let _ = self.commit_transaction(transaction, session.request_context_mut())?;
+        Ok(result)
     }
 
     /// Execute one distributed SQL statement after the frontend has acquired a
@@ -302,33 +392,7 @@ impl DatabaseServices {
         logical_request_id: Option<ragnordb_common::ids::ClientRequestId>,
         metadata_timeout: std::time::Duration,
     ) -> Result<ExecutionResult> {
-        let gc_protection_lease_state = self
-            .transaction_runtime
-            .as_ref()
-            .map(|runtime| runtime.gc_protection_lease_state());
-        session.set_tablet_request_gc_protection_health(gc_protection_lease_state.clone(), false);
-        self.durability_gate.ensure_healthy()?;
-        self.refresh_metadata_catalog()?;
-        let plan = self.plan_statement(sql)?;
-        let gc_protection_required = matches!(
-            &plan,
-            Plan::Insert(_) | Plan::Select(_) | Plan::Update(_) | Plan::Delete(_)
-        ) || matches!(&plan, Plan::Commit)
-            && session.has_active_transaction();
-        let gc_protected_read = matches!(&plan, Plan::Select(_));
-        let existing_transaction_requires_protection =
-            gc_protection_required && session.has_active_transaction();
-        session.set_tablet_request_gc_protection_health(
-            gc_protection_lease_state.clone(),
-            existing_transaction_requires_protection,
-        );
-
-        let protection_check = if existing_transaction_requires_protection {
-            session.remaining_tablet_request_timeout().map(|_| ())
-        } else {
-            Ok(())
-        };
-        let result = protection_check.and_then(|()| match plan {
+        self.run_statement(session, sql, |session, plan| match plan {
             Plan::Begin => {
                 let _timer = crate::metrics::HistogramTimer::start("ragnordb_txn_begin_seconds");
                 self.with_gc_protection_admission(|| {
@@ -369,10 +433,7 @@ impl DatabaseServices {
                 Ok(ExecutionResult::Query(snapshot.into_result_set()))
             }
             Plan::ShowTables => {
-                let executor = self
-                    .executor
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let executor = self.read_executor()?;
                 executor.execute_show_tables_read_only()
             }
             Plan::CreateTable(create_plan) => {
@@ -395,10 +456,7 @@ impl DatabaseServices {
                         metadata_timeout.min(remaining)
                     };
                     let topology = {
-                        let executor = self
-                            .executor
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let executor = self.read_executor()?;
                         let detached = executor.detached_remote_execution_view();
                         drop(executor);
                         detached.prepare_create_table_with_metadata_and_identity(
@@ -408,10 +466,7 @@ impl DatabaseServices {
                             metadata_timeout,
                         )?
                     };
-                    let mut executor = self
-                        .executor
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut executor = self.write_executor()?;
                     let result = executor.install_metadata_table_topology(topology);
                     if result.is_ok() {
                         self.published_view_generation
@@ -435,84 +490,21 @@ impl DatabaseServices {
                 })
             }
             data_plan @ (Plan::Insert(_) | Plan::Select(_) | Plan::Update(_) | Plan::Delete(_)) => {
-                let detached_executor = {
-                    let executor = self
-                        .executor
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    data_plan_table_id(&data_plan)
-                        .filter(|table_id| executor.is_metadata_table(*table_id))
-                        .map(|_| executor.detached_remote_execution_view())
-                };
                 if session.has_active_transaction() {
-                    if let Some(executor) = detached_executor.as_ref() {
-                        session.execute_data_plan_with_shared_executor(data_plan, executor)
-                    } else {
-                        let executor = self
-                            .executor
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        session.execute_data_plan_with_shared_executor(data_plan, &executor)
-                    }
+                    let executor = self.statement_executor(&data_plan)?;
+                    session.execute_data_plan_with_shared_executor(data_plan, &executor)
                 } else {
-                    let mut transaction = self.with_gc_protection_admission(|| {
-                        let mut transaction = self.begin_transaction()?;
-                        transaction.set_footprint_policy(
-                            self.transaction_runtime
-                                .as_ref()
-                                .map_or_else(Default::default, |runtime| runtime.config.footprint),
-                        )?;
-                        if let Some(runtime) = &self.transaction_runtime {
-                            runtime
-                                .register_gc_protection(transaction.id(), transaction.start_ts())?;
-                        }
-                        Ok(transaction)
-                    })?;
-                    let transaction_id = transaction.id();
-                    let _gc_protection_ownership = self
-                        .transaction_runtime
-                        .as_ref()
-                        .map(|runtime| runtime.gc_protection_ownership(transaction_id));
-                    session.set_tablet_request_gc_protection_health(
-                        gc_protection_lease_state.clone(),
-                        true,
-                    );
-                    session.remaining_tablet_request_timeout()?;
-                    let statement_result = {
-                        if let Some(executor) = detached_executor.as_ref() {
-                            executor.execute_data_plan_with_request_context(
+                    self.run_autocommit(session, |session, transaction| {
+                        self.statement_executor(&data_plan)?
+                            .execute_data_plan_with_request_context(
                                 data_plan,
-                                &mut transaction,
+                                transaction,
                                 session.request_context_mut(),
                             )
-                        } else {
-                            let executor = self
-                                .executor
-                                .read()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            executor.execute_data_plan_with_request_context(
-                                data_plan,
-                                &mut transaction,
-                                session.request_context_mut(),
-                            )
-                        }
-                    }?;
-                    let _ = self.commit_transaction(transaction, session.request_context_mut())?;
-                    Ok(statement_result)
+                    })
                 }
             }
-        });
-        let result = if gc_protected_read {
-            result.and_then(|result| session.remaining_tablet_request_timeout().map(|_| result))
-        } else {
-            result
-        };
-
-        if let Err(error) = &result {
-            self.durability_gate.observe_error(error);
-        }
-        self.record_timestamp_metrics();
-        result
+        })
     }
 
     fn commit_transaction(
@@ -583,10 +575,7 @@ impl DatabaseServices {
         }
 
         let (local_target, distributed_target) = {
-            let executor = self
-                .executor
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let executor = self.read_executor()?;
             (
                 executor.transaction_targets_local_table(&transaction)?,
                 executor.transaction_requires_distributed_coordination(&transaction)?,
@@ -594,10 +583,7 @@ impl DatabaseServices {
         };
         if local_target {
             request_context.check_active()?;
-            let mut executor = self
-                .executor
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut executor = self.write_executor()?;
             let commit_timestamp = self.allocate_commit_timestamp(transaction.start_ts())?;
             // Once the local commit method is entered, it owns the authoritative
             // durability outcome and must not be interrupted by later fencing.
@@ -605,10 +591,7 @@ impl DatabaseServices {
             executor.commit_transaction_outcome(transaction, commit_timestamp)
         } else {
             let executor = {
-                let executor = self
-                    .executor
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let executor = self.read_executor()?;
                 executor.detached_remote_execution_view()
             };
             if distributed_target {
@@ -704,117 +687,58 @@ impl DatabaseServices {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<QueryStreamSummary> {
-        let result = self.stream_select(session, sql, sink, max_rows, max_bytes);
-        if let Err(error) = &result {
-            self.durability_gate.observe_error(error);
-        }
-        result
-    }
-
-    fn stream_select(
-        &self,
-        session: &mut SqlSession,
-        sql: &str,
-        sink: &mut dyn QueryResultSink,
-        max_rows: usize,
-        max_bytes: usize,
-    ) -> Result<QueryStreamSummary> {
-        let gc_protection_lease_state = self
-            .transaction_runtime
-            .as_ref()
-            .map(|runtime| runtime.gc_protection_lease_state());
-        session.set_tablet_request_gc_protection_health(gc_protection_lease_state.clone(), false);
-        self.durability_gate.ensure_healthy()?;
-        self.refresh_metadata_catalog()?;
-        let plan = self.plan_statement(sql)?;
-        if !matches!(plan, Plan::Select(_)) {
-            return Err(Error::UnsupportedSql(
-                "streaming result mode currently supports SELECT only".to_string(),
-            ));
-        }
-        if session.has_active_transaction() {
-            session
-                .set_tablet_request_gc_protection_health(gc_protection_lease_state.clone(), true);
-            session.remaining_tablet_request_timeout()?;
-        }
-
-        let detached_executor = {
-            let executor = self
-                .executor
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            data_plan_table_id(&plan)
-                .filter(|table_id| executor.is_metadata_table(*table_id))
-                .map(|_| executor.detached_remote_execution_view())
-        };
-
-        let result = if session.has_active_transaction() {
-            if let Some(executor) = detached_executor.as_ref() {
-                session.execute_select_streaming_with_shared_executor(
-                    plan, executor, sink, max_rows, max_bytes,
-                )
-            } else {
-                let executor = self
-                    .executor
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.run_statement(session, sql, |session, plan| {
+            if !matches!(plan, Plan::Select(_)) {
+                return Err(Error::UnsupportedSql(
+                    "streaming result mode currently supports SELECT only".to_string(),
+                ));
+            }
+            if session.has_active_transaction() {
+                let executor = self.statement_executor(&plan)?;
                 session.execute_select_streaming_with_shared_executor(
                     plan, &executor, sink, max_rows, max_bytes,
                 )
+            } else {
+                self.run_autocommit(session, |session, transaction| {
+                    self.statement_executor(&plan)?.execute_select_streaming(
+                        plan,
+                        transaction,
+                        session.request_context_mut(),
+                        sink,
+                        max_rows,
+                        max_bytes,
+                    )
+                })
             }
-        } else {
-            let mut transaction = self.with_gc_protection_admission(|| {
-                let mut transaction = self.begin_transaction()?;
-                transaction.set_footprint_policy(
-                    self.transaction_runtime
-                        .as_ref()
-                        .map_or_else(Default::default, |runtime| runtime.config.footprint),
-                )?;
-                if let Some(runtime) = &self.transaction_runtime {
-                    runtime.register_gc_protection(transaction.id(), transaction.start_ts())?;
-                }
-                Ok(transaction)
-            })?;
-            let transaction_id = transaction.id();
-            let _gc_protection_ownership = self
-                .transaction_runtime
-                .as_ref()
-                .map(|runtime| runtime.gc_protection_ownership(transaction_id));
-            session.set_tablet_request_gc_protection_health(gc_protection_lease_state, true);
-            session.remaining_tablet_request_timeout()?;
-            let summary = {
-                if let Some(executor) = detached_executor.as_ref() {
-                    executor.execute_select_streaming(
-                        plan,
-                        &mut transaction,
-                        session.request_context_mut(),
-                        sink,
-                        max_rows,
-                        max_bytes,
-                    )?
-                } else {
-                    let executor = self
-                        .executor
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    executor.execute_select_streaming(
-                        plan,
-                        &mut transaction,
-                        session.request_context_mut(),
-                        sink,
-                        max_rows,
-                        max_bytes,
-                    )?
-                }
-            };
-            let _ = self.commit_transaction(transaction, session.request_context_mut())?;
-            Ok(summary)
-        };
-        let result =
-            result.and_then(|summary| session.remaining_tablet_request_timeout().map(|_| summary));
-        self.record_timestamp_metrics();
-        result
+        })
     }
+}
+
+enum StatementExecutor<'a> {
+    Detached(Box<LocalExecutor>),
+    Shared(RwLockReadGuard<'a, LocalExecutor>),
+}
+
+impl std::ops::Deref for StatementExecutor<'_> {
+    type Target = LocalExecutor;
+
+    fn deref(&self) -> &LocalExecutor {
+        match self {
+            Self::Detached(executor) => executor,
+            Self::Shared(executor) => executor,
+        }
+    }
+}
+
+/// A poisoned lock means a thread panicked halfway through changing `owner`.
+/// Stop the node's database work until recovery rebuilds it.
+fn fail_closed<T>(gate: &DurabilityGate, owner: &str, lock: LockResult<T>) -> Result<T> {
+    lock.map_err(|_| {
+        gate.require_recovery(
+            DurabilityFailureKind::RecoveryRequired,
+            format!("a thread panicked while changing the {owner}; restart to recover"),
+        )
+    })
 }
 
 fn data_plan_table_id(plan: &Plan) -> Option<TableId> {
@@ -1350,6 +1274,22 @@ impl LocalDatabase {
     }
 
     /// Update the SQL-visible MVCC mirror from one committed Raft command.
+    fn read_executor(&self) -> Result<RwLockReadGuard<'_, LocalExecutor>> {
+        fail_closed(&self.durability_gate, "SQL executor", self.executor.read())
+    }
+
+    fn write_executor(&self) -> Result<RwLockWriteGuard<'_, LocalExecutor>> {
+        fail_closed(&self.durability_gate, "SQL executor", self.executor.write())
+    }
+
+    fn transactions(&self) -> Result<StdMutexGuard<'_, Box<dyn TransactionManager + Send>>> {
+        fail_closed(
+            &self.durability_gate,
+            "transaction manager",
+            self.transaction_manager.lock(),
+        )
+    }
+
     pub(crate) fn apply_replicated_commit(
         &mut self,
         command: &SingleShardCommitCommand,
@@ -1360,26 +1300,18 @@ impl LocalDatabase {
             .first()
             .and_then(|write| ragnordb_storage::key::decode_row_key(&write.key).ok())
             .map(|row_key| row_key.table_id);
-        let result = if table_id.is_some_and(|table_id| {
-            self.executor
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_metadata_table(table_id)
-        }) {
+        let result = if let Some(table_id) = table_id
+            && self.read_executor()?.is_metadata_table(table_id)
+        {
             // Metadata-owned row state is authoritative in the replicated
             // tablet. The SQL gateway has no local MVCC mirror to publish, so
             // a follower only advances its allocator high-water floor.
             Ok(0)
         } else {
-            self.executor
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .apply_replicated_commit(command)
+            self.write_executor()?.apply_replicated_commit(command)
         };
         if result.is_ok() {
-            self.transaction_manager
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.transactions()?
                 .observe_replicated_high_water(command.txn_id, command.commit_timestamp);
         }
         if let Err(error) = &result {
@@ -1397,9 +1329,7 @@ impl LocalDatabase {
         command: &SingleShardCommitCommand,
     ) -> Result<()> {
         self.durability_gate.ensure_healthy()?;
-        self.transaction_manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.transactions()?
             .observe_replicated_high_water(command.txn_id, command.commit_timestamp);
         Ok(())
     }
@@ -1412,14 +1342,10 @@ impl LocalDatabase {
     ) -> Result<bool> {
         let (transaction_id, timestamp) = storage.allocator_high_water_marks();
         let installed = self
-            .executor
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_executor()?
             .install_replicated_storage(table_id, storage)?;
         if installed {
-            self.transaction_manager
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.transactions()?
                 .observe_replicated_high_water(transaction_id, timestamp);
         }
         Ok(installed)
@@ -1438,26 +1364,17 @@ impl LocalDatabase {
         // the cached definition before replaying the still-retained Raft entry,
         // so repeated installation must be an exact no-op.
         if self
-            .executor
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read_executor()?
             .catalog()
             .table_by_id(table_id)
             .is_some()
         {
-            self.transaction_manager
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.transactions()?
                 .observe_replicated_high_water(ragnordb_common::ids::TxnId(0), update_timestamp);
             return Ok(());
         }
-        self.executor
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .apply_replicated_catalog(command)?;
-        self.transaction_manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.write_executor()?.apply_replicated_catalog(command)?;
+        self.transactions()?
             .observe_replicated_high_water(ragnordb_common::ids::TxnId(0), update_timestamp);
         Ok(())
     }
@@ -1649,20 +1566,11 @@ impl LocalDatabase {
         metadata_timeout: std::time::Duration,
     ) -> Result<ExecutionResult> {
         self.durability_gate.ensure_healthy()?;
-        self.executor
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .refresh_metadata_catalog()?;
+        self.write_executor()?.refresh_metadata_catalog()?;
 
         let result = {
-            let mut executor = self
-                .executor
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut transaction_manager = self
-                .transaction_manager
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut executor = self.write_executor()?;
+            let mut transaction_manager = self.transactions()?;
 
             session.execute_sql_with_metadata_request_and_identity(
                 sql,
@@ -1693,18 +1601,9 @@ impl LocalDatabase {
         max_bytes: usize,
     ) -> Result<QueryStreamSummary> {
         self.durability_gate.ensure_healthy()?;
-        self.executor
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .refresh_metadata_catalog()?;
-        let mut executor = self
-            .executor
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut transaction_manager = self
-            .transaction_manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.write_executor()?.refresh_metadata_catalog()?;
+        let mut executor = self.write_executor()?;
+        let mut transaction_manager = self.transactions()?;
         let result = session.execute_sql_streaming(
             sql,
             &mut executor,
@@ -1732,25 +1631,16 @@ impl LocalDatabase {
             Error::Configuration("snapshot ID allocator is exhausted".to_string())
         })?;
 
-        let previous_timestamp = self
-            .transaction_manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .last_allocated_timestamp();
+        let previous_timestamp = self.transactions()?.last_allocated_timestamp();
 
         let snapshot_timestamp = if self.shared_transaction_manager.is_some() {
             previous_timestamp.max(Timestamp(1))
         } else {
-            self.transaction_manager
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.transactions()?
                 .allocate_commit_timestamp(previous_timestamp)?
         };
 
-        let executor = self
-            .executor
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let executor = self.read_executor()?;
         let tables = executor.capture_snapshot_tables()?;
         // durable runtimes use A-WAL's complete physical frontier. This includes
         // previously published checkpoint pointer and marker records, allowing
@@ -1765,11 +1655,7 @@ impl LocalDatabase {
             .unwrap_or_else(|| executor.replay_from_end_lsn());
         let max_table_id = executor.catalog().table_id_high_water_mark();
         drop(executor);
-        let max_transaction_id = self
-            .transaction_manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .last_allocated_transaction_id();
+        let max_transaction_id = self.transactions()?.last_allocated_transaction_id();
 
         self.next_snapshot_id = snapshot_id.checked_add(1);
 
@@ -2216,5 +2102,33 @@ mod tests {
             ExecutionResult::TransactionRolledBack { .. }
         ));
         assert!(!session.has_active_transaction());
+    }
+
+    #[test]
+    fn a_panic_while_changing_the_executor_stops_database_work() {
+        let mut database = LocalDatabase::new();
+        let services = database.database_services();
+        let executor = Arc::clone(&database.executor);
+        let writer = std::thread::spawn(move || {
+            let _executor = executor.write().unwrap();
+            panic!("executor writer stopped halfway");
+        });
+        assert!(writer.join().is_err());
+
+        let error = services
+            .execute_sql(
+                &mut SqlSession::with_client_id(95),
+                "SHOW TABLES",
+                None,
+                None,
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::RecoveryRequired { .. }));
+        assert!(!database.durability_gate().is_healthy());
+        assert!(matches!(
+            database.execute_sql(&mut SqlSession::with_client_id(96), "SHOW TABLES"),
+            Err(Error::RecoveryRequired { .. })
+        ));
     }
 }

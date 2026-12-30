@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -126,7 +126,7 @@ impl TransactionRuntime {
         self.gc_protection_tracker
             .admission
             .read()
-            .expect("GC protection admission lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn gc_protection_snapshot(&self) -> GcProtectionSnapshot {
