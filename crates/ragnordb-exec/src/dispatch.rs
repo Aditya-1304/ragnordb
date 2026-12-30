@@ -505,7 +505,7 @@ fn dispatch_error(error: Error) -> ParticipantDispatchError {
             reason: format!("participant leader changed to {leader_id:?}"),
         },
         Error::WriteConflict(reason) => ParticipantDispatchError::WriteConflict { reason },
-        Error::RequestOutcomeUnknown { identity } => {
+        Error::RequestOutcomeUnknown { identity } | Error::RequestIdExpired { identity } => {
             ParticipantDispatchError::OutcomeUnknown { reason: identity }
         }
         Error::StatementTimeout { timeout_ms } => ParticipantDispatchError::Unavailable {
@@ -570,7 +570,7 @@ fn submit_with_outcome_recovery(
         route,
         request_id.clone(),
         logical_command_id,
-        request_context.acknowledged_through(),
+        None,
         command.clone(),
         submit_timeout,
     ) {
@@ -603,7 +603,7 @@ fn submit_with_outcome_recovery(
                             route,
                             request_id,
                             logical_command_id,
-                            request_context.acknowledged_through(),
+                            None,
                             command,
                             timeout,
                         )

@@ -2194,3 +2194,79 @@ fn pruned_status_stays_gone_and_its_late_prewrite_is_rejected() {
     let current = prewrite(21, vec![local, 42]).0;
     apply(&mut restored, TabletCommand::Prewrite(current)).unwrap();
 }
+
+#[test]
+fn transaction_outcomes_are_pruned_and_late_commit_retries_expire() {
+    let mut state_machine = state_machine();
+    let mut index = 0;
+    let mut apply = |state_machine: &mut TabletStateMachine, id: LogicalCommandId, command| {
+        index += 1;
+        let request_id =
+            ragnordb_common::ids::request_id_for_logical_command(id, LOCAL_RAFT_GROUP_ID).unwrap();
+        let envelope = TabletCommandEnvelope::new_with_logical_command_id_and_ack(
+            request_id,
+            id,
+            LOCAL_TABLET_ID,
+            LOCAL_TABLET_EPOCH,
+            None,
+            command,
+        )
+        .unwrap();
+        state_machine.apply_committed_at(envelope, index, 1)
+    };
+    let commit = |id: i64| {
+        let key = encode_row_key(&make_row_key(TableId(9), &[Value::Int(id)]).unwrap()).unwrap();
+        (
+            LogicalCommandId::for_transaction(
+                TxnId(id as u64),
+                7,
+                8,
+                CommandKind::SingleShardCommit,
+            ),
+            TabletCommand::SingleShardCommit(SingleShardCommitCommand {
+                txn_id: TxnId(id as u64),
+                start_timestamp: Timestamp(id as u64),
+                commit_timestamp: Timestamp(id as u64 + 1),
+                writes: vec![WriteEntry {
+                    key,
+                    row: Some(test_row(id, "v")),
+                    op: WriteKind::Put,
+                }],
+            }),
+        )
+    };
+    for id in [10, 20] {
+        let (id, command) = commit(id);
+        apply(&mut state_machine, id, command).unwrap();
+    }
+    let (old, command) = commit(10);
+    let retry = apply(&mut state_machine, old, command.clone()).unwrap();
+    assert!(retry.deduplicated);
+    let prune = TabletCommand::PruneTransactionStatuses(PruneTransactionStatuses {
+        floor: Timestamp(20),
+        prune_below: Timestamp(20),
+        resolved_tablet_ids: vec![],
+    });
+    let prune_id = LogicalCommandId {
+        client_request_id: ClientRequestId {
+            client_id: u128::MAX,
+            session_epoch: 2,
+            request_sequence: 1,
+        },
+        command_ordinal: 1,
+        kind: CommandKind::Catalog,
+    };
+    apply(&mut state_machine, prune_id, prune).unwrap();
+    assert!(state_machine.logical_command_outcome(&old).is_none());
+    assert!(matches!(
+        apply(&mut state_machine, old, command),
+        Err(TabletCommandApplyError::RequestIdExpired { .. })
+    ));
+    let (recent, command) = commit(20);
+    assert!(
+        apply(&mut state_machine, recent, command)
+            .unwrap()
+            .deduplicated
+    );
+    assert_eq!(state_machine.tablet().stats().write_records, 2);
+}

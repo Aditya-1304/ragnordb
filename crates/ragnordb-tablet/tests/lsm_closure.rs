@@ -162,11 +162,11 @@ impl Workload {
     }
 
     fn command(&mut self) -> TabletCommand {
-        if self.random.below(40) == 0 {
+        if self.random.below(15) == 0 {
             let floor = self.clock.saturating_sub(40).max(1);
             return TabletCommand::PruneTransactionStatuses(PruneTransactionStatuses {
                 floor: Timestamp(floor),
-                prune_below: Timestamp(floor.saturating_sub(self.random.below(80))),
+                prune_below: Timestamp(floor.saturating_sub(self.random.below(20))),
                 resolved_tablet_ids: vec![TABLET.0],
             });
         }
@@ -223,12 +223,10 @@ impl Workload {
             _ => CommandKind::SingleShardCommit,
         };
         let client_id = 1 + u128::from(self.sequence % 3);
-        let envelope = TabletCommandEnvelope::new_with_logical_command_id_and_ack(
-            RequestId {
-                client_id,
-                sequence: self.sequence,
-                raft_group_id: GROUP,
-            },
+        let scoped = kind != CommandKind::Catalog && self.random.below(2) == 0;
+        let id = if scoped {
+            LogicalCommandId::for_transaction(TxnId(self.clock), 1, self.sequence, kind)
+        } else {
             LogicalCommandId {
                 client_request_id: ClientRequestId {
                     client_id,
@@ -237,10 +235,18 @@ impl Workload {
                 },
                 command_ordinal: 1,
                 kind,
+            }
+        };
+        let envelope = TabletCommandEnvelope::new_with_logical_command_id_and_ack(
+            RequestId {
+                client_id,
+                sequence: self.sequence,
+                raft_group_id: GROUP,
             },
+            id,
             TABLET,
             4,
-            (self.sequence > 30).then(|| self.sequence - 30),
+            (!scoped && self.sequence > 30).then(|| self.sequence - 30),
             command,
         )
         .unwrap();

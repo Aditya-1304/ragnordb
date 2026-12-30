@@ -211,6 +211,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             mvcc,
             transaction_status_edits,
             retry_floor_edits: Vec::new(),
+            logical_outcome_edits: Vec::new(),
         })
     }
 
@@ -323,6 +324,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             mvcc,
             transaction_status_edits,
             retry_floor_edits: Vec::new(),
+            logical_outcome_edits: Vec::new(),
         })
     }
 
@@ -346,6 +348,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             mvcc: MvccDelta::default(),
             transaction_status_edits,
             retry_floor_edits: Vec::new(),
+            logical_outcome_edits: Vec::new(),
         })
     }
 
@@ -379,6 +382,40 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 status: command.next_status,
             }],
             retry_floor_edits: Vec::new(),
+            logical_outcome_edits: Vec::new(),
+        })
+    }
+
+    pub(super) fn transaction_retry_expired(
+        &self,
+        id: &LogicalCommandId,
+        command: &TabletCommand,
+    ) -> Option<TabletCommandApplyError> {
+        let txn_id = id.transaction_id()?;
+        let floor = self.retry_floor(TRANSACTION_FLOOR_SESSION)?;
+        let decides = match command {
+            TabletCommand::SingleShardCommit(_) => true,
+            TabletCommand::Commit(commit) => {
+                commit.committed_status.is_some()
+                    && self.transaction_status_current(txn_id).is_none()
+            }
+            _ => false,
+        };
+        (decides && txn_id.0 < floor).then_some(TabletCommandApplyError::RequestIdExpired {
+            client_id: id.client_request_id.client_id,
+            session_epoch: id.client_request_id.session_epoch,
+            sequence: id.client_request_id.request_sequence,
+            acknowledged_through: floor,
+        })
+    }
+
+    fn outcome_is_staged(&self, id: &LogicalCommandId) -> bool {
+        self.staged_command_delta.as_ref().is_some_and(|delta| {
+            delta.logical_outcome_edits.iter().any(|edit| {
+                let (LogicalOutcomeEdit::Put { id: staged, .. }
+                | LogicalOutcomeEdit::Delete { id: staged }) = edit;
+                staged == id
+            })
         })
     }
 
@@ -411,6 +448,14 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             .take(STATUS_PRUNE_BATCH)
             .map(|(txn_id, _)| TxnStatusEdit::Delete { txn_id: *txn_id })
             .collect::<Vec<_>>();
+        let logical_outcome_edits = self
+            .logical_command_deduplication
+            .range(..LogicalCommandId::first_of_transaction(command.prune_below.0))
+            .map(|(id, _)| *id)
+            .filter(|id| id.transaction_id().is_some() && !self.outcome_is_staged(id))
+            .take(STATUS_PRUNE_BATCH)
+            .map(|id| LogicalOutcomeEdit::Delete { id })
+            .collect::<Vec<_>>();
         let (client_id, session_epoch) = TRANSACTION_FLOOR_SESSION;
         let retry_floor_edits = self
             .retry_floor(TRANSACTION_FLOOR_SESSION)
@@ -423,7 +468,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             .into_iter()
             .collect();
         PreparedTabletCommand {
-            result: if transaction_status_edits.is_empty() {
+            result: if transaction_status_edits.is_empty() && logical_outcome_edits.is_empty() {
                 TabletCommandApplyResult::Noop
             } else {
                 TabletCommandApplyResult::PruneTransactionStatuses
@@ -431,6 +476,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             mvcc: MvccDelta::default(),
             transaction_status_edits,
             retry_floor_edits,
+            logical_outcome_edits,
         }
     }
 
@@ -474,6 +520,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 status: aborted,
             }],
             retry_floor_edits: Vec::new(),
+            logical_outcome_edits: Vec::new(),
         })
     }
 

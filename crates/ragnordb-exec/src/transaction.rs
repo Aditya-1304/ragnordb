@@ -421,9 +421,22 @@ impl LocalExecutor {
         });
         metrics::histogram!("ragnordb_single_shard_command_construction_seconds")
             .record(command_construction_started.elapsed().as_secs_f64());
-        let request_id = request_context.next_command_request_id(route.raft_group_id)?;
-        let logical_command_id =
-            request_context.next_logical_command_id(CommandKind::SingleShardCommit)?;
+        let (request_id, logical_command_id) = if request_context.client_owns_identity {
+            (
+                request_context.next_command_request_id(route.raft_group_id)?,
+                request_context.next_logical_command_id(CommandKind::SingleShardCommit)?,
+            )
+        } else {
+            let id = participant_logical_command_id(
+                transaction.id(),
+                ParticipantCommandPhase::SingleShardCommit,
+                &commit_timestamp.0.to_be_bytes(),
+            )
+            .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+            let request_id = request_id_for_logical_command(id, route.raft_group_id)
+                .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+            (request_id, id)
+        };
         let submit_timeout = request_context.remaining_timeout()?;
         let outcome = match gateway.submit_command_with_identity_and_ack(
             &route,

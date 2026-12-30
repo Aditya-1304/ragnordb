@@ -281,6 +281,7 @@ pub struct TabletRequestContext {
     root_request_sequence: u64,
     next_command_ordinal: u32,
     pub(super) acknowledged_through: Option<u64>,
+    pub(super) client_owns_identity: bool,
 
     /// Process-local monotonic deadline for the current SQL statement.
     ///
@@ -358,6 +359,7 @@ impl TabletRequestContext {
             root_request_sequence: 1,
             next_command_ordinal: 1,
             acknowledged_through: None,
+            client_owns_identity: false,
             deadline,
             cancelled: Arc::new(AtomicBool::new(false)),
             gc_protection_lease_healthy: None,
@@ -432,6 +434,7 @@ impl TabletRequestContext {
         self.root_request_sequence = request_sequence;
         self.next_command_ordinal = 1;
         self.acknowledged_through = acknowledged_through;
+        self.client_owns_identity = true;
 
         // Request identity changes must never restart the statement budget.
         Ok(())

@@ -1088,6 +1088,7 @@ fn metadata_single_table_insert_submits_one_replicated_command() {
     );
     let mut manager = LocalTransactionManager::new();
     let mut transaction = manager.begin_transaction().unwrap();
+    let txn_id = transaction.id();
     let mut context = TabletRequestContext::new(88).unwrap();
 
     let result = executor
@@ -1107,8 +1108,7 @@ fn metadata_single_table_insert_submits_one_replicated_command() {
     assert_eq!(outcome.committed_writes, 1);
     assert_eq!(gateway.commands.lock().unwrap().len(), 1);
     let (request_id, command) = &gateway.commands.lock().unwrap()[0];
-    assert_eq!(request_id.client_id, 88);
-    assert_eq!(request_id.sequence, 1);
+    assert_eq!((request_id.client_id >> 64) as u64, txn_id.0);
     assert_eq!(request_id.raft_group_id, RaftGroupId(242));
     assert!(matches!(command, TabletCommand::SingleShardCommit(_)));
 }
@@ -1161,7 +1161,7 @@ fn metadata_replicated_commit_does_not_require_a_local_sql_mirror() {
 /// command sequence, so implicit autocommit sent its first commit with
 /// sequence two and the tablet rejected it as a gap.
 #[test]
-fn implicit_remote_commit_reuses_connection_request_identity() {
+fn implicit_remote_commit_uses_its_transaction_identity() {
     let (mut executor, gateway, _) = remote_executor();
     let mut session = SqlSession::with_client_id(99);
     let mut manager = LocalTransactionManager::new();
@@ -1186,9 +1186,11 @@ fn implicit_remote_commit_reuses_connection_request_identity() {
     assert_eq!(reads.len(), 1);
     assert_eq!(commands.len(), 1);
     assert_eq!(reads[0].client_id, 99);
-    assert_eq!(commands[0].0.client_id, 99);
     assert_eq!(reads[0].sequence, 1);
-    assert_eq!(commands[0].0.sequence, 1);
+    let TabletCommand::SingleShardCommit(commit) = &commands[0].1 else {
+        panic!("expected a single-shard commit");
+    };
+    assert_eq!((commands[0].0.client_id >> 64) as u64, commit.txn_id.0);
 }
 
 /// Realistic bug caught: a command response can be lost after the tablet

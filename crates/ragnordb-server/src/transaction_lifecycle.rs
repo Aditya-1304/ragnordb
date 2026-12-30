@@ -440,15 +440,7 @@ pub async fn run_gc_safe_point_loop(
 }
 
 fn maintenance_identity(txn_id: TxnId, sequence: u64, kind: CommandKind) -> LogicalCommandId {
-    LogicalCommandId {
-        client_request_id: ClientRequestId {
-            client_id: (u128::MAX << 64) | u128::from(txn_id.0),
-            session_epoch: txn_id.0.max(1),
-            request_sequence: sequence.max(1),
-        },
-        command_ordinal: 1,
-        kind,
-    }
+    LogicalCommandId::for_transaction(txn_id, 1, sequence, kind)
 }
 
 fn status_read_request(txn_id: TxnId, group_id: ragnordb_common::ids::RaftGroupId) -> RequestId {

@@ -80,7 +80,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             }
             TabletCommand::PruneTransactionStatuses(_) => {
                 add_delta_record_bound(&mut size, 32, 32)?;
-                size += STATUS_PRUNE_BATCH * 144;
+                size += STATUS_PRUNE_BATCH * (144 + 256);
             }
             TabletCommand::Noop(_) | TabletCommand::Catalog(_) => {}
         }

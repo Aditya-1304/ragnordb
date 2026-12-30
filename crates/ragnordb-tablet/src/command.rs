@@ -295,6 +295,7 @@ struct PreparedTabletCommand {
     mvcc: MvccDelta,
     transaction_status_edits: Vec<TxnStatusEdit>,
     retry_floor_edits: Vec<RetryFloorEdit>,
+    logical_outcome_edits: Vec<LogicalOutcomeEdit>,
 }
 
 const STATUS_PRUNE_BATCH: usize = 4096;
@@ -308,6 +309,7 @@ impl PreparedTabletCommand {
             mvcc: MvccDelta::default(),
             transaction_status_edits: Vec::new(),
             retry_floor_edits: Vec::new(),
+            logical_outcome_edits: Vec::new(),
         }
     }
 
@@ -317,6 +319,7 @@ impl PreparedTabletCommand {
             mvcc,
             transaction_status_edits: Vec::new(),
             retry_floor_edits: Vec::new(),
+            logical_outcome_edits: Vec::new(),
         }
     }
 }

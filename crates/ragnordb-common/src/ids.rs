@@ -360,7 +360,44 @@ pub struct LogicalCommandId {
     pub kind: CommandKind,
 }
 
+const TRANSACTION_SESSION_EPOCH: u64 = u64::MAX;
+
 impl LogicalCommandId {
+    pub fn for_transaction(
+        txn_id: TxnId,
+        low: u64,
+        request_sequence: u64,
+        kind: CommandKind,
+    ) -> Self {
+        Self {
+            client_request_id: ClientRequestId {
+                client_id: u128::from(txn_id.0) << 64 | u128::from(low.max(1)),
+                session_epoch: TRANSACTION_SESSION_EPOCH,
+                request_sequence: request_sequence.max(1),
+            },
+            command_ordinal: 1,
+            kind,
+        }
+    }
+
+    pub fn first_of_transaction(txn_id: u64) -> Self {
+        Self {
+            client_request_id: ClientRequestId {
+                client_id: u128::from(txn_id) << 64,
+                session_epoch: 0,
+                request_sequence: 0,
+            },
+            command_ordinal: 0,
+            kind: CommandKind::Read,
+        }
+    }
+
+    pub fn transaction_id(&self) -> Option<TxnId> {
+        let txn_id = (self.client_request_id.client_id >> 64) as u64;
+        (self.client_request_id.session_epoch == TRANSACTION_SESSION_EPOCH && txn_id != 0)
+            .then_some(TxnId(txn_id))
+    }
+
     pub fn validate(self) -> Result<(), &'static str> {
         self.client_request_id.validate()?;
         if self.command_ordinal == 0 {
@@ -406,6 +443,7 @@ pub enum ParticipantCommandPhase {
     Commit = 2,
     Rollback = 3,
     ResolveIntent = 4,
+    SingleShardCommit = 5,
 }
 
 impl ParticipantCommandPhase {
@@ -415,6 +453,7 @@ impl ParticipantCommandPhase {
             Self::Commit => CommandKind::Commit,
             Self::Rollback => CommandKind::Rollback,
             Self::ResolveIntent => CommandKind::ResolveIntent,
+            Self::SingleShardCommit => CommandKind::SingleShardCommit,
         }
     }
 }
@@ -446,26 +485,10 @@ pub fn participant_logical_command_id(
     let digest = hasher.finalize();
     let bytes = digest.as_bytes();
 
-    let mut client_bytes = [0_u8; 16];
-    client_bytes.copy_from_slice(&bytes[..16]);
-    let client_id = match u128::from_be_bytes(client_bytes) {
-        0 => 1,
-        client_id => client_id,
-    };
-    let session_epoch =
-        u64::from_be_bytes(bytes[16..24].try_into().expect("digest is 32 bytes")).max(1);
-    let request_sequence =
-        u64::from_be_bytes(bytes[24..32].try_into().expect("digest is 32 bytes")).max(1);
-
-    let identity = LogicalCommandId {
-        client_request_id: ClientRequestId {
-            client_id,
-            session_epoch,
-            request_sequence,
-        },
-        command_ordinal: 1,
-        kind: phase.command_kind(),
-    };
+    let word =
+        |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().expect("digest is 32 bytes"));
+    let identity =
+        LogicalCommandId::for_transaction(txn_id, word(0), word(8), phase.command_kind());
     identity.validate()?;
     Ok(identity)
 }

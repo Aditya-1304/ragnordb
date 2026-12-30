@@ -146,6 +146,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 self.publish_command_delta(delta)?;
                 return outcome_result(outcome);
             }
+            if let Some(error) = self.transaction_retry_expired(&id, &envelope.command) {
+                self.publish_command_delta(delta)?;
+                return Err(error);
+            }
         } else {
             let key = ClientDeduplicationKey {
                 client_id: envelope.request_id.client_id,
@@ -230,6 +234,9 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             .transaction_status_edits
             .extend(prepared.transaction_status_edits);
         delta.retry_floor_edits.extend(prepared.retry_floor_edits);
+        delta
+            .logical_outcome_edits
+            .extend(prepared.logical_outcome_edits);
         let result = prepared.result;
         let outcome = CachedTabletCommandOutcome::Applied(result.into());
         if let Some(id) = logical_command_id {
