@@ -39,6 +39,7 @@ const MAX_METADATA_BYTES: usize = 64 * 1024;
 const SNAPSHOT_INBOUND_CAPACITY: usize = 8;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(20);
 const ADMISSION_RETRY: Duration = Duration::from_millis(20);
+const TABLE_SYNC_BYTES: u64 = 4 << 20;
 const MAX_TABLE_HEADER_BYTES: usize = 1024 * 1024;
 
 fn table_header(tables: &[TableFile]) -> Vec<u8> {
@@ -620,9 +621,14 @@ fn receive_snapshot(
         std::fs::create_dir(staged.path())?;
         for table in tables {
             let mut file = File::create_new(table_path(staged.path(), table.id))?;
-            let mut incoming = Read::by_ref(&mut stream).take(table.bytes);
-            if io::copy(&mut incoming, &mut file)? != table.bytes {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+            let mut remaining = table.bytes;
+            while remaining > 0 {
+                let part = remaining.min(TABLE_SYNC_BYTES);
+                if io::copy(&mut Read::by_ref(&mut stream).take(part), &mut file)? != part {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                file.sync_data()?;
+                remaining -= part;
             }
             file.sync_all()?;
             table

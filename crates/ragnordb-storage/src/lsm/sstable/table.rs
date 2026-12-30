@@ -96,9 +96,12 @@ impl BlockBuilder {
     }
 }
 
+const SYNC_BYTES: u64 = 4 << 20;
+
 pub(super) struct TableWriter {
     pub(super) file: BufWriter<File>,
     offset: u64,
+    synced: u64,
     pub(super) checksum: u32,
     block: BlockBuilder,
     pub(super) index: BlockBuilder,
@@ -115,6 +118,7 @@ impl TableWriter {
         Ok(Self {
             file: BufWriter::with_capacity(1 << 20, File::create(path).map_err(storage)?),
             offset: 0,
+            synced: 0,
             checksum: 0,
             block: BlockBuilder::default(),
             index: BlockBuilder::default(),
@@ -157,6 +161,11 @@ impl TableWriter {
         self.file.write_all(bytes).map_err(storage)?;
         self.offset += bytes.len() as u64;
         self.checksum = crc32c::crc32c_append(self.checksum, bytes);
+        if self.offset - self.synced >= SYNC_BYTES {
+            self.file.flush().map_err(storage)?;
+            self.file.get_ref().sync_data().map_err(storage)?;
+            self.synced = self.offset;
+        }
         Ok(position)
     }
 
