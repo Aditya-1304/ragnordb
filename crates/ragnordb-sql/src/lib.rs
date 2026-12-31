@@ -15,6 +15,7 @@ pub mod analyzer;
 pub mod bound;
 pub mod parser;
 pub mod planner;
+pub mod template;
 
 pub use analyzer::analyze;
 
@@ -30,6 +31,8 @@ pub use planner::{
     CreateTablePlan, DeletePlan, InsertPlan, Plan, SelectPlan, UpdateAssignmentPlan, UpdatePlan,
     plan,
 };
+
+pub use template::{PlanTemplate, split_literals};
 
 #[cfg(test)]
 mod tests {

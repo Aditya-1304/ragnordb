@@ -33,15 +33,15 @@ use ragnordb_common::{
 };
 use ragnordb_exec::{
     ExecutionResult, LocalExecutor, PointReadTemplate, QueryResultSink, QueryStreamSummary,
-    SharedCatalogLog, SharedCommitLog, SharedMetadataTableCreator, SharedTabletGateway, SqlSession,
-    split_point_literal,
+    SchemaSnapshot, SharedCatalogLog, SharedCommitLog, SharedMetadataTableCreator,
+    SharedTabletGateway, SqlSession, split_point_literal,
 };
 use ragnordb_multiraft::storage::persistence::NodeRaftWal;
 use ragnordb_multiraft::storage::{
     codec::RaftReplicaIdentity, recovery::RecoveredRaftStorage,
     shared_recovery::recover_shared_storage_from_state,
 };
-use ragnordb_sql::{Plan, analyze, parse_one, plan};
+use ragnordb_sql::{Plan, PlanTemplate, analyze, parse_one, plan, split_literals};
 use ragnordb_storage::{
     checkpoint::{
         PublishedCheckpoint, cleanup_orphan_snapshot_files,
@@ -96,7 +96,15 @@ pub struct DatabaseServices {
     timestamp_refill_wait_latency_reported: AtomicU64,
     transaction_runtime: Option<Arc<TransactionRuntime>>,
     point_reads: RwLock<HashMap<Box<str>, Arc<PointReadTemplate>>>,
+    plans: RwLock<Option<PlanCache>>,
 }
+
+struct PlanCache {
+    schema: Arc<SchemaSnapshot>,
+    templates: HashMap<String, Arc<PlanTemplate>>,
+}
+
+const MAX_PLAN_TEMPLATES: usize = 1024;
 
 const MAX_POINT_READ_TEMPLATES: usize = 1024;
 const POINT_READ_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -312,12 +320,70 @@ impl DatabaseServices {
 
     fn plan_statement(&self, sql: &str) -> Result<Plan> {
         let schema = self.read_executor()?.schema_snapshot();
-        let bound = analyze(&parse_one(sql)?, schema.as_ref())?;
-        let plan = plan(bound);
-        if matches!(plan, Plan::Select(_))
-            && let Some((prefix, literal)) = split_point_literal(sql)
-            && let Some(template) = self.read_executor()?.point_read_template(&plan, &literal)?
+        let split = split_literals(sql);
+        let cached = split.as_ref().and_then(|(shape, _)| {
+            self.plans
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .filter(|cache| Arc::ptr_eq(&cache.schema, &schema))?
+                .templates
+                .get(shape)
+                .cloned()
+        });
+        let plan = match (cached, split) {
+            (Some(template), Some((_, literals))) => template.bind(literals),
+            (_, split) => {
+                let plan = plan(analyze(&parse_one(sql)?, schema.as_ref())?);
+                if let Some((shape, literals)) = split
+                    && let Some(template) = PlanTemplate::new(&plan, &shape, &literals)
+                {
+                    self.cache_plan(schema, shape, template);
+                }
+                plan
+            }
+        };
+        self.cache_point_read(sql, &plan)?;
+        Ok(plan)
+    }
+
+    fn cache_plan(&self, schema: Arc<SchemaSnapshot>, shape: String, template: PlanTemplate) {
+        let mut plans = self
+            .plans
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = match &mut *plans {
+            Some(cache)
+                if Arc::ptr_eq(&cache.schema, &schema)
+                    && cache.templates.len() < MAX_PLAN_TEMPLATES =>
+            {
+                cache
+            }
+            stale => stale.insert(PlanCache {
+                schema,
+                templates: HashMap::new(),
+            }),
+        };
+        cache.templates.insert(shape, Arc::new(template));
+    }
+
+    fn cache_point_read(&self, sql: &str, plan: &Plan) -> Result<()> {
+        if !matches!(plan, Plan::Select(_)) {
+            return Ok(());
+        }
+        let Some((prefix, literal)) = split_point_literal(sql) else {
+            return Ok(());
+        };
+        if self
+            .point_reads
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(prefix)
+            .is_some_and(|template| template.is_current())
         {
+            return Ok(());
+        }
+        if let Some(template) = self.read_executor()?.point_read_template(plan, &literal)? {
             let mut cache = self
                 .point_reads
                 .write()
@@ -327,7 +393,7 @@ impl DatabaseServices {
             }
             cache.insert(prefix.into(), Arc::new(template));
         }
-        Ok(plan)
+        Ok(())
     }
 
     /// Serve an autocommit primary-key read from the tablet leader's latest
@@ -1271,6 +1337,7 @@ impl LocalDatabase {
             timestamp_refill_wait_latency_reported: AtomicU64::new(0),
             transaction_runtime,
             point_reads: RwLock::default(),
+            plans: RwLock::default(),
         })
     }
 
