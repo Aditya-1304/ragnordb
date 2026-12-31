@@ -1186,10 +1186,10 @@ async fn handle_connection_with_policy(
             continue;
         }
 
-        let point_read = match &database_services {
+        let point_result = match &database_services {
             Some(services) => {
                 let client_id = session.client_id();
-                services
+                let read = services
                     .point_read(
                         &mut session.sql,
                         &trimmed,
@@ -1197,7 +1197,20 @@ async fn handle_connection_with_policy(
                         statement_deadline,
                         statement_timeout_ms,
                     )
-                    .await
+                    .await;
+                if read.is_some() {
+                    read
+                } else {
+                    services
+                        .point_mutation(
+                            &mut session.sql,
+                            &trimmed,
+                            client_id,
+                            statement_deadline,
+                            statement_timeout_ms,
+                        )
+                        .await
+                }
             }
             _ => None,
         };
@@ -1206,7 +1219,7 @@ async fn handle_connection_with_policy(
         // applied on the current leader. This check happens before database
         // admission so the Ready owner never waits on the SQL state mutex.
         let read_barrier_error =
-            if point_read.is_none() && metadata_creator.is_none() && is_latest_read(&trimmed) {
+            if point_result.is_none() && metadata_creator.is_none() && is_latest_read(&trimmed) {
                 if let Some(replicated) = replicated_tablet.clone() {
                     let remaining = statement_deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
@@ -1230,7 +1243,7 @@ async fn handle_connection_with_policy(
         // paths preserve an unknown outcome when the remaining budget expires.
         // Synchronous SQL and fsync execute on the blocking pool so Tokio
         // workers remain available to network tasks.
-        let execution = if let Some(result) = point_read {
+        let execution = if let Some(result) = point_result {
             Ok(result)
         } else if let Some(error) = read_barrier_error {
             Err(error)

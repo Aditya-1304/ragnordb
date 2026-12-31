@@ -486,24 +486,7 @@ impl LocalExecutor {
         // right-hand expressions observe the row as it existed before this
         // UPDATE statement, matching SQL simultaneous-assignment semantics.
         for keyed_row in matching {
-            let original = keyed_row.row;
-            let mut updated = original.clone();
-
-            let evaluated = assignments
-                .iter()
-                .map(|assignment| evaluate(&assignment.value, &original))
-                .collect::<Result<Vec<_>>>()?;
-
-            for (assignment, value) in assignments.iter().zip(evaluated) {
-                let column = validate_bound_column(schema.as_ref(), &assignment.column)?;
-
-                validate_constructed_value(column, &value)?;
-
-                updated.values[assignment.column.ordinal] = value;
-            }
-
-            validate_constructed_row(schema.as_ref(), &updated)?;
-
+            let updated = assign_row(schema.as_ref(), &assignments, &keyed_row.row)?;
             prepared.push((keyed_row.key, updated));
         }
 
@@ -604,6 +587,25 @@ impl LocalExecutor {
     }
 }
 
+pub(super) fn assign_row(
+    schema: &TableSchema,
+    assignments: &[UpdateAssignmentPlan],
+    original: &Row,
+) -> Result<Row> {
+    let evaluated = assignments
+        .iter()
+        .map(|assignment| evaluate(&assignment.value, original))
+        .collect::<Result<Vec<_>>>()?;
+    let mut updated = original.clone();
+    for (assignment, value) in assignments.iter().zip(evaluated) {
+        let column = validate_bound_column(schema, &assignment.column)?;
+        validate_constructed_value(column, &value)?;
+        updated.values[assignment.column.ordinal] = value;
+    }
+    validate_constructed_row(schema, &updated)?;
+    Ok(updated)
+}
+
 fn require_transaction<'a>(
     transaction: Option<&'a mut Transaction>,
     statement: &str,
@@ -617,7 +619,7 @@ fn require_transaction<'a>(
 
 /// Records the cost and successful mutation count at the transaction write-set
 /// boundary shared by local and routed statement execution.
-fn record_write_set_buffer<T>(
+pub(super) fn record_write_set_buffer<T>(
     started_at: Instant,
     mutation_count: usize,
     result: Result<T>,

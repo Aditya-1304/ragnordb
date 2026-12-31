@@ -35,7 +35,7 @@ use ragnordb_common::{
 use ragnordb_exec::{
     ExecutionResult, LocalExecutor, PointReadTemplate, QueryResultSink, QueryStreamSummary,
     SchemaSnapshot, SharedCatalogLog, SharedCommitLog, SharedMetadataTableCreator,
-    SharedTabletGateway, SqlSession, split_point_literal,
+    SharedTabletGateway, SqlSession, own_point_write, split_point_literal,
 };
 use ragnordb_multiraft::storage::persistence::NodeRaftWal;
 use ragnordb_multiraft::storage::{
@@ -107,6 +107,7 @@ struct PlanCache {
 
 const MAX_PLAN_TEMPLATES: usize = 1024;
 
+const MAX_POINT_MUTATION_BYTES: usize = 64 * 1024;
 const MAX_POINT_READ_TEMPLATES: usize = 1024;
 const POINT_READ_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -419,6 +420,59 @@ impl DatabaseServices {
             return None;
         }
         let key = template.key(literal).ok()?;
+        let row = self
+            .fetch_point_row(
+                session,
+                template.gateway(),
+                &key,
+                client_id,
+                deadline,
+                statement_timeout_ms,
+            )
+            .await?;
+        template.finish(key, row).ok()
+    }
+
+    pub(crate) async fn point_mutation(
+        &self,
+        session: &mut SqlSession,
+        sql: &str,
+        client_id: u128,
+        deadline: Instant,
+        statement_timeout_ms: u64,
+    ) -> Option<ExecutionResult> {
+        let verb = sql.get(..6)?;
+        if !(verb.eq_ignore_ascii_case("update") || verb.eq_ignore_ascii_case("delete"))
+            || sql.len() > MAX_POINT_MUTATION_BYTES
+            || !session.has_active_transaction()
+            || self.durability_gate.ensure_healthy().is_err()
+        {
+            return None;
+        }
+        let plan = self.plan_statement(sql).ok()?;
+        let mutation = self.read_executor().ok()?.point_mutation(plan).ok()??;
+        let row = self
+            .fetch_point_row(
+                session,
+                mutation.gateway(),
+                mutation.key(),
+                client_id,
+                deadline,
+                statement_timeout_ms,
+            )
+            .await?;
+        mutation.apply(session.current_transaction_mut()?, row).ok()
+    }
+
+    async fn fetch_point_row(
+        &self,
+        session: &mut SqlSession,
+        gateway: &SharedTabletGateway,
+        key: &ragnordb_common::ids::RowKey,
+        client_id: u128,
+        deadline: Instant,
+        statement_timeout_ms: u64,
+    ) -> Option<Option<Vec<u8>>> {
         let mut timeout = deadline.saturating_duration_since(Instant::now());
         let mut read_timestamp = LATEST_READ_TIMESTAMP;
         let in_transaction = session.has_active_transaction();
@@ -431,14 +485,14 @@ impl DatabaseServices {
             let transaction = session.current_transaction_mut()?;
             self.ensure_gc_protected(transaction.id()).ok()?;
             read_timestamp = transaction.start_ts();
-            if let Some(row) = template.own_write(transaction, &key).ok()? {
-                return template.finish(key, row).ok();
+            if let Some(row) = own_point_write(transaction, key).ok()? {
+                return Some(row);
             }
         }
         let timeout = timeout.min(POINT_READ_ATTEMPT_TIMEOUT);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let _ticket = template
-            .start(
+        let _ticket = gateway
+            .start_point_read(
                 key.clone(),
                 client_id,
                 read_timestamp,
@@ -458,7 +512,7 @@ impl DatabaseServices {
         {
             return None;
         }
-        template.finish(key, inspection.visible_row).ok()
+        Some(inspection.visible_row)
     }
 
     /// The single outer boundary of every distributed statement: admission,

@@ -34,6 +34,43 @@ pub fn split_point_literal(sql: &str) -> Option<(&str, Value)> {
 }
 
 impl LocalExecutor {
+    pub fn point_mutation(&self, plan: Plan) -> Result<Option<PointMutation>> {
+        let (table, filter, assignments) = match plan {
+            Plan::Update(plan) if !plan.assignments.is_empty() => {
+                (plan.table, plan.filter, Some(plan.assignments))
+            }
+            Plan::Delete(plan) => (plan.table, plan.filter, None),
+            _ => return Ok(None),
+        };
+        let (Some(creator), Some(gateway)) = (&self.metadata_table_creator, &self.tablet_gateway)
+        else {
+            return Ok(None);
+        };
+        if self.metadata_generation.is_none()
+            || creator.metadata_generation() != self.metadata_generation
+        {
+            return Ok(None);
+        }
+        let schema = self.resolve_table(&table)?;
+        if !self.is_metadata_table(schema.id) {
+            return Ok(None);
+        }
+        validate_filter(&schema, &filter)?;
+        for assignment in assignments.iter().flatten() {
+            validate_update_assignment(&schema, assignment)?;
+        }
+        let AccessPath::Point(key) = choose_access_path(&schema, Some(&filter))? else {
+            return Ok(None);
+        };
+        Ok(Some(PointMutation {
+            gateway: gateway.clone(),
+            schema,
+            key,
+            filter,
+            assignments,
+        }))
+    }
+
     pub fn point_read_template(
         &self,
         plan: &Plan,
@@ -97,6 +134,81 @@ impl LocalExecutor {
     }
 }
 
+pub fn own_point_write(
+    transaction: &mut Transaction,
+    key: &RowKey,
+) -> Result<Option<Option<Vec<u8>>>> {
+    let encoded_key = ragnordb_storage::key::encode_row_key(key)?;
+    transaction.record_read(encoded_key.clone())?;
+    Ok(transaction
+        .pending_write(&encoded_key)
+        .map(|mutation| match mutation {
+            Mutation::Put(encoded_row) => Some(encoded_row.clone()),
+            Mutation::Delete => None,
+        }))
+}
+
+pub struct PointMutation {
+    gateway: SharedTabletGateway,
+    schema: Arc<TableSchema>,
+    key: RowKey,
+    filter: BoundExpr,
+    assignments: Option<Vec<UpdateAssignmentPlan>>,
+}
+
+impl PointMutation {
+    pub fn gateway(&self) -> &SharedTabletGateway {
+        &self.gateway
+    }
+
+    pub fn key(&self) -> &RowKey {
+        &self.key
+    }
+
+    pub fn apply(
+        self,
+        transaction: &mut Transaction,
+        encoded_row: Option<Vec<u8>>,
+    ) -> Result<ExecutionResult> {
+        let operation = match self.assignments {
+            Some(_) => DmlOperation::Update,
+            None => DmlOperation::Delete,
+        };
+        let mut affected_rows = 0;
+        if let Some(encoded_row) = encoded_row {
+            let current = KeyedRow {
+                key: self.key,
+                row: decode_row(&encoded_row)?,
+            };
+            validate_stored_keyed_row(&self.schema, &current)?;
+            if expression::evaluate_filter(&self.filter, &current.row)? {
+                let mutation = match &self.assignments {
+                    Some(assignments) => Mutation::Put(encode_row(&statement::assign_row(
+                        &self.schema,
+                        assignments,
+                        &current.row,
+                    )?)?),
+                    None => Mutation::Delete,
+                };
+                let writes = BTreeMap::from([(
+                    ragnordb_storage::key::encode_row_key(&current.key)?,
+                    mutation,
+                )]);
+                affected_rows = 1;
+                statement::record_write_set_buffer(
+                    Instant::now(),
+                    affected_rows,
+                    transaction.buffer_batch(writes),
+                )?;
+            }
+        }
+        Ok(ExecutionResult::Mutation {
+            operation,
+            affected_rows,
+        })
+    }
+}
+
 impl PointReadTemplate {
     pub fn is_current(&self) -> bool {
         self.creator.metadata_generation() == Some(self.generation)
@@ -111,31 +223,8 @@ impl PointReadTemplate {
         make_row_key(self.schema.id, &[value])
     }
 
-    pub fn own_write(
-        &self,
-        transaction: &mut Transaction,
-        key: &RowKey,
-    ) -> Result<Option<Option<Vec<u8>>>> {
-        let encoded_key = ragnordb_storage::key::encode_row_key(key)?;
-        transaction.record_read(encoded_key.clone())?;
-        Ok(transaction
-            .pending_write(&encoded_key)
-            .map(|mutation| match mutation {
-                Mutation::Put(encoded_row) => Some(encoded_row.clone()),
-                Mutation::Delete => None,
-            }))
-    }
-
-    pub fn start(
-        &self,
-        key: RowKey,
-        client_id: u128,
-        read_timestamp: Timestamp,
-        timeout: Duration,
-        done: PointReadCallback,
-    ) -> Result<PointReadTicket> {
-        self.gateway
-            .start_point_read(key, client_id, read_timestamp, timeout, done)
+    pub fn gateway(&self) -> &SharedTabletGateway {
+        &self.gateway
     }
 
     pub fn finish(&self, key: RowKey, encoded_row: Option<Vec<u8>>) -> Result<ExecutionResult> {
