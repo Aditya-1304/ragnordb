@@ -1,9 +1,12 @@
 use super::*;
 
+pub(super) const MAX_LISTED_KEYS: usize = 4096;
+
 #[derive(Debug, PartialEq)]
 pub(super) enum AccessPath {
     Empty,
     Point(RowKey),
+    Points(Vec<RowKey>),
     Scan(ScanSpan),
 }
 
@@ -40,6 +43,14 @@ pub(super) fn choose_access_path(
         return Ok(AccessPath::Empty);
     }
 
+    if let Some(keys) = listed_keys(schema, filter, &equalities)? {
+        return Ok(if keys.is_empty() {
+            AccessPath::Empty
+        } else {
+            AccessPath::Points(keys)
+        });
+    }
+
     let mut values = Vec::with_capacity(schema.primary_key_column_ids.len());
 
     for column_id in &schema.primary_key_column_ids {
@@ -67,6 +78,82 @@ pub(super) fn choose_access_path(
     }
 
     Ok(AccessPath::Point(make_row_key(schema.id, &values)?))
+}
+
+fn collect_lists(expression: &BoundExpr, lists: &mut BTreeMap<ColumnId, BTreeSet<Value>>) {
+    let (column, values) = match &expression.kind {
+        BoundExprKind::Binary {
+            left,
+            operator: BoundBinaryOperator::And,
+            right,
+        } => {
+            collect_lists(left, lists);
+            collect_lists(right, lists);
+            return;
+        }
+        BoundExprKind::InList { expression, list } => {
+            let values = list.iter().map(|item| match &item.kind {
+                BoundExprKind::Literal(value) => Some(value.clone()),
+                _ => None,
+            });
+            (expression, values.collect::<Option<BTreeSet<_>>>())
+        }
+        BoundExprKind::InSet { expression, values } if values.len() <= MAX_LISTED_KEYS => {
+            (expression, Some(values.iter().cloned().collect()))
+        }
+        _ => return,
+    };
+    if let (BoundExprKind::Column(column), Some(mut values)) = (&column.kind, values) {
+        values.remove(&Value::Null);
+        lists.entry(column.column_id).or_insert(values);
+    }
+}
+
+fn listed_keys(
+    schema: &TableSchema,
+    filter: &BoundExpr,
+    equalities: &BTreeMap<ColumnId, Value>,
+) -> Result<Option<Vec<RowKey>>> {
+    let mut lists = BTreeMap::new();
+    collect_lists(filter, &mut lists);
+    if lists.is_empty() {
+        return Ok(None);
+    }
+    let mut listed = false;
+    let mut keys = vec![Vec::new()];
+    for column_id in &schema.primary_key_column_ids {
+        let values = match (equalities.get(column_id), lists.remove(column_id)) {
+            (Some(value), _) => BTreeSet::from([value.clone()]),
+            (None, Some(values)) => {
+                listed = true;
+                values
+            }
+            (None, None) => return Ok(None),
+        };
+        let matches = schema
+            .column_by_id(*column_id)
+            .is_some_and(|column| values.iter().all(|v| value_matches_type(v, column.ty)));
+        if !matches || keys.len() * values.len() > MAX_LISTED_KEYS {
+            return Ok(None);
+        }
+        keys = keys
+            .into_iter()
+            .flat_map(|prefix: Vec<Value>| {
+                values.iter().map(move |value| {
+                    let mut key = prefix.clone();
+                    key.push(value.clone());
+                    key
+                })
+            })
+            .collect();
+    }
+    if !listed {
+        return Ok(None);
+    }
+    keys.iter()
+        .map(|values| make_row_key(schema.id, values))
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 #[derive(Default)]
@@ -201,7 +288,7 @@ fn primary_key_scan(
 ///
 /// Returns `true` when two predicates constrain the same primary-key column to
 /// different literals, making the predicate unsatisfiable.
-fn collect_primary_key_equalities(
+pub(super) fn collect_primary_key_equalities(
     expression: &BoundExpr,
     primary_key_ids: &BTreeSet<ColumnId>,
     equalities: &mut BTreeMap<ColumnId, Value>,

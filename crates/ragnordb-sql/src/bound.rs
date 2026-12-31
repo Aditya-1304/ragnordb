@@ -3,6 +3,8 @@
 //! These types are entirely owned by RagnorDB. They deliberately expose no
 //! `sqlparser` AST values, identifiers, values, or operators.
 
+use std::{collections::HashSet, sync::Arc};
+
 use ragnordb_catalog::ColumnSchema;
 use ragnordb_common::catalog_codec::DataType;
 use ragnordb_common::codec::Value;
@@ -106,6 +108,393 @@ pub enum BoundExprKind {
         expression: Box<BoundExpr>,
         negated: bool,
     },
+
+    InList {
+        expression: Box<BoundExpr>,
+        list: Vec<BoundExpr>,
+    },
+
+    InSet {
+        expression: Box<BoundExpr>,
+        values: Arc<HashSet<Value>>,
+    },
+
+    Case {
+        branches: Vec<(BoundExpr, BoundExpr)>,
+        otherwise: Option<Box<BoundExpr>>,
+    },
+
+    Function {
+        function: ScalarFunction,
+        arguments: Vec<BoundExpr>,
+    },
+
+    Outer(BoundColumnRef),
+
+    Aggregate(usize),
+
+    Subquery {
+        kind: SubqueryKind,
+        query: Box<BoundQuery>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubqueryKind {
+    Scalar,
+    Exists,
+    In(Box<BoundExpr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunction {
+    Lower,
+    Upper,
+    Length,
+    Abs,
+    Concat,
+    Append,
+    Coalesce,
+    NullIf,
+    Greatest,
+    Least,
+    Substring,
+    Trim,
+    Replace,
+    Like,
+    ILike,
+    NotDistinct,
+    Cast(DataType),
+}
+
+impl BoundExpr {
+    pub fn new(kind: BoundExprKind, data_type: ExpressionType, nullable: bool) -> Self {
+        Self {
+            kind,
+            data_type,
+            nullable,
+        }
+    }
+
+    pub fn literal(value: Value) -> Self {
+        let data_type = match value {
+            Value::Int(_) => ExpressionType::Int,
+            Value::Text(_) => ExpressionType::Text,
+            Value::Bool(_) => ExpressionType::Bool,
+            Value::Null => ExpressionType::Null,
+        };
+        let nullable = value == Value::Null;
+        Self::new(BoundExprKind::Literal(value), data_type, nullable)
+    }
+
+    pub fn column(column: BoundColumnRef) -> Self {
+        let (data_type, nullable) = (column.data_type.into(), column.nullable);
+        Self::new(BoundExprKind::Column(column), data_type, nullable)
+    }
+
+    pub fn binary(self, operator: BoundBinaryOperator, right: Self) -> Self {
+        let nullable = self.nullable || right.nullable;
+        Self::new(
+            BoundExprKind::Binary {
+                left: Box::new(self),
+                operator,
+                right: Box::new(right),
+            },
+            ExpressionType::Bool,
+            nullable,
+        )
+    }
+
+    pub fn all(conjuncts: impl IntoIterator<Item = Self>) -> Option<Self> {
+        conjuncts
+            .into_iter()
+            .reduce(|left, right| left.binary(BoundBinaryOperator::And, right))
+    }
+
+    pub fn conjuncts(self, into: &mut Vec<Self>) {
+        match self.kind {
+            BoundExprKind::Binary {
+                left,
+                operator: BoundBinaryOperator::And,
+                right,
+            } => {
+                left.conjuncts(into);
+                right.conjuncts(into);
+            }
+            _ => into.push(self),
+        }
+    }
+
+    pub fn children(&self) -> Vec<&Self> {
+        match &self.kind {
+            BoundExprKind::Column(_)
+            | BoundExprKind::Literal(_)
+            | BoundExprKind::Outer(_)
+            | BoundExprKind::Aggregate(_) => Vec::new(),
+            BoundExprKind::Unary { expression, .. }
+            | BoundExprKind::IsNull { expression, .. }
+            | BoundExprKind::InSet { expression, .. } => vec![expression],
+            BoundExprKind::Binary { left, right, .. } => vec![left, right],
+            BoundExprKind::InList { expression, list } => {
+                std::iter::once(&**expression).chain(list).collect()
+            }
+            BoundExprKind::Case {
+                branches,
+                otherwise,
+            } => branches
+                .iter()
+                .flat_map(|(condition, result)| [condition, result])
+                .chain(otherwise.as_deref())
+                .collect(),
+            BoundExprKind::Function { arguments, .. } => arguments.iter().collect(),
+            BoundExprKind::Subquery { kind, .. } => match kind {
+                SubqueryKind::In(expression) => vec![expression],
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Vec<&mut Self> {
+        match &mut self.kind {
+            BoundExprKind::Column(_)
+            | BoundExprKind::Literal(_)
+            | BoundExprKind::Outer(_)
+            | BoundExprKind::Aggregate(_) => Vec::new(),
+            BoundExprKind::Unary { expression, .. }
+            | BoundExprKind::IsNull { expression, .. }
+            | BoundExprKind::InSet { expression, .. } => vec![expression],
+            BoundExprKind::Binary { left, right, .. } => vec![left, right],
+            BoundExprKind::InList { expression, list } => {
+                std::iter::once(&mut **expression).chain(list).collect()
+            }
+            BoundExprKind::Case {
+                branches,
+                otherwise,
+            } => branches
+                .iter_mut()
+                .flat_map(|(condition, result)| [condition, result])
+                .chain(otherwise.as_deref_mut())
+                .collect(),
+            BoundExprKind::Function { arguments, .. } => arguments.iter_mut().collect(),
+            BoundExprKind::Subquery { kind, .. } => match kind {
+                SubqueryKind::In(expression) => vec![expression],
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    pub fn any(&self, test: &dyn Fn(&Self) -> bool) -> bool {
+        test(self) || self.children().into_iter().any(|child| child.any(test))
+    }
+
+    pub fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut Self)) {
+        visit(self);
+        for child in self.children_mut() {
+            child.visit_mut(visit);
+        }
+    }
+
+    pub fn table_ids(&self, into: &mut Vec<TableId>) {
+        if let BoundExprKind::Subquery { query, .. } = &self.kind {
+            query.table_ids(into);
+        }
+        for child in self.children() {
+            child.table_ids(into);
+        }
+    }
+
+    pub fn has_subquery(&self) -> bool {
+        self.any(&|node| matches!(node.kind, BoundExprKind::Subquery { .. }))
+    }
+
+    pub fn has_correlated_subquery(&self) -> bool {
+        self.any(
+            &|node| matches!(&node.kind, BoundExprKind::Subquery { query, .. } if query.correlated),
+        )
+    }
+}
+
+impl From<DataType> for ExpressionType {
+    fn from(data_type: DataType) -> Self {
+        match data_type {
+            DataType::Int => Self::Int,
+            DataType::Text => Self::Text,
+            DataType::Bool => Self::Bool,
+        }
+    }
+}
+
+impl From<ExpressionType> for DataType {
+    fn from(data_type: ExpressionType) -> Self {
+        match data_type {
+            ExpressionType::Int => Self::Int,
+            ExpressionType::Bool => Self::Bool,
+            ExpressionType::Text | ExpressionType::Null => Self::Text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RelationSource {
+    Table(BoundTableRef),
+    Derived(Box<BoundQuery>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundRelation {
+    pub source: RelationSource,
+    pub offset: usize,
+    pub width: usize,
+    pub filter: Option<BoundExpr>,
+    pub join: JoinKind,
+    pub keys: Vec<(BoundExpr, BoundExpr)>,
+    pub on: Option<BoundExpr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunction {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundAggregate {
+    pub function: AggregateFunction,
+    pub argument: Option<BoundExpr>,
+    pub distinct: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundGrouping {
+    pub keys: Vec<BoundExpr>,
+    pub aggregates: Vec<BoundAggregate>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectBody {
+    pub relations: Vec<BoundRelation>,
+    pub width: usize,
+    pub filter: Option<BoundExpr>,
+    pub grouping: Option<BoundGrouping>,
+    pub having: Option<BoundExpr>,
+    pub projection: Vec<BoundExpr>,
+    pub distinct: bool,
+}
+
+impl SelectBody {
+    pub fn expressions_mut(&mut self) -> Vec<&mut BoundExpr> {
+        let mut expressions = Vec::new();
+        for relation in &mut self.relations {
+            expressions.extend(&mut relation.filter);
+            expressions.extend(&mut relation.on);
+            for (left, right) in &mut relation.keys {
+                expressions.extend([left, right]);
+            }
+        }
+        expressions.extend(&mut self.filter);
+        if let Some(grouping) = &mut self.grouping {
+            expressions.extend(&mut grouping.keys);
+            for aggregate in &mut grouping.aggregates {
+                expressions.extend(&mut aggregate.argument);
+            }
+        }
+        expressions.extend(&mut self.having);
+        expressions.extend(&mut self.projection);
+        expressions
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperation {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryBody {
+    Select(Box<SelectBody>),
+    Set {
+        operation: SetOperation,
+        all: bool,
+        left: Box<BoundQuery>,
+        right: Box<BoundQuery>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortKey {
+    pub ordinal: usize,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryColumn {
+    pub name: String,
+    pub data_type: ExpressionType,
+    pub nullable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundQuery {
+    pub body: QueryBody,
+    pub columns: Vec<QueryColumn>,
+    pub order_by: Vec<SortKey>,
+    pub limit: Option<usize>,
+    pub offset: usize,
+    pub correlated: bool,
+}
+
+impl BoundQuery {
+    pub fn table_ids(&self, into: &mut Vec<TableId>) {
+        match &self.body {
+            QueryBody::Select(body) => {
+                for relation in &body.relations {
+                    match &relation.source {
+                        RelationSource::Table(table) => into.push(table.table_id),
+                        RelationSource::Derived(query) => query.table_ids(into),
+                    }
+                }
+                for expression in body.clone().expressions_mut() {
+                    expression.table_ids(into);
+                }
+            }
+            QueryBody::Set { left, right, .. } => {
+                left.table_ids(into);
+                right.table_ids(into);
+            }
+        }
+    }
+
+    pub fn visit_outer(&mut self, visit: &mut dyn FnMut(&mut BoundExpr)) {
+        match &mut self.body {
+            QueryBody::Select(body) => {
+                for expression in body.expressions_mut() {
+                    expression.visit_mut(&mut |node| {
+                        if matches!(node.kind, BoundExprKind::Outer(_)) {
+                            visit(node);
+                        }
+                    });
+                }
+            }
+            QueryBody::Set { left, right, .. } => {
+                left.visit_outer(visit);
+                right.visit_outer(visit);
+            }
+        }
+    }
 }
 
 /// Validated CREATE TABLE definition before catalog publication
@@ -125,6 +514,14 @@ pub struct BoundInsert {
     pub table: BoundTableRef,
     pub target_columns: Vec<BoundColumnRef>,
     pub rows: Vec<Vec<Value>>,
+    pub source: Option<Box<BoundQuery>>,
+    pub on_conflict: Option<ConflictAction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConflictAction {
+    pub assignments: Vec<BoundAssignment>,
+    pub filter: Option<BoundExpr>,
 }
 
 /// Fully bound SELECT statement
@@ -165,6 +562,7 @@ pub enum BoundStatement {
     CreateTable(BoundCreateTable),
     Insert(BoundInsert),
     Select(BoundSelect),
+    Query(Box<BoundQuery>),
     Update(BoundUpdate),
     Delete(BoundDelete),
     Begin,

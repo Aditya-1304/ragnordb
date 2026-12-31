@@ -6,11 +6,11 @@
 
 use ragnordb_catalog::ColumnSchema;
 use ragnordb_common::codec::Value;
-use ragnordb_common::ids::ColumnId;
+use ragnordb_common::ids::{ColumnId, TableId};
 
 use crate::bound::{
     BoundAssignment, BoundColumnRef, BoundCreateTable, BoundDelete, BoundExpr, BoundInsert,
-    BoundSelect, BoundStatement, BoundTableRef, BoundUpdate,
+    BoundQuery, BoundSelect, BoundStatement, BoundTableRef, BoundUpdate, ConflictAction,
 };
 
 /// Logical plan for one SQL statement.
@@ -19,6 +19,7 @@ pub enum Plan {
     CreateTable(CreateTablePlan),
     Insert(InsertPlan),
     Select(SelectPlan),
+    Query(Box<BoundQuery>),
     Update(UpdatePlan),
     Delete(DeletePlan),
     Begin,
@@ -26,6 +27,40 @@ pub enum Plan {
     Rollback,
     ShowTables,
     ShowTransactions,
+}
+
+impl Plan {
+    pub fn data_table_ids(&self) -> Option<Vec<TableId>> {
+        let mut tables = Vec::new();
+        let mut from_expression = |expression: &BoundExpr| expression.table_ids(&mut tables);
+        let target = match self {
+            Self::Select(plan) => plan.table.table_id,
+            Self::Insert(plan) => {
+                if let Some(source) = &plan.source {
+                    source.table_ids(&mut tables);
+                }
+                plan.table.table_id
+            }
+            Self::Update(plan) => {
+                plan.assignments
+                    .iter()
+                    .for_each(|a| from_expression(&a.value));
+                from_expression(&plan.filter);
+                plan.table.table_id
+            }
+            Self::Delete(plan) => {
+                from_expression(&plan.filter);
+                plan.table.table_id
+            }
+            Self::Query(query) => {
+                query.table_ids(&mut tables);
+                return Some(tables);
+            }
+            _ => return None,
+        };
+        tables.push(target);
+        Some(tables)
+    }
 }
 
 /// validate new table definition
@@ -43,6 +78,8 @@ pub struct InsertPlan {
     pub table: BoundTableRef,
     pub target_columns: Vec<BoundColumnRef>,
     pub rows: Vec<Vec<Value>>,
+    pub source: Option<Box<BoundQuery>>,
+    pub on_conflict: Option<ConflictAction>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +120,8 @@ pub fn plan(statement: BoundStatement) -> Plan {
 
         BoundStatement::Select(select) => Plan::Select(plan_select(select)),
 
+        BoundStatement::Query(query) => Plan::Query(query),
+
         BoundStatement::Update(update) => Plan::Update(plan_update(update)),
 
         BoundStatement::Delete(delete) => Plan::Delete(plan_delete(delete)),
@@ -108,6 +147,8 @@ fn plan_insert(insert: BoundInsert) -> InsertPlan {
         table: insert.table,
         target_columns: insert.target_columns,
         rows: insert.rows,
+        source: insert.source,
+        on_conflict: insert.on_conflict,
     }
 }
 

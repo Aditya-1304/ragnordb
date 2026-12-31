@@ -29,7 +29,7 @@ use ragnordb_common::{
     Error, Result,
     command_codec::SingleShardCommitCommand,
     durability::{DurabilityFailureKind, DurabilityGate},
-    ids::{NodeId, RequestId, TableId, Timestamp, TxnId},
+    ids::{NodeId, RequestId, Timestamp, TxnId},
     proto::snapshot as snapshot_proto,
 };
 use ragnordb_exec::{
@@ -311,8 +311,11 @@ impl DatabaseServices {
     /// tables keep the guard, which must be dropped before commit.
     fn statement_executor(&self, plan: &Plan) -> Result<StatementExecutor<'_>> {
         let executor = self.read_executor()?;
-        let remote =
-            data_plan_table_id(plan).is_some_and(|table_id| executor.is_metadata_table(table_id));
+        let remote = plan.data_table_ids().is_some_and(|tables| {
+            tables
+                .iter()
+                .all(|table| executor.is_metadata_table(*table))
+        });
         Ok(if remote {
             StatementExecutor::Detached(Box::new(executor.detached_remote_execution_view()))
         } else {
@@ -543,8 +546,8 @@ impl DatabaseServices {
         self.refresh_metadata_catalog()?;
         let plan = self.plan_statement(sql)?;
         let protected = session.has_active_transaction()
-            && (data_plan_table_id(&plan).is_some() || matches!(plan, Plan::Commit));
-        let read = matches!(plan, Plan::Select(_));
+            && (plan.data_table_ids().is_some() || matches!(plan, Plan::Commit));
+        let read = matches!(plan, Plan::Select(_) | Plan::Query(_));
         if protected {
             session.set_tablet_request_gc_protection_health(self.gc_lease_state(), true);
             if let Some(txn_id) = session.current_transaction_id() {
@@ -703,7 +706,11 @@ impl DatabaseServices {
                     committed_writes: outcome.committed_writes,
                 })
             }
-            data_plan @ (Plan::Insert(_) | Plan::Select(_) | Plan::Update(_) | Plan::Delete(_)) => {
+            data_plan @ (Plan::Insert(_)
+            | Plan::Select(_)
+            | Plan::Query(_)
+            | Plan::Update(_)
+            | Plan::Delete(_)) => {
                 if session.has_active_transaction() {
                     let executor = self.statement_executor(&data_plan)?;
                     session.execute_data_plan_with_shared_executor(data_plan, &executor)
@@ -903,7 +910,7 @@ impl DatabaseServices {
         max_bytes: usize,
     ) -> Result<QueryStreamSummary> {
         self.run_statement(session, sql, |session, plan| {
-            if !matches!(plan, Plan::Select(_)) {
+            if !matches!(plan, Plan::Select(_) | Plan::Query(_)) {
                 return Err(Error::UnsupportedSql(
                     "streaming result mode currently supports SELECT only".to_string(),
                 ));
@@ -954,16 +961,6 @@ fn fail_closed<T>(gate: &DurabilityGate, owner: &str, lock: LockResult<T>) -> Re
             format!("a thread panicked while changing the {owner}; restart to recover"),
         )
     })
-}
-
-fn data_plan_table_id(plan: &Plan) -> Option<TableId> {
-    match plan {
-        Plan::Insert(plan) => Some(plan.table.table_id),
-        Plan::Select(plan) => Some(plan.table.table_id),
-        Plan::Update(plan) => Some(plan.table.table_id),
-        Plan::Delete(plan) => Some(plan.table.table_id),
-        _ => None,
-    }
 }
 
 fn take_counter_delta(counter: &AtomicU64, current: u64) -> u64 {

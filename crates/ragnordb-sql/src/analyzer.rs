@@ -18,18 +18,20 @@ use ragnordb_common::codec::Value;
 use ragnordb_common::ids::ColumnId;
 use ragnordb_common::{Error, Result};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, BinaryOperator, ColumnOption, DataType as SqlDataType, Delete,
-    Expr, FromTable, GroupByExpr, HiveDistributionStyle, Ident, ObjectName, Query, SelectItem,
-    SetExpr, ShowStatementOptions, Statement as SqlStatement, TableConstraint, TableFactor,
-    TableWithJoins, UnaryOperator, Value as SqlValue, WildcardAdditionalOptions,
+    Assignment, AssignmentTarget, BinaryOperator, ColumnOption, ConflictTarget,
+    DataType as SqlDataType, Delete, Expr, FromTable, HiveDistributionStyle, Ident, ObjectName,
+    OnConflictAction, OnInsert, Query, SelectItem, SetExpr, ShowStatementOptions,
+    Statement as SqlStatement, TableConstraint, TableFactor, TableWithJoins, UnaryOperator,
+    Value as SqlValue, WildcardAdditionalOptions,
 };
 
 use crate::bound::{
     BoundAssignment, BoundBinaryOperator, BoundColumnRef, BoundCreateTable, BoundDelete, BoundExpr,
-    BoundExprKind, BoundInsert, BoundSelect, BoundStatement, BoundTableRef, BoundUnaryOperator,
-    BoundUpdate, ExpressionType,
+    BoundExprKind, BoundInsert, BoundStatement, BoundTableRef, BoundUnaryOperator, BoundUpdate,
+    ConflictAction, ExpressionType,
 };
 use crate::parser::Statement;
+use crate::query::{Scope, bind_extended_expression, bind_query, lower_query};
 
 /// Resolve and type-check one parsed SQL statement.
 ///
@@ -53,7 +55,7 @@ pub fn analyze(statement: &Statement, catalog: &dyn Catalog) -> Result<BoundStat
     match &statement.ast {
         SqlStatement::CreateTable(create) => analyze_create_table(create, catalog),
         SqlStatement::Insert(insert) => analyze_insert(insert, catalog),
-        SqlStatement::Query(query) => analyze_select(query, catalog),
+        SqlStatement::Query(query) => Ok(lower_query(bind_query(query, catalog, &[], None)?)),
         SqlStatement::Update {
             table,
             assignments,
@@ -380,12 +382,41 @@ fn analyze_insert(
         .as_ref()
         .ok_or_else(|| unsupported("INSERT source is required"))?;
 
-    reject_query_clauses(source)?;
+    let on_conflict = insert
+        .on
+        .as_ref()
+        .map(|on| bind_on_conflict(on, catalog, table.as_ref()))
+        .transpose()?;
 
-    let values = match source.body.as_ref() {
-        SetExpr::Values(values) => values,
-        _ => return Err(unsupported("only INSERT ... VALUES is supported yet")),
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        let query = bind_query(source, catalog, &[], None)?;
+        if query.columns.len() != target_columns.len() {
+            return Err(Error::ConstraintViolation(format!(
+                "INSERT query returns {} values for {} columns",
+                query.columns.len(),
+                target_columns.len()
+            )));
+        }
+        for (column, target) in query.columns.iter().zip(&target_columns) {
+            if column.data_type != ExpressionType::Null
+                && column.data_type != target.data_type.into()
+            {
+                return Err(Error::SchemaMismatch(format!(
+                    "value for column {} does not match type {:?}",
+                    target.name, target.data_type
+                )));
+            }
+        }
+        return Ok(BoundStatement::Insert(BoundInsert {
+            table: bind_table_ref(table.as_ref()),
+            target_columns,
+            rows: Vec::new(),
+            source: Some(Box::new(query)),
+            on_conflict,
+        }));
     };
+
+    reject_query_clauses(source)?;
 
     if values.explicit_row {
         return Err(unsupported(
@@ -425,68 +456,96 @@ fn analyze_insert(
         table: bind_table_ref(table.as_ref()),
         target_columns,
         rows,
+        source: None,
+        on_conflict,
     }))
 }
 
-/// Bind a single-table `SELECT` statement.
-///
-/// Wildcards are expanded during binding so downstream layers always receive a
-/// concrete ordered projection. Catalog order is preserved because that order
-/// defines the schema-version-specific row layout.
-fn analyze_select(query: &Query, catalog: &dyn Catalog) -> Result<BoundStatement> {
-    reject_query_clauses(query)?;
-
-    let select = match query.body.as_ref() {
-        SetExpr::Select(select) => select,
-        _ => return Err(unsupported("only simple SELECT is supported yet")),
+fn bind_on_conflict(
+    on: &OnInsert,
+    catalog: &dyn Catalog,
+    table: &TableSchema,
+) -> Result<ConflictAction> {
+    let OnInsert::OnConflict(conflict) = on else {
+        return Err(unsupported("use INSERT ... ON CONFLICT for upserts"));
     };
-
-    reject_select_features(select)?;
-
-    if select.from.len() != 1 {
-        return Err(unsupported("SELECT must read from exactly one table"));
-    }
-
-    let table = resolve_direct_table(&select.from[0], catalog, "SELECT")?;
-    let mut projection = Vec::new();
-
-    for item in &select.projection {
-        match item {
-            SelectItem::Wildcard(options) if wildcard_options_are_empty(options) => {
-                for column in &table.columns {
-                    projection.push(bind_column_ref(table.as_ref(), column)?);
-                }
-            }
-            SelectItem::UnnamedExpr(Expr::Identifier(identifier)) => {
-                let column_name = normalize_identifier(identifier);
-                let column = table.column_by_name(&column_name).ok_or_else(|| {
-                    Error::SchemaMismatch(format!(
-                        "unknown column {column_name} on table {}",
-                        table.name
-                    ))
-                })?;
-
-                projection.push(bind_column_ref(table.as_ref(), column)?);
-            }
-            other => {
-                return Err(unsupported(format!(
-                    "unsupported SELECT projection: {other}"
-                )));
+    match &conflict.conflict_target {
+        Some(ConflictTarget::Columns(columns)) => {
+            let target = columns
+                .iter()
+                .map(|name| {
+                    table
+                        .column_by_name(&normalize_identifier(name))
+                        .map(|c| c.id)
+                })
+                .collect::<Option<HashSet<_>>>();
+            if target != Some(table.primary_key_column_ids.iter().copied().collect()) {
+                return Err(unsupported("ON CONFLICT must name the primary key columns"));
             }
         }
+        None if matches!(conflict.action, OnConflictAction::DoNothing) => {}
+        _ => return Err(unsupported("ON CONFLICT must name the primary key columns")),
     }
-
-    let filter = select
+    let OnConflictAction::DoUpdate(update) = &conflict.action else {
+        return Ok(ConflictAction {
+            assignments: Vec::new(),
+            filter: None,
+        });
+    };
+    let mut scope = Scope::for_table(catalog, table)?;
+    scope.push_excluded(table)?;
+    let mut assignments = Vec::<BoundAssignment>::new();
+    for assignment in &update.assignments {
+        let name = assignment_column_name(&assignment.target)?;
+        let column = table.column_by_name(&name).ok_or_else(|| {
+            Error::SchemaMismatch(format!("unknown column {name} on table {}", table.name))
+        })?;
+        let column = bind_column_ref(table, column)?;
+        if table.primary_key_column_ids.contains(&column.column_id)
+            || assignments.iter().any(|a| a.column == column)
+        {
+            return Err(Error::ConstraintViolation(format!(
+                "ON CONFLICT cannot assign column {name}"
+            )));
+        }
+        let value = bind_expression(&assignment.value, &scope)?;
+        if value.data_type != ExpressionType::Null && value.data_type != column.data_type.into() {
+            return Err(Error::SchemaMismatch(format!(
+                "assignment for column {name} requires {:?}, found {}",
+                column.data_type, value.data_type
+            )));
+        }
+        assignments.push(BoundAssignment { column, value });
+    }
+    let filter = update
         .selection
         .as_ref()
-        .map(|selection| bind_boolean_filter(selection, table.as_ref()))
+        .map(|selection| bind_boolean_filter(selection, &scope))
         .transpose()?;
-
-    Ok(BoundStatement::Select(BoundSelect {
-        table: bind_table_ref(table.as_ref()),
-        projection,
+    if assignments
+        .iter()
+        .map(|a| &a.value)
+        .chain(&filter)
+        .any(BoundExpr::has_subquery)
+    {
+        return Err(unsupported("subqueries are not supported in ON CONFLICT"));
+    }
+    Ok(ConflictAction {
+        assignments,
         filter,
-    }))
+    })
+}
+
+fn reject_correlated<'a>(expressions: impl IntoIterator<Item = &'a BoundExpr>) -> Result<()> {
+    if expressions
+        .into_iter()
+        .any(BoundExpr::has_correlated_subquery)
+    {
+        return Err(unsupported(
+            "correlated subqueries are not supported in UPDATE and DELETE",
+        ));
+    }
+    Ok(())
 }
 
 /// Bind and validate a single-table `UPDATE`.
@@ -530,6 +589,7 @@ fn analyze_update(
     let selection = selection
         .ok_or_else(|| unsupported("UPDATE requires a WHERE clause in the current SQL version"))?;
 
+    let scope = Scope::for_table(catalog, table.as_ref())?;
     let mut seen_columns = HashSet::new();
     let mut bound_assignments = Vec::with_capacity(assignments.len());
 
@@ -555,7 +615,7 @@ fn analyze_update(
         }
 
         let bound_column = bind_column_ref(table.as_ref(), column)?;
-        let value = bind_expression(&assignment.value, table.as_ref())?;
+        let value = bind_expression(&assignment.value, &scope)?;
 
         validate_assignment_expression(&value, &bound_column)?;
 
@@ -565,7 +625,8 @@ fn analyze_update(
         });
     }
 
-    let filter = bind_boolean_filter(selection, table.as_ref())?;
+    let filter = bind_boolean_filter(selection, &scope)?;
+    reject_correlated(bound_assignments.iter().map(|a| &a.value).chain([&filter]))?;
 
     Ok(BoundStatement::Update(BoundUpdate {
         table: bind_table_ref(table.as_ref()),
@@ -621,7 +682,8 @@ fn analyze_delete(delete: &Delete, catalog: &dyn Catalog) -> Result<BoundStateme
         .as_ref()
         .ok_or_else(|| unsupported("DELETE requires a WHERE clause in the current SQL version"))?;
 
-    let filter = bind_boolean_filter(selection, table.as_ref())?;
+    let filter = bind_boolean_filter(selection, &Scope::for_table(catalog, table.as_ref())?)?;
+    reject_correlated([&filter])?;
 
     Ok(BoundStatement::Delete(BoundDelete {
         table: bind_table_ref(table.as_ref()),
@@ -723,7 +785,7 @@ fn assignment_column_name(target: &AssignmentTarget) -> Result<String> {
 }
 
 /// Construct the immutable table identity retained by bound statements.
-fn bind_table_ref(table: &TableSchema) -> BoundTableRef {
+pub(crate) fn bind_table_ref(table: &TableSchema) -> BoundTableRef {
     BoundTableRef {
         table_id: table.id,
         name: table.name.clone(),
@@ -736,7 +798,10 @@ fn bind_table_ref(table: &TableSchema) -> BoundTableRef {
 /// `column_id` survives schema evolution, while `ordinal` identifies the value
 /// position in rows encoded using this exact schema version. Keeping both
 /// prevents the executor from incorrectly treating column ID as row position.
-fn bind_column_ref(table: &TableSchema, column: &ColumnSchema) -> Result<BoundColumnRef> {
+pub(crate) fn bind_column_ref(
+    table: &TableSchema,
+    column: &ColumnSchema,
+) -> Result<BoundColumnRef> {
     let ordinal = table.column_ordinal(column.id).ok_or_else(|| {
         Error::SchemaMismatch(format!(
             "column {} with ID {} is not part of table {}",
@@ -754,9 +819,8 @@ fn bind_column_ref(table: &TableSchema, column: &ColumnSchema) -> Result<BoundCo
     })
 }
 
-/// Bind and validate a predicate used by SELECT, UPDATE, or DELETE.
-fn bind_boolean_filter(expression: &Expr, table: &TableSchema) -> Result<BoundExpr> {
-    let expression = bind_expression(expression, table)?;
+pub(crate) fn bind_boolean_filter(expression: &Expr, scope: &Scope) -> Result<BoundExpr> {
+    let expression = bind_expression(expression, scope)?;
 
     if expression.data_type != ExpressionType::Bool {
         return Err(Error::SchemaMismatch(format!(
@@ -768,37 +832,26 @@ fn bind_boolean_filter(expression: &Expr, table: &TableSchema) -> Result<BoundEx
     Ok(expression)
 }
 
-/// Bind an SQL expression into a fully owned RagnorDB expression tree.
-///
-/// Every identifier is resolved against an immutable table schema snapshot.
-/// The returned tree contains no parser nodes and records the result type and
-/// nullability of every expression.
-fn bind_expression(expression: &Expr, table: &TableSchema) -> Result<BoundExpr> {
+pub(crate) fn bind_expression(expression: &Expr, scope: &Scope) -> Result<BoundExpr> {
     match expression {
-        Expr::Identifier(identifier) => {
-            let column_name = normalize_identifier(identifier);
-            let column = table.column_by_name(&column_name).ok_or_else(|| {
-                Error::SchemaMismatch(format!(
-                    "unknown column {column_name} on table {}",
-                    table.name
-                ))
-            })?;
-
-            let column = bind_column_ref(table, column)?;
-
-            Ok(BoundExpr {
-                data_type: expression_type_for_data_type(column.data_type),
-                nullable: column.nullable,
-                kind: BoundExprKind::Column(column),
-            })
-        }
+        Expr::Identifier(identifier) => scope.column(None, &normalize_identifier(identifier)),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => scope.column(
+            Some(&normalize_identifier(&parts[0])),
+            &normalize_identifier(&parts[1]),
+        ),
         Expr::Value(value) => bind_literal(value),
-        Expr::Nested(inner) => bind_expression(inner, table),
-        Expr::IsNull(inner) => bind_is_null_expression(inner, false, table),
-        Expr::IsNotNull(inner) => bind_is_null_expression(inner, true, table),
-        Expr::UnaryOp { op, expr } => bind_unary_expression(op, expr, table),
-        Expr::BinaryOp { left, op, right } => bind_binary_expression(left, op, right, table),
-        other => Err(unsupported(format!("unsupported expression: {other}"))),
+        Expr::Nested(inner) => bind_expression(inner, scope),
+        Expr::IsNull(inner) | Expr::IsUnknown(inner) => {
+            bind_is_null_expression(inner, false, scope)
+        }
+        Expr::IsNotNull(inner) | Expr::IsNotUnknown(inner) => {
+            bind_is_null_expression(inner, true, scope)
+        }
+        Expr::UnaryOp { op, expr } => bind_unary_expression(op, expr, scope),
+        Expr::BinaryOp { left, op, right } if *op != BinaryOperator::StringConcat => {
+            bind_binary_expression(left, op, right, scope)
+        }
+        other => bind_extended_expression(other, scope),
     }
 }
 
@@ -806,12 +859,12 @@ fn bind_expression(expression: &Expr, table: &TableSchema) -> Result<BoundExpr> 
 ///
 /// These predicates always produce a non-null Boolean, even if their operand
 /// evaluates to SQL NULL.
-fn bind_is_null_expression(
+pub(crate) fn bind_is_null_expression(
     expression: &Expr,
     negated: bool,
-    table: &TableSchema,
+    scope: &Scope,
 ) -> Result<BoundExpr> {
-    let expression = bind_expression(expression, table)?;
+    let expression = bind_expression(expression, scope)?;
 
     Ok(BoundExpr {
         kind: BoundExprKind::IsNull {
@@ -850,7 +903,7 @@ fn bind_literal(value: &SqlValue) -> Result<BoundExpr> {
 fn bind_unary_expression(
     operator: &UnaryOperator,
     expression: &Expr,
-    table: &TableSchema,
+    scope: &Scope,
 ) -> Result<BoundExpr> {
     // Parse a signed numeric literal as one value so the complete i64 domain,
     // including i64::MIN, remains representable.
@@ -874,7 +927,7 @@ fn bind_unary_expression(
         }
     }
 
-    let expression = bind_expression(expression, table)?;
+    let expression = bind_expression(expression, scope)?;
 
     let (operator, data_type) = match operator {
         UnaryOperator::Plus if expression.data_type == ExpressionType::Int => {
@@ -923,11 +976,19 @@ fn bind_binary_expression(
     left: &Expr,
     operator: &BinaryOperator,
     right: &Expr,
-    table: &TableSchema,
+    scope: &Scope,
 ) -> Result<BoundExpr> {
-    let left = bind_expression(left, table)?;
-    let right = bind_expression(right, table)?;
+    let left = bind_expression(left, scope)?;
+    let right = bind_expression(right, scope)?;
 
+    bind_binary(left, operator, right)
+}
+
+pub(crate) fn bind_binary(
+    left: BoundExpr,
+    operator: &BinaryOperator,
+    right: BoundExpr,
+) -> Result<BoundExpr> {
     let left_type = left.data_type;
     let right_type = right.data_type;
 
@@ -1065,7 +1126,7 @@ fn validate_assignment_expression(expression: &BoundExpr, column: &BoundColumnRe
         )));
     }
 
-    let expected = expression_type_for_data_type(column.data_type);
+    let expected = ExpressionType::from(column.data_type);
 
     if expression.data_type != expected {
         return Err(Error::SchemaMismatch(format!(
@@ -1085,15 +1146,6 @@ fn validate_assignment_expression(expression: &BoundExpr, column: &BoundColumnRe
     }
 
     Ok(())
-}
-
-/// Map a catalog type into the scalar expression type system.
-fn expression_type_for_data_type(data_type: DataType) -> ExpressionType {
-    match data_type {
-        DataType::Int => ExpressionType::Int,
-        DataType::Text => ExpressionType::Text,
-        DataType::Bool => ExpressionType::Bool,
-    }
 }
 
 /// Convert an INSERT expression into a stored scalar value.
@@ -1183,7 +1235,7 @@ fn validate_value_for_bound_column(value: &Value, column: &BoundColumnRef) -> Re
 }
 
 /// Convert one supported SQL DDL type into RagnorDB's catalog type.
-fn analyze_data_type(data_type: &SqlDataType) -> Result<DataType> {
+pub(crate) fn analyze_data_type(data_type: &SqlDataType) -> Result<DataType> {
     match data_type {
         SqlDataType::Int(_) | SqlDataType::Integer(_) => Ok(DataType::Int),
         SqlDataType::Text => Ok(DataType::Text),
@@ -1309,14 +1361,13 @@ fn reject_insert_features(insert: &sqlparser::ast::Insert) -> Result<()> {
         || insert.partitioned.is_some()
         || !insert.after_columns.is_empty()
         || insert.table
-        || insert.on.is_some()
         || insert.returning.is_some()
         || insert.replace_into
         || insert.priority.is_some()
         || insert.insert_alias.is_some()
     {
         return Err(unsupported(
-            "INSERT modifiers, aliases, conflict handlers, partitions, and RETURNING are not supported yet",
+            "INSERT modifiers, aliases, partitions, and RETURNING are not supported yet",
         ));
     }
 
@@ -1344,42 +1395,8 @@ fn reject_query_clauses(query: &Query) -> Result<()> {
     Ok(())
 }
 
-/// Reject SELECT clauses that the current bound representation cannot retain.
-fn reject_select_features(select: &sqlparser::ast::Select) -> Result<()> {
-    let has_group_by = match &select.group_by {
-        GroupByExpr::All(_) => true,
-        GroupByExpr::Expressions(expressions, modifiers) => {
-            !expressions.is_empty() || !modifiers.is_empty()
-        }
-    };
-
-    if select.distinct.is_some()
-        || select.top.is_some()
-        || select.top_before_distinct
-        || select.into.is_some()
-        || !select.lateral_views.is_empty()
-        || select.prewhere.is_some()
-        || has_group_by
-        || !select.cluster_by.is_empty()
-        || !select.distribute_by.is_empty()
-        || !select.sort_by.is_empty()
-        || select.having.is_some()
-        || !select.named_window.is_empty()
-        || select.qualify.is_some()
-        || select.window_before_qualify
-        || select.value_table_mode.is_some()
-        || select.connect_by.is_some()
-    {
-        return Err(unsupported(
-            "DISTINCT, TOP, INTO, GROUP BY, HAVING, window, QUALIFY, and dialect-specific SELECT clauses are not supported yet",
-        ));
-    }
-
-    Ok(())
-}
-
 /// Determine whether an unqualified wildcard has no parser-level modifiers.
-fn wildcard_options_are_empty(options: &WildcardAdditionalOptions) -> bool {
+pub(crate) fn wildcard_options_are_empty(options: &WildcardAdditionalOptions) -> bool {
     options.opt_ilike.is_none()
         && options.opt_exclude.is_none()
         && options.opt_except.is_none()
@@ -1392,7 +1409,7 @@ fn wildcard_options_are_empty(options: &WildcardAdditionalOptions) -> bool {
 /// Unquoted names are folded to lowercase. Quoted identifiers preserve their
 /// exact spelling, providing case-insensitive ordinary SQL identifiers and
 /// explicit case sensitivity when requested by the client.
-fn normalize_identifier(identifier: &Ident) -> String {
+pub(crate) fn normalize_identifier(identifier: &Ident) -> String {
     if identifier.quote_style.is_some() {
         identifier.value.clone()
     } else {
@@ -1401,7 +1418,7 @@ fn normalize_identifier(identifier: &Ident) -> String {
 }
 
 /// Resolve a currently supported unqualified object name.
-fn simple_name(name: &ObjectName) -> Result<String> {
+pub(crate) fn simple_name(name: &ObjectName) -> Result<String> {
     if name.0.len() != 1 {
         return Err(unsupported(format!(
             "qualified names are not supported yet: {name}"
@@ -1412,7 +1429,7 @@ fn simple_name(name: &ObjectName) -> Result<String> {
 }
 
 /// Construct a consistent unsupported-SQL error.
-fn unsupported(message: impl Into<String>) -> Error {
+pub(crate) fn unsupported(message: impl Into<String>) -> Error {
     Error::UnsupportedSql(message.into())
 }
 
@@ -1899,33 +1916,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_select_distinct_instead_of_discarding_it() {
+    fn rejects_queries_with_ambiguous_meaning() {
         let catalog = make_catalog();
-        let statement = parse("SELECT DISTINCT id FROM users");
-
-        let error = analyze(&statement, &catalog).unwrap_err();
-
-        assert!(error.to_string().contains("DISTINCT"));
-    }
-
-    #[test]
-    fn rejects_group_by_instead_of_discarding_it() {
-        let catalog = make_catalog();
-        let statement = parse("SELECT id FROM users GROUP BY id");
-
-        let error = analyze(&statement, &catalog).unwrap_err();
-
-        assert!(error.to_string().contains("GROUP BY"));
-    }
-
-    #[test]
-    fn reject_select_with_order_by() {
-        let catalog = make_catalog();
-        let statement = parse("SELECT * FROM users ORDER BY id");
-
-        let error = analyze(&statement, &catalog).unwrap_err();
-
-        assert!(error.to_string().contains("ORDER BY"));
+        for (sql, reason) in [
+            (
+                "SELECT name, COUNT(*) FROM users",
+                "must appear in GROUP BY",
+            ),
+            (
+                "SELECT id FROM users WHERE COUNT(*) > 1",
+                "not allowed here",
+            ),
+            ("SELECT SUM(COUNT(*)) FROM users", "not allowed here"),
+            ("SELECT id FROM users a, users b", "ambiguous"),
+            ("SELECT DISTINCT name FROM users ORDER BY id", "select list"),
+            (
+                "SELECT id FROM users UNION SELECT name FROM users",
+                "one type",
+            ),
+            ("SELECT id FROM users LIMIT -1", "non-negative"),
+        ] {
+            let error = analyze(&parse(sql), &catalog).unwrap_err();
+            assert!(error.to_string().contains(reason), "{sql}: {error}");
+        }
     }
 
     #[test]

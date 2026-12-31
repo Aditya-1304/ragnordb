@@ -6,7 +6,7 @@ use crate::proto::{mvcc, row};
 /// Maps to SQL's INT, TEXT, BOOL, and NULL
 /// These are the only supported types rn, will add more in future
 /// all are encoded by prost oneof
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Value {
     Int(i64),
     Text(String),

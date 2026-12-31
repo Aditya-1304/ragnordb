@@ -16,9 +16,12 @@ use std::cmp::Ordering;
 
 use ragnordb_common::{
     Error, Result,
+    catalog_codec::DataType,
     codec::{Row, Value},
 };
-use ragnordb_sql::{BoundBinaryOperator, BoundExpr, BoundExprKind, BoundUnaryOperator};
+use ragnordb_sql::{
+    BoundBinaryOperator, BoundExpr, BoundExprKind, BoundUnaryOperator, ScalarFunction,
+};
 
 /// Evaluate one bound expression against a complete stored row.
 pub(crate) fn evaluate(expression: &BoundExpr, row: &Row) -> Result<Value> {
@@ -59,6 +62,236 @@ pub(crate) fn evaluate(expression: &BoundExpr, row: &Row) -> Result<Value> {
 
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
+
+        BoundExprKind::InList { expression, list } => {
+            let value = evaluate(expression, row)?;
+            if value == Value::Null {
+                return Ok(Value::Null);
+            }
+            let mut has_null = false;
+            for item in list {
+                let item = evaluate(item, row)?;
+                if item == value {
+                    return Ok(Value::Bool(true));
+                }
+                has_null |= item == Value::Null;
+            }
+            Ok(if has_null {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            })
+        }
+
+        BoundExprKind::InSet { expression, values } => {
+            let value = evaluate(expression, row)?;
+            Ok(if values.is_empty() {
+                Value::Bool(false)
+            } else if value == Value::Null {
+                Value::Null
+            } else if values.contains(&value) {
+                Value::Bool(true)
+            } else if values.contains(&Value::Null) {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            })
+        }
+
+        BoundExprKind::Case {
+            branches,
+            otherwise,
+        } => {
+            for (condition, result) in branches {
+                if evaluate_filter(condition, row)? {
+                    return evaluate(result, row);
+                }
+            }
+            otherwise
+                .as_ref()
+                .map_or(Ok(Value::Null), |otherwise| evaluate(otherwise, row))
+        }
+
+        BoundExprKind::Function {
+            function: ScalarFunction::Coalesce,
+            arguments,
+        } => {
+            for argument in arguments {
+                let value = evaluate(argument, row)?;
+                if value != Value::Null {
+                    return Ok(value);
+                }
+            }
+            Ok(Value::Null)
+        }
+
+        BoundExprKind::Function {
+            function,
+            arguments,
+        } => {
+            let arguments = arguments
+                .iter()
+                .map(|argument| evaluate(argument, row))
+                .collect::<Result<Vec<_>>>()?;
+            evaluate_function(*function, arguments)
+        }
+
+        BoundExprKind::Outer(_) | BoundExprKind::Aggregate(_) | BoundExprKind::Subquery { .. } => {
+            Err(Error::SchemaMismatch(
+                "an unresolved query expression reached the evaluator".to_string(),
+            ))
+        }
+    }
+}
+
+fn evaluate_function(function: ScalarFunction, mut arguments: Vec<Value>) -> Result<Value> {
+    use ScalarFunction as F;
+
+    match function {
+        F::Concat => {
+            return Ok(Value::Text(arguments.iter().map(to_text).collect()));
+        }
+        F::Greatest | F::Least => {
+            let present = arguments.into_iter().filter(|value| *value != Value::Null);
+            let chosen = if function == F::Greatest {
+                present.max()
+            } else {
+                present.min()
+            };
+            return Ok(chosen.unwrap_or(Value::Null));
+        }
+        F::NotDistinct => return Ok(Value::Bool(arguments[0] == arguments[1])),
+        F::NullIf => {
+            let equal = arguments[0] == arguments[1];
+            return Ok(if equal {
+                Value::Null
+            } else {
+                arguments.swap_remove(0)
+            });
+        }
+        _ if arguments.contains(&Value::Null) => return Ok(Value::Null),
+        _ => {}
+    }
+    let result = match (function, arguments.as_slice()) {
+        (F::Append, values) => Value::Text(values.iter().map(to_text).collect()),
+        (F::Lower, [Value::Text(text)]) => Value::Text(text.to_lowercase()),
+        (F::Upper, [Value::Text(text)]) => Value::Text(text.to_uppercase()),
+        (F::Trim, [Value::Text(text)]) => Value::Text(text.trim_matches(' ').to_string()),
+        (F::Length, [Value::Text(text)]) => Value::Int(text.chars().count() as i64),
+        (F::Abs, [Value::Int(value)]) => Value::Int(value.checked_abs().ok_or_else(|| {
+            Error::InvalidArgument("integer overflow while evaluating ABS".to_string())
+        })?),
+        (F::Replace, [Value::Text(text), Value::Text(from), Value::Text(to)]) => {
+            Value::Text(if from.is_empty() {
+                text.clone()
+            } else {
+                text.replace(from.as_str(), to)
+            })
+        }
+        (F::Substring, [Value::Text(text), Value::Int(start), length @ ..]) => {
+            let end = match length {
+                [Value::Int(length)] if *length < 0 => {
+                    return Err(Error::InvalidArgument(
+                        "SUBSTRING length cannot be negative".to_string(),
+                    ));
+                }
+                [Value::Int(length)] => start.saturating_add(*length),
+                _ => i64::MAX,
+            };
+            let start = (*start).max(1);
+            Value::Text(
+                text.chars()
+                    .skip((start - 1) as usize)
+                    .take(end.saturating_sub(start).max(0) as usize)
+                    .collect(),
+            )
+        }
+        (F::Like, [Value::Text(text), Value::Text(pattern)]) => {
+            Value::Bool(matches_pattern(text, pattern))
+        }
+        (F::ILike, [Value::Text(text), Value::Text(pattern)]) => Value::Bool(matches_pattern(
+            &text.to_lowercase(),
+            &pattern.to_lowercase(),
+        )),
+        (F::Cast(target), [value]) => cast(value, target)?,
+        _ => {
+            return Err(Error::SchemaMismatch(format!(
+                "{function:?} received unexpected argument types"
+            )));
+        }
+    };
+    Ok(result)
+}
+
+fn to_text(value: &Value) -> String {
+    match value {
+        Value::Int(value) => value.to_string(),
+        Value::Text(value) => value.clone(),
+        Value::Bool(value) => value.to_string(),
+        Value::Null => String::new(),
+    }
+}
+
+fn cast(value: &Value, target: DataType) -> Result<Value> {
+    let invalid = || {
+        Error::InvalidArgument(format!(
+            "cannot cast {} to {target:?}",
+            match value {
+                Value::Text(text) => format!("'{text}'"),
+                other => to_text(other),
+            }
+        ))
+    };
+    Ok(match (value, target) {
+        (value, DataType::Text) => Value::Text(to_text(value)),
+        (Value::Int(value), DataType::Int) => Value::Int(*value),
+        (Value::Bool(value), DataType::Int) => Value::Int(i64::from(*value)),
+        (Value::Text(text), DataType::Int) => {
+            Value::Int(text.trim().parse().map_err(|_| invalid())?)
+        }
+        (Value::Bool(value), DataType::Bool) => Value::Bool(*value),
+        (Value::Int(value), DataType::Bool) => Value::Bool(*value != 0),
+        (Value::Text(text), DataType::Bool) => match text.trim().to_lowercase().as_str() {
+            "true" | "t" | "yes" | "on" | "1" => Value::Bool(true),
+            "false" | "f" | "no" | "off" | "0" => Value::Bool(false),
+            _ => return Err(invalid()),
+        },
+        (Value::Null, _) => Value::Null,
+    })
+}
+
+fn matches_pattern(text: &str, pattern: &str) -> bool {
+    let (mut text, mut pattern) = (text.chars(), pattern.chars());
+    let mut retry = None;
+    loop {
+        let mut rest = pattern.clone();
+        let step = match rest.next() {
+            Some('%') => {
+                retry = Some((text.clone(), rest.clone()));
+                pattern = rest;
+                continue;
+            }
+            Some('_') => text.next().is_some(),
+            Some('\\') => {
+                let literal = rest.next().unwrap_or('\\');
+                text.next() == Some(literal)
+            }
+            Some(expected) => text.next() == Some(expected),
+            None if text.as_str().is_empty() => return true,
+            None => false,
+        };
+        if step {
+            pattern = rest;
+            continue;
+        }
+        let Some((from, after)) = &mut retry else {
+            return false;
+        };
+        if from.next().is_none() {
+            return false;
+        }
+        text = from.clone();
+        pattern = after.clone();
     }
 }
 

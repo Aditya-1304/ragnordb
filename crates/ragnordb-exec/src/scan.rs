@@ -35,11 +35,12 @@ impl LocalExecutor {
             schema,
             filter,
             request_context,
+            None,
             &mut |matched: KeyedRow| {
                 ensure_result_row_limit(rows.len() + 1)?;
                 charge_row(memory.as_ref(), &matched.key, &matched.row)?;
                 rows.push(matched);
-                Ok(())
+                Ok(true)
             },
         )?;
         Ok(rows)
@@ -51,15 +52,19 @@ impl LocalExecutor {
         schema: &TableSchema,
         filter: Option<&BoundExpr>,
         mut request_context: Option<&mut TabletRequestContext>,
-        visit: &mut dyn FnMut(KeyedRow) -> Result<()>,
+        expected_rows: Option<usize>,
+        visit: &mut dyn FnMut(KeyedRow) -> Result<bool>,
     ) -> Result<()> {
-        let mut emit = |key: RowKey, row: Row| -> Result<()> {
+        let first_page = expected_rows.map_or(TABLET_SCAN_PAGE_ROWS, |rows| {
+            rows.clamp(16, TABLET_SCAN_PAGE_ROWS as usize) as u32
+        });
+        let mut emit = |key: RowKey, row: Row| -> Result<bool> {
             let row = KeyedRow { key, row };
             validate_stored_keyed_row(schema, &row)?;
             if let Some(filter) = filter
                 && !expression::evaluate_filter(filter, &row.row)?
             {
-                return Ok(());
+                return Ok(true);
             }
             visit(row)
         };
@@ -73,7 +78,29 @@ impl LocalExecutor {
                 if let Some(context) = request_context.as_deref() {
                     context.check_active()?;
                 }
-                emit(key, row)
+                emit(key, row).map(drop)
+            }
+            AccessPath::Points(keys) => {
+                let references = keys.iter().collect::<Vec<_>>();
+                let tablet_id = self.route_row_key(&keys[0])?;
+                let fetched = self.fetch_points(
+                    transaction,
+                    &references,
+                    tablet_id,
+                    request_context.as_deref(),
+                )?;
+                for (key, fetched) in keys.into_iter().zip(fetched) {
+                    let row = match fetched {
+                        Some(row) => row.map(|row| decode_row(&row)).transpose()?,
+                        None => self.point_row(transaction, &key, &mut request_context)?,
+                    };
+                    if let Some(row) = row
+                        && !emit(key, row)?
+                    {
+                        break;
+                    }
+                }
+                Ok(())
             }
             AccessPath::Scan(span) => {
                 transaction.record_read_span(transaction_read_span(schema.id, &span)?)?;
@@ -83,6 +110,7 @@ impl LocalExecutor {
                         schema.id,
                         &span,
                         request_context.as_deref(),
+                        first_page,
                         &mut emit,
                     )
                 } else {
@@ -91,6 +119,7 @@ impl LocalExecutor {
                         schema.id,
                         &span,
                         request_context,
+                        first_page,
                         &mut emit,
                     )
                 }
@@ -104,7 +133,8 @@ impl LocalExecutor {
         table_id: TableId,
         span: &ScanSpan,
         request_context: Option<&TabletRequestContext>,
-        emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
+        mut page_rows: u32,
+        emit: &mut dyn FnMut(RowKey, Row) -> Result<bool>,
     ) -> Result<()> {
         let check_active = || request_context.map_or(Ok(()), TabletRequestContext::check_active);
         let bound = |key: &Option<Vec<u8>>| {
@@ -125,9 +155,10 @@ impl LocalExecutor {
                     start.as_ref(),
                     end.as_ref(),
                     resume_after.as_ref(),
-                    TABLET_SCAN_PAGE_ROWS as usize,
+                    page_rows as usize,
                     TABLET_SCAN_PAGE_BYTES as usize,
                 )?;
+                page_rows = (page_rows * 4).min(TABLET_SCAN_PAGE_ROWS);
                 check_active()?;
                 for (key, row) in page.rows {
                     check_active()?;
@@ -137,7 +168,9 @@ impl LocalExecutor {
                             tablet_id.0, table_id.0
                         )));
                     }
-                    emit(key, row)?;
+                    if !emit(key, row)? {
+                        return Ok(());
+                    }
                 }
                 resume_after = page.resume_after;
                 if resume_after.is_none() {
@@ -411,7 +444,8 @@ impl LocalExecutor {
         table_id: TableId,
         logical_span: &ScanSpan,
         request_context: Option<&mut TabletRequestContext>,
-        emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
+        mut page_rows: u32,
+        emit: &mut dyn FnMut(RowKey, Row) -> Result<bool>,
     ) -> Result<()> {
         let gateway = self.tablet_gateway.clone().ok_or_else(|| {
             Error::UnsupportedSql(format!(
@@ -435,7 +469,9 @@ impl LocalExecutor {
                 self.distributed_scan_rows(transaction, table_id, logical_span, request_context)?
             {
                 request_context.check_active()?;
-                emit(key, row)?;
+                if !emit(key, row)? {
+                    break;
+                }
             }
             return Ok(());
         }
@@ -470,7 +506,7 @@ impl LocalExecutor {
                         table_id,
                         &pending.route.span,
                         pending.resume_after.as_deref(),
-                        TABLET_SCAN_PAGE_ROWS,
+                        page_rows,
                         TABLET_SCAN_PAGE_BYTES,
                     )
                 } else {
@@ -480,7 +516,7 @@ impl LocalExecutor {
                         &pending.route.span,
                         pending.resume_after.as_deref(),
                         progress.read_ts,
-                        TABLET_SCAN_PAGE_ROWS,
+                        page_rows,
                         TABLET_SCAN_PAGE_BYTES,
                         request_context.remaining_timeout()?,
                     )
@@ -520,7 +556,7 @@ impl LocalExecutor {
                 end_key: pending.route.span.end_key.clone(),
                 resume_after: pending.resume_after.clone(),
                 read_timestamp: progress.read_ts,
-                max_rows: TABLET_SCAN_PAGE_ROWS,
+                max_rows: page_rows,
                 max_bytes: TABLET_SCAN_PAGE_BYTES,
                 intent_only: false,
                 rpc_attempt_id: None,
@@ -532,6 +568,7 @@ impl LocalExecutor {
                     Error::CorruptData(error.to_string()),
                 )
             })?;
+            page_rows = (page_rows * 4).min(TABLET_SCAN_PAGE_ROWS);
             if !batch.intents.is_empty() {
                 resolved_intents = resolved_intents.saturating_add(batch.intents.len());
                 if resolved_intents > MAX_FOREGROUND_SCAN_INTENT_RESOLUTIONS {
@@ -579,19 +616,25 @@ impl LocalExecutor {
                 while let Some((key, mutation)) =
                     overlay.next_if(|(key, _)| key.primary_key_bytes < scan_row.key)
                 {
-                    emit_pending(key, mutation, emit)?;
+                    if !emit_pending(key, mutation, emit)? {
+                        return Ok(());
+                    }
                 }
                 if let Some((key, mutation)) =
                     overlay.next_if(|(key, _)| key.primary_key_bytes == scan_row.key)
                 {
-                    emit_pending(key, mutation, emit)?;
+                    if !emit_pending(key, mutation, emit)? {
+                        return Ok(());
+                    }
                     continue;
                 }
                 let row_key = RowKey {
                     table_id,
                     primary_key_bytes: scan_row.key.clone(),
                 };
-                emit(row_key, decode_row(&scan_row.row)?)?;
+                if !emit(row_key, decode_row(&scan_row.row)?)? {
+                    return Ok(());
+                }
             }
             if batch.exhausted {
                 progress.mark_completed(pending.route.span)?;
@@ -607,26 +650,28 @@ impl LocalExecutor {
         }
         for (key, mutation) in overlay {
             request_context.check_active()?;
-            emit_pending(key, mutation, emit)?;
+            if !emit_pending(key, mutation, emit)? {
+                break;
+            }
         }
         Ok(())
     }
 
-    pub(super) fn absent_keys(
+    pub(super) fn fetch_points(
         &self,
         transaction: &mut Transaction,
         keys: &[&RowKey],
         tablet_id: TabletId,
         request_context: Option<&TabletRequestContext>,
-    ) -> Result<Vec<bool>> {
-        let mut absent = vec![false; keys.len()];
+    ) -> Result<Vec<Option<Option<Vec<u8>>>>> {
+        let mut fetched = vec![None; keys.len()];
         let (Some(gateway), Some(context), [first, _, ..]) =
             (&self.tablet_gateway, request_context, keys)
         else {
-            return Ok(absent);
+            return Ok(fetched);
         };
         if self.is_local_compatibility_route(first.table_id, tablet_id) {
-            return Ok(absent);
+            return Ok(fetched);
         }
         for (batch, keys) in keys.chunks(MAX_CONCURRENT_POINT_READS).enumerate() {
             let timeout = context.remaining_timeout()?.min(POINT_READ_BATCH_TIMEOUT);
@@ -656,14 +701,17 @@ impl LocalExecutor {
             for _ in 0..tickets.len() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let Ok((offset, result)) = results.recv_timeout(remaining) else {
-                    return Ok(absent);
+                    return Ok(fetched);
                 };
-                absent[batch * MAX_CONCURRENT_POINT_READS + offset] =
-                    result.is_ok_and(|read| read.intent.is_none() && read.visible_row.is_none());
+                if let Ok(read) = result
+                    && read.intent.is_none()
+                {
+                    fetched[batch * MAX_CONCURRENT_POINT_READS + offset] = Some(read.visible_row);
+                }
             }
             context.check_active()?;
         }
-        Ok(absent)
+        Ok(fetched)
     }
 
     /// Read one row from the local compatibility tablet or the server gateway,
@@ -884,11 +932,11 @@ pub(super) struct KeyedRow {
 fn emit_pending(
     key: RowKey,
     mutation: &Mutation,
-    emit: &mut dyn FnMut(RowKey, Row) -> Result<()>,
-) -> Result<()> {
+    emit: &mut dyn FnMut(RowKey, Row) -> Result<bool>,
+) -> Result<bool> {
     match mutation {
         Mutation::Put(row) => emit(key, decode_row(row)?),
-        Mutation::Delete => Ok(()),
+        Mutation::Delete => Ok(true),
     }
 }
 

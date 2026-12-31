@@ -28,6 +28,7 @@ mod catalog_sync;
 mod dispatch;
 mod gateway;
 mod point_read;
+mod query;
 mod rows;
 mod scan;
 mod statement;
@@ -420,6 +421,14 @@ impl LocalExecutor {
         match plan {
             Plan::Insert(plan) => self.execute_insert(plan, transaction, Some(request_context)),
             Plan::Select(plan) => self.execute_select(plan, transaction, Some(request_context)),
+            Plan::Query(query) => self
+                .execute_query(
+                    *query,
+                    transaction,
+                    Some(request_context),
+                    MAX_MATERIALIZED_RESULT_ROWS,
+                )
+                .map(ExecutionResult::Query),
             Plan::Update(plan) => self.execute_update(plan, transaction, Some(request_context)),
             Plan::Delete(plan) => self.execute_delete(plan, transaction, Some(request_context)),
             _ => Err(Error::InvalidArgument(

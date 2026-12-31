@@ -52,7 +52,10 @@ impl LocalExecutor {
             return Ok(None);
         }
         let schema = self.resolve_table(&table)?;
-        if !self.is_metadata_table(schema.id) {
+        if !self.is_metadata_table(schema.id)
+            || filter.has_subquery()
+            || assignments.iter().flatten().any(|a| a.value.has_subquery())
+        {
             return Ok(None);
         }
         validate_filter(&schema, &filter)?;

@@ -66,7 +66,9 @@ async fn sql_connection_returns_framed_json_error() {
     let stream = TcpStream::connect(addr).await.unwrap();
     let (mut reader, mut writer) = stream.into_split();
 
-    write_sql_frame(&mut writer, "SELECT 1").await.unwrap();
+    write_sql_frame(&mut writer, "DROP TABLE missing")
+        .await
+        .unwrap();
 
     let response = read_frame(&mut reader).await.unwrap();
     let json: serde_json::Value = serde_json::from_str(&response).unwrap();

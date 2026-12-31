@@ -288,7 +288,7 @@ impl SqlSession {
         let parsed = parse_one(sql)?;
         let bound = analyze(&parsed, executor.catalog())?;
         let plan = plan(bound);
-        let Plan::Select(_) = plan else {
+        let (Plan::Select(_) | Plan::Query(_)) = plan else {
             return Err(Error::UnsupportedSql(
                 "streaming result mode currently supports SELECT only".to_string(),
             ));
@@ -466,9 +466,11 @@ impl SqlSession {
             // executor has no shared distributed lifecycle registry.
             Plan::ShowTransactions => executor.execute(Plan::ShowTransactions, None),
 
-            plan @ (Plan::Insert(_) | Plan::Select(_) | Plan::Update(_) | Plan::Delete(_)) => {
-                self.execute_data_plan(plan, executor, transaction_manager)
-            }
+            plan @ (Plan::Insert(_)
+            | Plan::Select(_)
+            | Plan::Query(_)
+            | Plan::Update(_)
+            | Plan::Delete(_)) => self.execute_data_plan(plan, executor, transaction_manager),
         }
     }
 

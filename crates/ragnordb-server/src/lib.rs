@@ -1546,7 +1546,9 @@ fn is_latest_read(statement: &str) -> bool {
     statement
         .split_whitespace()
         .next()
-        .is_some_and(|operation| operation.eq_ignore_ascii_case("SELECT"))
+        .is_some_and(|operation| {
+            operation.eq_ignore_ascii_case("SELECT") || operation.eq_ignore_ascii_case("WITH")
+        })
 }
 
 async fn wait_for_shutdown_signal() -> &'static str {
@@ -1774,36 +1776,41 @@ mod operational_tests {
                 serde_json::from_str(&read_frame(&mut client).await.unwrap()).unwrap();
             assert_eq!(response["ok"], true, "setup response: {response}");
         }
-        let request = ClientRequestV2Streaming {
-            protocol_version: 2,
-            client_id: 0x2345,
-            client_session_epoch: 1,
-            request_sequence: 1,
-            acknowledged_through: None,
-            statement_timeout_ms: 1_000,
-            sql: "SELECT id FROM streamed".to_string(),
-            max_rows_per_batch: 8,
-            max_bytes_per_batch: 1024,
-        };
-        client
-            .write_all(&encode_client_request_v2_streaming(&request).unwrap())
-            .await
-            .unwrap();
-        client.flush().await.unwrap();
+        for (request_sequence, sql) in [
+            (1, "SELECT id FROM streamed"),
+            (2, "SELECT COUNT(*) FROM streamed"),
+        ] {
+            let request = ClientRequestV2Streaming {
+                protocol_version: 2,
+                client_id: 0x2345,
+                client_session_epoch: 1,
+                request_sequence,
+                acknowledged_through: None,
+                statement_timeout_ms: 1_000,
+                sql: sql.to_string(),
+                max_rows_per_batch: 8,
+                max_bytes_per_batch: 1024,
+            };
+            client
+                .write_all(&encode_client_request_v2_streaming(&request).unwrap())
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
 
-        let start = read_streaming_result_frame(&mut client).await.unwrap();
-        assert!(matches!(
-            start,
-            StreamingResultFrame::ResultStart { read_ts, .. } if read_ts > 0
-        ));
-        let end = loop {
-            match read_streaming_result_frame(&mut client).await.unwrap() {
-                StreamingResultFrame::ResultEnd { row_count } => break row_count,
-                StreamingResultFrame::RowBatch { .. } => {}
-                other => panic!("unexpected streaming frame: {other:?}"),
-            }
-        };
-        assert_eq!(end, 1);
+            let start = read_streaming_result_frame(&mut client).await.unwrap();
+            assert!(matches!(
+                start,
+                StreamingResultFrame::ResultStart { read_ts, .. } if read_ts > 0
+            ));
+            let end = loop {
+                match read_streaming_result_frame(&mut client).await.unwrap() {
+                    StreamingResultFrame::ResultEnd { row_count } => break row_count,
+                    StreamingResultFrame::RowBatch { .. } => {}
+                    other => panic!("unexpected streaming frame: {other:?}"),
+                }
+            };
+            assert_eq!(end, 1);
+        }
 
         drop(client);
         server.await.unwrap();

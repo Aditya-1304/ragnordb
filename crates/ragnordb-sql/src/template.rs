@@ -84,8 +84,17 @@ fn count(bytes: &[u8], accept: impl Fn(u8) -> bool) -> usize {
 
 impl PlanTemplate {
     pub fn new(plan: &Plan, shape: &str, literals: &[Value]) -> Option<Self> {
-        if matches!(plan, Plan::CreateTable(_)) {
-            return None;
+        match plan {
+            Plan::CreateTable(_) | Plan::Query(_) => return None,
+            Plan::Insert(insert) if insert.source.is_some() => return None,
+            Plan::Update(update)
+                if update.filter.has_subquery()
+                    || update.assignments.iter().any(|a| a.value.has_subquery()) =>
+            {
+                return None;
+            }
+            Plan::Delete(delete) if delete.filter.has_subquery() => return None,
+            _ => {}
         }
         let mut plan = plan.clone();
         let mut negated = Vec::with_capacity(literals.len());
@@ -128,11 +137,21 @@ impl PlanTemplate {
 
 fn visit_literals(plan: &mut Plan, visit: &mut impl FnMut(&mut Value)) {
     match plan {
-        Plan::Insert(insert) => insert
-            .rows
-            .iter_mut()
-            .flatten()
-            .for_each(|value| visit_value(value, visit)),
+        Plan::Insert(insert) => {
+            insert
+                .rows
+                .iter_mut()
+                .flatten()
+                .for_each(|value| visit_value(value, visit));
+            if let Some(action) = &mut insert.on_conflict {
+                for assignment in &mut action.assignments {
+                    visit_expression(&mut assignment.value, visit);
+                }
+                if let Some(filter) = &mut action.filter {
+                    visit_expression(filter, visit);
+                }
+            }
+        }
         Plan::Select(select) => {
             if let Some(filter) = &mut select.filter {
                 visit_expression(filter, visit);
@@ -146,6 +165,7 @@ fn visit_literals(plan: &mut Plan, visit: &mut impl FnMut(&mut Value)) {
         }
         Plan::Delete(delete) => visit_expression(&mut delete.filter, visit),
         Plan::CreateTable(_)
+        | Plan::Query(_)
         | Plan::Begin
         | Plan::Commit
         | Plan::Rollback
@@ -155,16 +175,11 @@ fn visit_literals(plan: &mut Plan, visit: &mut impl FnMut(&mut Value)) {
 }
 
 fn visit_expression(expression: &mut BoundExpr, visit: &mut impl FnMut(&mut Value)) {
-    match &mut expression.kind {
-        BoundExprKind::Column(_) => {}
-        BoundExprKind::Literal(value) => visit_value(value, visit),
-        BoundExprKind::Unary { expression, .. } | BoundExprKind::IsNull { expression, .. } => {
-            visit_expression(expression, visit)
-        }
-        BoundExprKind::Binary { left, right, .. } => {
-            visit_expression(left, visit);
-            visit_expression(right, visit);
-        }
+    if let BoundExprKind::Literal(value) = &mut expression.kind {
+        visit_value(value, visit);
+    }
+    for child in expression.children_mut() {
+        visit_expression(child, visit);
     }
 }
 

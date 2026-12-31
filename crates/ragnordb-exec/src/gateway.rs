@@ -319,12 +319,16 @@ pub(super) fn charge_row(
     let Some(memory) = memory else {
         return Ok(());
     };
+    let bytes = key.primary_key_bytes.len() + size_of::<RowKey>() + row_bytes(row);
+    memory.try_grow(bytes * MATERIALIZED_ROW_COPIES)
+}
+
+pub(super) fn row_bytes(row: &Row) -> usize {
     let values = row.values.iter().map(|value| match value {
         Value::Text(text) => text.len() + size_of::<Value>(),
         _ => size_of::<Value>(),
     });
-    let bytes = key.primary_key_bytes.len() + size_of::<KeyedRow>() + values.sum::<usize>();
-    memory.try_grow(bytes * MATERIALIZED_ROW_COPIES)
+    size_of::<Row>() + values.sum::<usize>()
 }
 
 impl TabletRequestContext {

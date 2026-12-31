@@ -45,16 +45,61 @@ impl LocalExecutor {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<QueryStreamSummary> {
-        let Plan::Select(plan) = plan else {
-            return Err(Error::UnsupportedSql(
-                "streaming result mode currently supports SELECT only".to_string(),
-            ));
-        };
         if max_rows == 0 || max_bytes == 0 {
             return Err(Error::InvalidArgument(
                 "streaming result batch limits must be greater than zero".to_string(),
             ));
         }
+
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0_usize;
+        let mut rows_read = 0_u64;
+        let mut emit = |sink: &mut dyn QueryResultSink, projected: Row| -> Result<()> {
+            if sink.cancelled() {
+                return Err(Error::StatementTimeout { timeout_ms: 0 });
+            }
+            let encoded_size = encode_row(&projected)?.len();
+            if encoded_size > max_bytes {
+                return Err(Error::InvalidArgument(
+                    "one projected row exceeds the streaming byte budget".to_string(),
+                ));
+            }
+            if !batch.is_empty()
+                && (batch.len() >= max_rows || batch_bytes + encoded_size > max_bytes)
+            {
+                let rows = std::mem::take(&mut batch);
+                sink.push_batch(rows)?;
+                batch_bytes = 0;
+            }
+            batch_bytes += encoded_size;
+            batch.push(projected);
+            rows_read = rows_read.saturating_add(1);
+            Ok(())
+        };
+
+        let plan = match plan {
+            Plan::Select(plan) => plan,
+            Plan::Query(query) => {
+                let result =
+                    self.execute_query(*query, transaction, Some(request_context), usize::MAX)?;
+                sink.start(result.columns, transaction.start_ts())?;
+                for row in result.rows {
+                    emit(sink, row)?;
+                }
+                if !batch.is_empty() {
+                    sink.push_batch(batch)?;
+                }
+                return Ok(QueryStreamSummary {
+                    read_ts: transaction.start_ts(),
+                    rows_read,
+                });
+            }
+            _ => {
+                return Err(Error::UnsupportedSql(
+                    "streaming result mode currently supports SELECT only".to_string(),
+                ));
+            }
+        };
 
         let SelectPlan {
             table,
@@ -83,39 +128,16 @@ impl LocalExecutor {
             .collect();
         sink.start(columns, transaction.start_ts())?;
 
-        let mut batch = Vec::new();
-        let mut batch_bytes = 0_usize;
-        let mut rows_read = 0_u64;
-        let mut emit = |matched: KeyedRow| -> Result<()> {
-            if sink.cancelled() {
-                return Err(Error::StatementTimeout { timeout_ms: 0 });
-            }
-            let projected = project_row(&matched.row, &projection)?;
-            let encoded_size = encode_row(&projected)?.len();
-            if encoded_size > max_bytes {
-                return Err(Error::InvalidArgument(
-                    "one projected row exceeds the streaming byte budget".to_string(),
-                ));
-            }
-            if !batch.is_empty()
-                && (batch.len() >= max_rows || batch_bytes + encoded_size > max_bytes)
-            {
-                let rows = std::mem::take(&mut batch);
-                sink.push_batch(rows)?;
-                batch_bytes = 0;
-            }
-            batch_bytes += encoded_size;
-            batch.push(projected);
-            rows_read = rows_read.saturating_add(1);
-            Ok(())
-        };
-
         self.for_each_match(
             transaction,
             schema.as_ref(),
             filter.as_ref(),
             Some(request_context),
-            &mut emit,
+            None,
+            &mut |matched| {
+                emit(sink, project_row(&matched.row, &projection)?)?;
+                Ok(true)
+            },
         )?;
         if !batch.is_empty() {
             sink.push_batch(batch)?;
@@ -156,6 +178,15 @@ impl LocalExecutor {
                 require_transaction(transaction, "SELECT")?,
                 request_context,
             ),
+
+            Plan::Query(query) => self
+                .execute_query(
+                    *query,
+                    require_transaction(transaction, "SELECT")?,
+                    request_context,
+                    MAX_MATERIALIZED_RESULT_ROWS,
+                )
+                .map(ExecutionResult::Query),
 
             Plan::Update(plan) => self.execute_update(
                 plan,
@@ -305,7 +336,9 @@ impl LocalExecutor {
         let InsertPlan {
             table,
             target_columns,
-            rows,
+            mut rows,
+            source,
+            on_conflict,
         } = plan;
 
         let schema = self.resolve_table(&table)?;
@@ -313,6 +346,19 @@ impl LocalExecutor {
         for column in &target_columns {
             validate_bound_column(schema.as_ref(), column)?;
         }
+
+        if let Some(query) = source {
+            let result = self.execute_query(
+                *query,
+                transaction,
+                request_context.as_deref_mut(),
+                MAX_MATERIALIZED_RESULT_ROWS,
+            )?;
+            rows = result.rows.into_iter().map(|row| row.values).collect();
+        }
+        let keep_first = on_conflict
+            .as_ref()
+            .is_some_and(|action| action.assignments.is_empty());
 
         let mut prepared = Vec::with_capacity(rows.len());
         let mut statement_keys = BTreeSet::new();
@@ -326,12 +372,22 @@ impl LocalExecutor {
             let key = row_key_for_constructed_row(schema.as_ref(), &row)?;
 
             if !statement_keys.insert(key.clone()) {
+                if keep_first {
+                    continue;
+                }
                 return Err(Error::ConstraintViolation(
                     "INSERT statement contains duplicate primary keys".to_string(),
                 ));
             }
 
             prepared.push((key, row));
+        }
+
+        if prepared.is_empty() {
+            return Ok(ExecutionResult::Mutation {
+                operation: DmlOperation::Insert,
+                affected_rows: 0,
+            });
         }
 
         // Establish the complete routing destination before performing any
@@ -343,23 +399,47 @@ impl LocalExecutor {
         // executor holds exclusive access during the call, a later apply pass
         // cannot observe a different local storage state.
         let keys = prepared.iter().map(|(key, _)| key).collect::<Vec<_>>();
-        let absent = self.absent_keys(transaction, &keys, tablet_id, request_context.as_deref())?;
-        for (key, absent) in keys.into_iter().zip(absent) {
-            if !absent
-                && self
-                    .point_row(transaction, key, &mut request_context)?
-                    .is_some()
-            {
+        let fetched =
+            self.fetch_points(transaction, &keys, tablet_id, request_context.as_deref())?;
+        let mut writes = Vec::with_capacity(prepared.len());
+        for ((key, row), fetched) in prepared.into_iter().zip(fetched) {
+            let existing = match fetched {
+                Some(existing) => existing.map(|row| decode_row(&row)).transpose()?,
+                None => self.point_row(transaction, &key, &mut request_context)?,
+            };
+            let Some(existing) = existing else {
+                writes.push((key, row));
+                continue;
+            };
+            let Some(action) = &on_conflict else {
                 return Err(Error::ConstraintViolation(format!(
                     "cannot insert duplicate primary key into table {}",
                     schema.name
                 )));
+            };
+            if action.assignments.is_empty() {
+                continue;
             }
+            let mut combined = existing.clone();
+            combined.values.extend(row.values);
+            if let Some(filter) = &action.filter
+                && !expression::evaluate_filter(filter, &combined)?
+            {
+                continue;
+            }
+            let mut updated = existing;
+            for assignment in &action.assignments {
+                updated.values[assignment.column.ordinal] = evaluate(&assignment.value, &combined)?;
+            }
+            validate_constructed_row(schema.as_ref(), &updated)?;
+            writes.push((key, updated));
         }
+        let prepared = writes;
 
         let affected_rows = prepared.len();
 
-        if self.is_local_compatibility_route(schema.id, tablet_id) {
+        if prepared.is_empty() {
+        } else if self.is_local_compatibility_route(schema.id, tablet_id) {
             let tablet = self.local_tablet_for_route(schema.id, tablet_id)?;
             record_write_set_buffer(
                 Instant::now(),
@@ -429,12 +509,13 @@ impl LocalExecutor {
             schema.as_ref(),
             filter.as_ref(),
             request_context,
+            None,
             &mut |matched: KeyedRow| {
                 ensure_result_row_limit(rows.len() + 1)?;
                 let row = project_row(&matched.row, &projection)?;
                 charge_row(memory.as_ref(), &matched.key, &row)?;
                 rows.push(row);
-                Ok(())
+                Ok(true)
             },
         )?;
 
@@ -454,12 +535,12 @@ impl LocalExecutor {
         &self,
         plan: UpdatePlan,
         transaction: &mut Transaction,
-        request_context: Option<&mut TabletRequestContext>,
+        mut request_context: Option<&mut TabletRequestContext>,
     ) -> Result<ExecutionResult> {
         let UpdatePlan {
             table,
-            assignments,
-            filter,
+            mut assignments,
+            mut filter,
         } = plan;
 
         let schema = self.resolve_table(&table)?;
@@ -468,6 +549,18 @@ impl LocalExecutor {
             return Err(Error::InvalidArgument(
                 "UPDATE plan contains no assignments".to_string(),
             ));
+        }
+
+        let mut env = query::QueryEnv {
+            transaction,
+            context: request_context.as_deref_mut(),
+        };
+        for expression in assignments
+            .iter_mut()
+            .map(|a| &mut a.value)
+            .chain([&mut filter])
+        {
+            self.resolve_subqueries(expression, None, &mut env)?;
         }
 
         validate_filter(schema.as_ref(), &filter)?;
@@ -536,11 +629,17 @@ impl LocalExecutor {
         &self,
         plan: DeletePlan,
         transaction: &mut Transaction,
-        request_context: Option<&mut TabletRequestContext>,
+        mut request_context: Option<&mut TabletRequestContext>,
     ) -> Result<ExecutionResult> {
-        let DeletePlan { table, filter } = plan;
+        let DeletePlan { table, mut filter } = plan;
 
         let schema = self.resolve_table(&table)?;
+
+        let mut env = query::QueryEnv {
+            transaction,
+            context: request_context.as_deref_mut(),
+        };
+        self.resolve_subqueries(&mut filter, None, &mut env)?;
 
         validate_filter(schema.as_ref(), &filter)?;
 

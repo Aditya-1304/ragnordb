@@ -116,23 +116,12 @@ pub(super) fn validate_filter(schema: &TableSchema, filter: &BoundExpr) -> Resul
 }
 
 fn validate_expression_columns(schema: &TableSchema, expression: &BoundExpr) -> Result<()> {
-    match &expression.kind {
-        BoundExprKind::Column(column) => {
-            validate_bound_column(schema, column)?;
-        }
-
-        BoundExprKind::Literal(_) => {}
-
-        BoundExprKind::Unary { expression, .. } | BoundExprKind::IsNull { expression, .. } => {
-            validate_expression_columns(schema, expression)?;
-        }
-
-        BoundExprKind::Binary { left, right, .. } => {
-            validate_expression_columns(schema, left)?;
-            validate_expression_columns(schema, right)?;
-        }
+    if let BoundExprKind::Column(column) = &expression.kind {
+        validate_bound_column(schema, column)?;
     }
-
+    for child in expression.children() {
+        validate_expression_columns(schema, child)?;
+    }
     Ok(())
 }
 
