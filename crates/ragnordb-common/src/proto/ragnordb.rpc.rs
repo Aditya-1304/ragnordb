@@ -151,6 +151,8 @@ pub struct TabletScanRequest {
     /// not return MVCC rows or enforce a snapshot timestamp.
     #[prost(bool, tag = "12")]
     pub intent_only: bool,
+    #[prost(bool, tag = "13")]
+    pub reverse: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TabletScanRow {

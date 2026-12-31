@@ -124,6 +124,7 @@ message TabletScanRequest {
         // Cleaner-only mode streams every intent in a bounded page. It does
         // not return MVCC rows or enforce a snapshot timestamp.
         bool intent_only = 12;
+        bool reverse = 13;
 }
 
 message TabletScanRow {

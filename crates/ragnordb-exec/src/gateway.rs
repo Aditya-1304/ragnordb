@@ -196,6 +196,7 @@ pub trait TabletGateway: Send + Sync {
         _max_rows: u32,
         _max_bytes: u32,
         _timeout: Duration,
+        _reverse: bool,
     ) -> Result<TabletScanBatch> {
         Err(Error::NotImplemented(
             "distributed tablet scan execution is unavailable",

@@ -312,6 +312,7 @@ pub trait MvccReadGeneration {
         end: Option<&[u8]>,
         resume_after: Option<&[u8]>,
         max_keys: usize,
+        reverse: bool,
     ) -> Result<MvccKeyPage>;
 
     /// Traverse lock records in canonical row-key order under row and byte caps.
@@ -377,7 +378,27 @@ pub trait MvccReadGeneration {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<MvccScanPage> {
-        scan_page_from(self, start, end, resume_after, read_ts, max_rows, max_bytes)
+        scan_page_from(
+            self,
+            start,
+            end,
+            resume_after,
+            read_ts,
+            max_rows,
+            max_bytes,
+            false,
+        )
+    }
+
+    fn scan_page_reverse(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        read_ts: Timestamp,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<MvccScanPage> {
+        scan_page_before(self, start, end, read_ts, max_rows, max_bytes)
     }
 
     /// Collect all visible rows by repeatedly using the bounded scan contract.
@@ -704,6 +725,15 @@ pub trait MvccStorage {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
         resume_after: Option<&[u8]>,
+        read_ts: Timestamp,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<MvccScanPage>;
+
+    fn scan_page_reverse(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
         read_ts: Timestamp,
         max_rows: usize,
         max_bytes: usize,

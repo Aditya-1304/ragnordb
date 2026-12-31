@@ -261,6 +261,7 @@ impl MvccReadGeneration for InMemoryMvccBackend {
         end: Option<&[u8]>,
         resume_after: Option<&[u8]>,
         max_keys: usize,
+        reverse: bool,
     ) -> Result<MvccKeyPage> {
         if max_keys == 0 {
             return Err(Error::InvalidArgument(
@@ -284,7 +285,7 @@ impl MvccReadGeneration for InMemoryMvccBackend {
         let mut keys = Vec::with_capacity(page_capacity);
         match family {
             MvccKeyFamily::Writes => {
-                for key in self.writes.range((lower, upper)).map(|(key, _)| key) {
+                for (key, _) in directed(self.writes.range((lower, upper)), reverse) {
                     validate_encoded_key_argument(key, "MVCC write cursor key")?;
                     keys.push(key.clone());
                     if keys.len() > max_keys {
@@ -293,7 +294,7 @@ impl MvccReadGeneration for InMemoryMvccBackend {
                 }
             }
             MvccKeyFamily::Locks => {
-                for key in self.locks.range((lower, upper)).map(|(key, _)| key) {
+                for (key, _) in directed(self.locks.range((lower, upper)), reverse) {
                     validate_encoded_key_argument(key, "MVCC lock cursor key")?;
                     keys.push(key.clone());
                     if keys.len() > max_keys {

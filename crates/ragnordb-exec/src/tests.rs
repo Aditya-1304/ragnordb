@@ -326,6 +326,7 @@ impl TabletGateway for RecordingScanGateway {
         _max_rows: u32,
         _max_bytes: u32,
         _timeout: Duration,
+        _reverse: bool,
     ) -> Result<TabletScanBatch> {
         self.read_timestamps.lock().unwrap().push(read_timestamp);
         self.scan_tablets.lock().unwrap().push(route.tablet_id);

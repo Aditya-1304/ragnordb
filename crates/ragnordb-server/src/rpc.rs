@@ -746,6 +746,7 @@ impl TabletRpcClient {
         max_rows: u32,
         max_bytes: u32,
         timeout: Duration,
+        reverse: bool,
     ) -> Result<TabletScanBatch> {
         route
             .validate()
@@ -763,6 +764,7 @@ impl TabletRpcClient {
             rpc_attempt_id: None,
             deadline_remaining_ms: None,
             intent_only: false,
+            reverse,
         };
         self.scan_request(route, request, timeout)
     }
@@ -797,6 +799,7 @@ impl TabletRpcClient {
             rpc_attempt_id: None,
             deadline_remaining_ms: None,
             intent_only: true,
+            reverse: false,
         };
         self.scan_request(route, request, timeout)
     }
@@ -952,6 +955,7 @@ impl TabletGateway for TabletRpcClient {
         max_rows: u32,
         max_bytes: u32,
         timeout: Duration,
+        reverse: bool,
     ) -> Result<TabletScanBatch> {
         TabletRpcClient::scan_page(
             self,
@@ -963,6 +967,7 @@ impl TabletGateway for TabletRpcClient {
             max_rows,
             max_bytes,
             timeout,
+            reverse,
         )
     }
 

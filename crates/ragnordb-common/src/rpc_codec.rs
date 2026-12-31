@@ -547,6 +547,7 @@ pub struct TabletScanRequest {
     /// Return all intents for cleaner enumeration instead of an MVCC read
     /// page. This mode is bounded and never resolves locks locally.
     pub intent_only: bool,
+    pub reverse: bool,
 }
 
 impl TabletScanRequest {
@@ -572,6 +573,9 @@ impl TabletScanRequest {
             && start_key >= end_key
         {
             return Err("tablet scan logical bounds must be ordered");
+        }
+        if self.reverse && (self.intent_only || self.resume_after.is_some()) {
+            return Err("reverse tablet scan must continue by lowering end_key");
         }
         if let Some(resume_after) = &self.resume_after {
             if self
@@ -618,6 +622,7 @@ impl TabletScanRequest {
             rpc_attempt_id: self.rpc_attempt_id,
             deadline_remaining_ms: self.deadline_remaining_ms,
             intent_only: self.intent_only,
+            reverse: self.reverse,
         }
     }
 
@@ -637,6 +642,7 @@ impl TabletScanRequest {
             rpc_attempt_id: proto.rpc_attempt_id,
             deadline_remaining_ms: proto.deadline_remaining_ms,
             intent_only: proto.intent_only,
+            reverse: proto.reverse,
         };
         request.validate()?;
         Ok(request)
@@ -755,9 +761,6 @@ impl TabletScanBatch {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.rows.windows(2).any(|rows| rows[0].key >= rows[1].key) {
-            return Err("tablet scan rows must be strictly ordered by key");
-        }
         if self
             .intents
             .windows(2)
@@ -788,9 +791,6 @@ impl TabletScanBatch {
             };
         }
         match (&self.rows.last(), &self.next_resume_after) {
-            (Some(last_row), Some(next_resume_after)) if last_row.key > *next_resume_after => {
-                Err("tablet scan resume cursor must not precede the last row key")
-            }
             (Some(_), None) if !self.exhausted => {
                 Err("non-exhausted tablet scan batch must publish a resume cursor")
             }
@@ -804,6 +804,25 @@ impl TabletScanBatch {
     pub fn validate_for(&self, request: &TabletScanRequest) -> Result<(), &'static str> {
         request.validate()?;
         self.validate()?;
+        let ordered = |left: &[u8], right: &[u8]| {
+            if request.reverse {
+                left > right
+            } else {
+                left < right
+            }
+        };
+        if !self
+            .rows
+            .windows(2)
+            .all(|rows| ordered(&rows[0].key, &rows[1].key))
+        {
+            return Err("tablet scan rows must be strictly ordered by key");
+        }
+        if let (Some(last_row), Some(cursor)) = (self.rows.last(), &self.next_resume_after)
+            && ordered(cursor, &last_row.key)
+        {
+            return Err("tablet scan resume cursor must not precede the last row key");
+        }
         if self.rows.len().max(self.intents.len()) > request.max_rows as usize {
             return Err("tablet scan batch exceeds max_rows");
         }
@@ -2411,6 +2430,7 @@ mod tests {
             rpc_attempt_id: Some(41),
             deadline_remaining_ms: Some(456),
             intent_only: false,
+            reverse: false,
         };
         let batch = TabletScanBatch {
             rows: vec![
@@ -2455,6 +2475,7 @@ mod tests {
             rpc_attempt_id: Some(41),
             deadline_remaining_ms: Some(456),
             intent_only: false,
+            reverse: false,
         };
         let batch = TabletScanBatch {
             rows: Vec::new(),
@@ -2507,6 +2528,7 @@ mod tests {
             rpc_attempt_id: Some(1),
             deadline_remaining_ms: None,
             intent_only: false,
+            reverse: false,
         };
 
         assert_eq!(

@@ -129,9 +129,10 @@ impl<B: MvccBackend> MvccReadGeneration for DeltaOverlayBackend<'_, B> {
         end: Option<&[u8]>,
         resume_after: Option<&[u8]>,
         max_keys: usize,
+        reverse: bool,
     ) -> Result<MvccKeyPage> {
         self.base
-            .key_page(family, start, end, resume_after, max_keys)
+            .key_page(family, start, end, resume_after, max_keys, reverse)
     }
 
     fn lock_page(

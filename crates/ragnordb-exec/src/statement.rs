@@ -133,7 +133,7 @@ impl LocalExecutor {
             schema.as_ref(),
             filter.as_ref(),
             Some(request_context),
-            None,
+            ScanHint::default(),
             &mut |matched| {
                 emit(sink, project_row(&matched.row, &projection)?)?;
                 Ok(true)
@@ -563,7 +563,7 @@ impl LocalExecutor {
             schema.as_ref(),
             filter.as_ref(),
             request_context,
-            None,
+            ScanHint::default(),
             &mut |matched: KeyedRow| {
                 ensure_result_row_limit(rows.len() + 1)?;
                 let row = project_row(&matched.row, &projection)?;

@@ -544,6 +544,43 @@ impl Table {
         }
         Ok(keys)
     }
+
+    pub(crate) fn last_write_keys(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<BTreeMap<Vec<u8>, WriteVersions>> {
+        let [format, namespace] = namespace_prefix(RecordNamespace::Write);
+        let bound = |key: Option<&[u8]>, namespace: u8| {
+            key.map_or(vec![format, namespace], |key| {
+                row_prefix(RecordNamespace::Write, key)
+            })
+        };
+        let (floor, ceiling) = (bound(start, namespace), bound(end, namespace + 1));
+        let mut keys = BTreeMap::new();
+        let mut previous = Vec::new();
+        let blocks = (self.index.seek(&ceiling) + 1).min(self.index.len);
+        for index in (0..blocks).rev() {
+            let block = self.block(index)?;
+            for position in (0..block.seek(&ceiling)).rev() {
+                let (key, _) = block.entry(position);
+                if key < floor.as_slice() {
+                    return Ok(keys);
+                }
+                let (prefix, _) = split_versioned(key)?;
+                if prefix == previous {
+                    continue;
+                }
+                if keys.len() >= limit {
+                    return Ok(keys);
+                }
+                previous = prefix.to_vec();
+                keys.insert(row_key_of(prefix)?, WriteVersions::new());
+            }
+        }
+        Ok(keys)
+    }
 }
 
 pub(super) fn decode_row_value(value: &[u8]) -> Result<Vec<u8>> {

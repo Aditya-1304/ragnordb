@@ -1011,40 +1011,49 @@ pub(super) fn evaluate_scan_request(
         return Ok(batch);
     }
 
-    tablet
-        .state_machine()
-        .tablet()
-        .scan_page(
+    let (max_rows, max_bytes) = (request.max_rows as usize, request.max_bytes as usize);
+    let tablet = tablet.state_machine().tablet();
+    let page = if request.reverse {
+        tablet.scan_page_reverse(
+            &transaction,
+            start.as_ref(),
+            end.as_ref(),
+            max_rows,
+            max_bytes,
+        )
+    } else {
+        tablet.scan_page(
             &transaction,
             start.as_ref(),
             end.as_ref(),
             resume_after.as_ref(),
-            request.max_rows as usize,
-            request.max_bytes as usize,
+            max_rows,
+            max_bytes,
         )
-        .and_then(|page| {
-            let rows = page
-                .rows
-                .into_iter()
-                .map(|(key, row)| {
-                    Ok(TabletScanRow {
-                        key: key.primary_key_bytes,
-                        row: encode_row(&row)?,
-                    })
+    };
+    page.and_then(|page| {
+        let rows = page
+            .rows
+            .into_iter()
+            .map(|(key, row)| {
+                Ok(TabletScanRow {
+                    key: key.primary_key_bytes,
+                    row: encode_row(&row)?,
                 })
-                .collect::<Result<Vec<_>>>()?;
-            let next_resume_after = page.resume_after.map(|key| key.primary_key_bytes);
-            let batch = TabletScanBatch {
-                rows,
-                intents: Vec::new(),
-                exhausted: next_resume_after.is_none(),
-                next_resume_after,
-            };
-            batch
-                .validate_for(&request)
-                .map_err(|error| Error::CorruptData(error.to_string()))?;
-            Ok(batch)
-        })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let next_resume_after = page.resume_after.map(|key| key.primary_key_bytes);
+        let batch = TabletScanBatch {
+            rows,
+            intents: Vec::new(),
+            exhausted: next_resume_after.is_none(),
+            next_resume_after,
+        };
+        batch
+            .validate_for(&request)
+            .map_err(|error| Error::CorruptData(error.to_string()))?;
+        Ok(batch)
+    })
 }
 
 /// Execute a point read after the Ready owner has drained all committed work

@@ -907,6 +907,7 @@ fn intent_only_scan_returns_a_bounded_continuable_page() {
         rpc_attempt_id: None,
         deadline_remaining_ms: None,
         intent_only: true,
+        reverse: false,
     };
     let applier = TabletCommandApplier::new(state_machine);
 
@@ -1047,6 +1048,7 @@ fn expired_latest_read_admission_is_rejected_before_queue_access() {
             rpc_attempt_id: Some(1),
             deadline_remaining_ms: None,
             intent_only: false,
+            reverse: false,
         },
         deadline,
     );

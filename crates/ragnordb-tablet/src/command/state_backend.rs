@@ -439,9 +439,10 @@ impl MvccReadGeneration for PinnedTabletStateGeneration {
         end: Option<&[u8]>,
         resume_after: Option<&[u8]>,
         max_keys: usize,
+        reverse: bool,
     ) -> ragnordb_common::Result<ragnordb_storage::mvcc::MvccKeyPage> {
         self.mvcc
-            .key_page(family, start, end, resume_after, max_keys)
+            .key_page(family, start, end, resume_after, max_keys, reverse)
     }
 
     fn lock_page(

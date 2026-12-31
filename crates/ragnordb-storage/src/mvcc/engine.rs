@@ -799,6 +799,18 @@ impl<B: MvccBackend> MvccStorage for MvccEngine<B> {
             .scan_page(start, end, resume_after, read_ts, max_rows, max_bytes)
     }
 
+    fn scan_page_reverse(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        read_ts: Timestamp,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<MvccScanPage> {
+        self.backend
+            .scan_page_reverse(start, end, read_ts, max_rows, max_bytes)
+    }
+
     fn validate_commit_batch(
         &self,
         txn_id: TxnId,

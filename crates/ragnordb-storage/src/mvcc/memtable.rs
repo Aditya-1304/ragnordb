@@ -388,6 +388,7 @@ impl MvccReadGeneration for MemtableMvccBackend {
         end: Option<&[u8]>,
         resume_after: Option<&[u8]>,
         max_keys: usize,
+        reverse: bool,
     ) -> Result<MvccKeyPage> {
         if max_keys == 0 {
             return Err(Error::InvalidArgument(
@@ -416,13 +417,19 @@ impl MvccReadGeneration for MemtableMvccBackend {
                 let stored = self
                     .tables
                     .iter()
-                    .map(|table| table.write_keys(&lower, &upper, page_capacity))
+                    .map(|table| {
+                        if reverse {
+                            table.last_write_keys(start, end, page_capacity)
+                        } else {
+                            table.write_keys(&lower, &upper, page_capacity)
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
-                let ranges = self
-                    .write_generations()
-                    .chain(&stored)
-                    .map(|writes| writes.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref())));
-                for (key, _) in merge_generations(ranges, false) {
+                let ranges = self.write_generations().chain(&stored).map(|writes| {
+                    let range = writes.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref()));
+                    directed(range, reverse)
+                });
+                for (key, _) in merge_generations(ranges, reverse) {
                     validate_encoded_key_argument(key, "MVCC write cursor key")?;
                     keys.push(key.clone());
                     if keys.len() > max_keys {
@@ -431,7 +438,7 @@ impl MvccReadGeneration for MemtableMvccBackend {
                 }
             }
             MvccKeyFamily::Locks => {
-                for (key, _) in self.visible_locks(&lower, &upper) {
+                for (key, _) in self.visible_locks(&lower, &upper, reverse) {
                     validate_encoded_key_argument(key, "MVCC lock cursor key")?;
                     keys.push(key.clone());
                     if keys.len() > max_keys {
@@ -474,7 +481,7 @@ impl MvccReadGeneration for MemtableMvccBackend {
         let lower = scan_lower_bound(start, resume_after);
         let mut locks = Vec::new();
         let mut encoded_bytes = 0usize;
-        for (key, lock) in self.visible_locks(&lower, &upper) {
+        for (key, lock) in self.visible_locks(&lower, &upper, false) {
             if locks.len() >= max_locks {
                 return Ok(IntentScanPage {
                     locks,
@@ -952,13 +959,17 @@ impl MemtableMvccBackend {
         &'a self,
         lower: &'a Bound<Vec<u8>>,
         upper: &'a Bound<Vec<u8>>,
+        reverse: bool,
     ) -> impl Iterator<Item = (&'a Vec<u8>, &'a LockRecord)> {
         let ranges = std::iter::once(&self.locks)
             .chain(self.immutable_memtables.iter().rev().map(|g| &g.locks))
             .chain(self.restored_base.as_ref().map(|base| &base.locks))
             .chain(self.tables.iter().rev().map(|table| &table.locks))
-            .map(|locks| locks.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref())));
-        merge_generations(ranges, false)
+            .map(move |locks| {
+                let range = locks.range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref()));
+                directed(range, reverse)
+            });
+        merge_generations(ranges, reverse)
             .filter_map(|(key, _)| self.visible_lock(key).map(|lock| (key, lock)))
     }
 
@@ -1354,6 +1365,19 @@ impl MemtableMvccBackend {
         }
         Ok(())
     }
+}
+
+pub(super) fn directed<I: DoubleEndedIterator>(
+    mut range: I,
+    reverse: bool,
+) -> impl Iterator<Item = I::Item> {
+    std::iter::from_fn(move || {
+        if reverse {
+            range.next_back()
+        } else {
+            range.next()
+        }
+    })
 }
 
 fn merge_generations<'a, K, V, I>(

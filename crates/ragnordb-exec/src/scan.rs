@@ -15,6 +15,12 @@ pub(super) struct PendingScanFragment {
     topology_refreshes: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ScanHint {
+    pub(super) expected: Option<usize>,
+    pub(super) reverse: bool,
+}
+
 const MAX_CONCURRENT_POINT_READS: usize = 128;
 const POINT_READ_BATCH_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -35,7 +41,7 @@ impl LocalExecutor {
             schema,
             filter,
             request_context,
-            None,
+            ScanHint::default(),
             &mut |matched: KeyedRow| {
                 ensure_result_row_limit(rows.len() + 1)?;
                 charge_row(memory.as_ref(), &matched.key, &matched.row)?;
@@ -52,10 +58,10 @@ impl LocalExecutor {
         schema: &TableSchema,
         filter: Option<&BoundExpr>,
         mut request_context: Option<&mut TabletRequestContext>,
-        expected_rows: Option<usize>,
+        hint: ScanHint,
         visit: &mut dyn FnMut(KeyedRow) -> Result<bool>,
     ) -> Result<()> {
-        let first_page = expected_rows.map_or(TABLET_SCAN_PAGE_ROWS, |rows| {
+        let first_page = hint.expected.map_or(TABLET_SCAN_PAGE_ROWS, |rows| {
             rows.clamp(16, TABLET_SCAN_PAGE_ROWS as usize) as u32
         });
         let mut emit = |key: RowKey, row: Row| -> Result<bool> {
@@ -80,7 +86,10 @@ impl LocalExecutor {
                 }
                 emit(key, row).map(drop)
             }
-            AccessPath::Points(keys) => {
+            AccessPath::Points(mut keys) => {
+                if hint.reverse {
+                    keys.reverse();
+                }
                 let references = keys.iter().collect::<Vec<_>>();
                 let tablet_id = self.route_row_key(&keys[0])?;
                 let fetched = self.fetch_points(
@@ -111,6 +120,7 @@ impl LocalExecutor {
                         &span,
                         request_context.as_deref(),
                         first_page,
+                        hint.reverse,
                         &mut emit,
                     )
                 } else {
@@ -120,6 +130,7 @@ impl LocalExecutor {
                         &span,
                         request_context,
                         first_page,
+                        hint.reverse,
                         &mut emit,
                     )
                 }
@@ -127,6 +138,7 @@ impl LocalExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn local_scan_each_row(
         &self,
         transaction: &Transaction,
@@ -134,6 +146,7 @@ impl LocalExecutor {
         span: &ScanSpan,
         request_context: Option<&TabletRequestContext>,
         mut page_rows: u32,
+        reverse: bool,
         emit: &mut dyn FnMut(RowKey, Row) -> Result<bool>,
     ) -> Result<()> {
         let check_active = || request_context.map_or(Ok(()), TabletRequestContext::check_active);
@@ -148,16 +161,16 @@ impl LocalExecutor {
             check_active()?;
             let tablet = self.local_tablet_for_route(table_id, tablet_id)?;
             let mut resume_after = None;
+            let mut end = end.clone();
             loop {
                 check_active()?;
-                let page = tablet.scan_page(
-                    transaction,
-                    start.as_ref(),
-                    end.as_ref(),
-                    resume_after.as_ref(),
-                    page_rows as usize,
-                    TABLET_SCAN_PAGE_BYTES as usize,
-                )?;
+                let (rows, bytes) = (page_rows as usize, TABLET_SCAN_PAGE_BYTES as usize);
+                let (from, to) = (start.as_ref(), end.as_ref());
+                let page = if reverse {
+                    tablet.scan_page_reverse(transaction, from, to, rows, bytes)?
+                } else {
+                    tablet.scan_page(transaction, from, to, resume_after.as_ref(), rows, bytes)?
+                };
                 page_rows = (page_rows * 4).min(TABLET_SCAN_PAGE_ROWS);
                 check_active()?;
                 for (key, row) in page.rows {
@@ -176,11 +189,15 @@ impl LocalExecutor {
                 if resume_after.is_none() {
                     break;
                 }
+                if reverse {
+                    end = resume_after.clone();
+                }
             }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn local_scan_batch(
         &self,
         transaction: &Transaction,
@@ -189,6 +206,7 @@ impl LocalExecutor {
         resume_after: Option<&[u8]>,
         max_rows: u32,
         max_bytes: u32,
+        reverse: bool,
     ) -> Result<TabletScanBatch> {
         let tablet_id = TabletId(table_id.0);
         let tablet = self.local_tablet_for_route(table_id, tablet_id)?;
@@ -204,14 +222,20 @@ impl LocalExecutor {
             table_id,
             primary_key_bytes: key.to_vec(),
         });
-        let page = tablet.scan_page(
-            transaction,
-            start.as_ref(),
-            end.as_ref(),
-            resume.as_ref(),
-            max_rows as usize,
-            max_bytes as usize,
-        )?;
+        let (max_rows, max_bytes) = (max_rows as usize, max_bytes as usize);
+        let (start, end) = (start.as_ref(), end.as_ref());
+        let page = if reverse {
+            tablet.scan_page_reverse(transaction, start, end, max_rows, max_bytes)?
+        } else {
+            tablet.scan_page(
+                transaction,
+                start,
+                end,
+                resume.as_ref(),
+                max_rows,
+                max_bytes,
+            )?
+        };
         let rows = page
             .rows
             .into_iter()
@@ -276,6 +300,7 @@ impl LocalExecutor {
                         pending.resume_after.as_deref(),
                         TABLET_SCAN_PAGE_ROWS,
                         TABLET_SCAN_PAGE_BYTES,
+                        false,
                     )
                 } else {
                     gateway.scan_page(
@@ -287,6 +312,7 @@ impl LocalExecutor {
                         TABLET_SCAN_PAGE_ROWS,
                         TABLET_SCAN_PAGE_BYTES,
                         context.remaining_timeout()?,
+                        false,
                     )
                 };
 
@@ -329,6 +355,7 @@ impl LocalExecutor {
                 max_rows: TABLET_SCAN_PAGE_ROWS,
                 max_bytes: TABLET_SCAN_PAGE_BYTES,
                 intent_only: false,
+                reverse: false,
                 rpc_attempt_id: None,
                 deadline_remaining_ms: None,
             };
@@ -438,6 +465,7 @@ impl LocalExecutor {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn distributed_scan_each_row(
         &self,
         transaction: &Transaction,
@@ -445,6 +473,7 @@ impl LocalExecutor {
         logical_span: &ScanSpan,
         request_context: Option<&mut TabletRequestContext>,
         mut page_rows: u32,
+        reverse: bool,
         emit: &mut dyn FnMut(RowKey, Row) -> Result<bool>,
     ) -> Result<()> {
         let gateway = self.tablet_gateway.clone().ok_or_else(|| {
@@ -457,7 +486,7 @@ impl LocalExecutor {
             Error::InvalidArgument("distributed scans require a tablet request context".to_string())
         })?;
         request_context.check_active()?;
-        let initial_routes = gateway.lookup_scan_routes(table_id, logical_span)?;
+        let mut initial_routes = gateway.lookup_scan_routes(table_id, logical_span)?;
         request_context.check_active()?;
         validate_scan_route_cover(logical_span, &initial_routes)?;
         if initial_routes.len() > 1
@@ -465,9 +494,12 @@ impl LocalExecutor {
                 .iter()
                 .all(|route| route.span == *logical_span)
         {
-            for (key, row) in
-                self.distributed_scan_rows(transaction, table_id, logical_span, request_context)?
-            {
+            let mut rows =
+                self.distributed_scan_rows(transaction, table_id, logical_span, request_context)?;
+            if reverse {
+                rows.reverse();
+            }
+            for (key, row) in rows {
                 request_context.check_active()?;
                 if !emit(key, row)? {
                     break;
@@ -482,6 +514,13 @@ impl LocalExecutor {
                 overlay.push((key, mutation));
             }
         }
+        if reverse {
+            initial_routes.reverse();
+            overlay.reverse();
+        }
+        let before = |left: &[u8], right: &[u8]| {
+            if reverse { left > right } else { left < right }
+        };
         let mut overlay = overlay.into_iter().peekable();
         let mut work = initial_routes
             .into_iter()
@@ -508,6 +547,7 @@ impl LocalExecutor {
                         pending.resume_after.as_deref(),
                         page_rows,
                         TABLET_SCAN_PAGE_BYTES,
+                        reverse,
                     )
                 } else {
                     gateway.scan_page(
@@ -519,6 +559,7 @@ impl LocalExecutor {
                         page_rows,
                         TABLET_SCAN_PAGE_BYTES,
                         request_context.remaining_timeout()?,
+                        reverse,
                     )
                 };
             let batch = match response {
@@ -533,14 +574,15 @@ impl LocalExecutor {
                     request_context.check_active()?;
                     validate_scan_route_cover(&pending.route.span, &refreshed)
                         .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
-                    for route in resume_scan_routes(
+                    let mut routes = resume_scan_routes(
                         refreshed,
                         pending.resume_after.as_deref(),
                         pending.topology_refreshes + 1,
-                    )
-                    .into_iter()
-                    .rev()
-                    {
+                    );
+                    if !reverse {
+                        routes.reverse();
+                    }
+                    for route in routes {
                         work.push_front(route);
                     }
                     continue;
@@ -559,6 +601,7 @@ impl LocalExecutor {
                 max_rows: page_rows,
                 max_bytes: TABLET_SCAN_PAGE_BYTES,
                 intent_only: false,
+                reverse,
                 rpc_attempt_id: None,
                 deadline_remaining_ms: None,
             };
@@ -602,7 +645,7 @@ impl LocalExecutor {
                 request_context.check_active()?;
                 if last_key
                     .as_deref()
-                    .is_some_and(|last_key| scan_row.key.as_slice() <= last_key)
+                    .is_some_and(|last_key| !before(last_key, &scan_row.key))
                 {
                     return Err(scan_failure(
                         pending.route.route.tablet_id,
@@ -614,7 +657,7 @@ impl LocalExecutor {
                 }
                 last_key = Some(scan_row.key.clone());
                 while let Some((key, mutation)) =
-                    overlay.next_if(|(key, _)| key.primary_key_bytes < scan_row.key)
+                    overlay.next_if(|(key, _)| before(&key.primary_key_bytes, &scan_row.key))
                 {
                     if !emit_pending(key, mutation, emit)? {
                         return Ok(());
@@ -639,7 +682,14 @@ impl LocalExecutor {
             if batch.exhausted {
                 progress.mark_completed(pending.route.span)?;
             } else {
-                pending.resume_after = batch.next_resume_after;
+                if reverse {
+                    let start_key = batch.next_resume_after;
+                    let end_key =
+                        std::mem::replace(&mut pending.route.span.end_key, start_key.clone());
+                    progress.mark_completed(ScanSpan { start_key, end_key })?;
+                } else {
+                    pending.resume_after = batch.next_resume_after;
+                }
                 work.push_front(pending);
             }
         }

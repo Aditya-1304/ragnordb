@@ -75,17 +75,25 @@ impl MvccFamilyKeyCursor {
         generation: &R,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
+        reverse: bool,
     ) -> Result<()> {
         if self.exhausted || !self.buffered.is_empty() {
             return Ok(());
         }
 
+        let cursor = self.resume_after.as_deref();
+        let (end, resume_after) = if reverse {
+            (cursor.or(end), None)
+        } else {
+            (end, cursor)
+        };
         let page = generation.key_page(
             self.family,
             start,
             end,
-            self.resume_after.as_deref(),
+            resume_after,
             MVCC_ROW_CURSOR_PAGE_SIZE,
+            reverse,
         )?;
 
         if page.keys.is_empty() {
@@ -115,9 +123,10 @@ fn next_candidate_key<R: MvccReadGeneration + ?Sized>(
     locks: &mut MvccFamilyKeyCursor,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
+    reverse: bool,
 ) -> Result<Option<Vec<u8>>> {
-    writes.fill(generation, start, end)?;
-    locks.fill(generation, start, end)?;
+    writes.fill(generation, start, end, reverse)?;
+    locks.fill(generation, start, end, reverse)?;
 
     let write_key = writes.buffered.front().cloned();
     let lock_key = locks.buffered.front().cloned();
@@ -132,7 +141,11 @@ fn next_candidate_key<R: MvccReadGeneration + ?Sized>(
             locks.buffered.pop_front();
             Ok(Some(key))
         }
-        (Some(write_key), Some(lock_key)) => match write_key.cmp(&lock_key) {
+        (Some(write_key), Some(lock_key)) => match if reverse {
+            lock_key.cmp(&write_key)
+        } else {
+            write_key.cmp(&lock_key)
+        } {
             std::cmp::Ordering::Less => {
                 writes.buffered.pop_front();
                 Ok(Some(write_key))
@@ -364,6 +377,24 @@ pub(super) fn scan_conflicting_intents<R: MvccReadGeneration + ?Sized>(
 const SCAN_KEYS_EXAMINED_PER_ROW: usize = 16;
 const MIN_SCAN_KEYS_EXAMINED: usize = 1024;
 
+pub(super) fn scan_page_before<R: MvccReadGeneration + ?Sized>(
+    generation: &R,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    read_ts: Timestamp,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<MvccScanPage> {
+    let mut page = scan_page_from(
+        generation, start, end, None, read_ts, max_rows, max_bytes, true,
+    )?;
+    if page.resume_after.as_deref() == start {
+        page.resume_after = None;
+    }
+    Ok(page)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn scan_page_from<R: MvccReadGeneration + ?Sized>(
     generation: &R,
     start: Option<&[u8]>,
@@ -372,6 +403,7 @@ pub(super) fn scan_page_from<R: MvccReadGeneration + ?Sized>(
     read_ts: Timestamp,
     max_rows: usize,
     max_bytes: usize,
+    reverse: bool,
 ) -> Result<MvccScanPage> {
     validate_scan_page_limits(max_rows, max_bytes)?;
     encoded_scan_bounds(start, end)?;
@@ -404,7 +436,9 @@ pub(super) fn scan_page_from<R: MvccReadGeneration + ?Sized>(
                 resume_after: last_key,
             });
         }
-        let Some(key) = next_candidate_key(generation, &mut writes, &mut locks, start, end)? else {
+        let Some(key) =
+            next_candidate_key(generation, &mut writes, &mut locks, start, end, reverse)?
+        else {
             return Ok(MvccScanPage {
                 rows,
                 resume_after: None,

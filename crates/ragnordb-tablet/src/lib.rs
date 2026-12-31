@@ -745,6 +745,60 @@ impl<S: MvccStorage> Tablet<S> {
         }
     }
 
+    pub fn scan_page_reverse(
+        &self,
+        transaction: &Transaction,
+        start: Option<&RowKey>,
+        end: Option<&RowKey>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<TabletScanPage> {
+        for key in start.into_iter().chain(end) {
+            self.validate_row_key(key)?;
+        }
+        let start = start.map(encode_row_key).transpose()?;
+        let end = end.map(encode_row_key).transpose()?;
+        let page = self.storage.scan_page_reverse(
+            start.as_deref(),
+            end.as_deref(),
+            transaction.start_ts(),
+            max_rows,
+            max_bytes,
+        )?;
+        let mut resume_after = page.resume_after;
+        let mut visible = page.rows.into_iter().collect::<BTreeMap<_, _>>();
+        let lower = resume_after.as_ref().or(start.as_ref());
+        let pending = (
+            lower.map_or(Unbounded, Included),
+            end.as_ref().map_or(Unbounded, Excluded),
+        );
+        for (key, mutation) in transaction.write_set().range::<Vec<u8>, _>(pending) {
+            match mutation {
+                Mutation::Put(row) => visible.insert(key.clone(), row.clone()),
+                Mutation::Delete => visible.remove(key),
+            };
+        }
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        for (key, row) in visible.into_iter().rev() {
+            bytes += key.len() + row.len();
+            if !rows.is_empty() && (rows.len() >= max_rows || bytes > max_bytes) {
+                resume_after = rows
+                    .last()
+                    .map(|(key, _)| encode_row_key(key))
+                    .transpose()?;
+                break;
+            }
+            let row_key = decode_row_key(&key)?;
+            self.validate_row_key(&row_key)?;
+            rows.push((row_key, decode_row(&row)?));
+        }
+        Ok(TabletScanPage {
+            rows,
+            resume_after: resume_after.as_deref().map(decode_row_key).transpose()?,
+        })
+    }
+
     /// validate a non empty transaction write set against tablet ownership and
     /// mvcc conflict state without consuming or applying the transaction
     ///

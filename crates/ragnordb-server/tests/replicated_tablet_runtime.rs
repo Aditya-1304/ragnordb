@@ -255,6 +255,7 @@ impl TabletGateway for RuntimeFaultGateway {
         max_rows: u32,
         max_bytes: u32,
         timeout: Duration,
+        reverse: bool,
     ) -> Result<TabletScanBatch> {
         TabletGateway::scan_page(
             &self.inner,
@@ -266,6 +267,7 @@ impl TabletGateway for RuntimeFaultGateway {
             max_rows,
             max_bytes,
             timeout,
+            reverse,
         )
     }
 

@@ -700,8 +700,10 @@ impl LocalExecutor {
         for expression in body.expressions_mut() {
             self.resolve_subqueries(expression, None, env)?;
         }
-        if self.scan_is_ordered(&body, sorter.order)? {
+        let mut hint = ScanHint::default();
+        if let Some(reverse) = self.scan_order(&body, sorter.order)? {
             sorter.order = &[];
+            hint.reverse = reverse;
         }
         let SelectBody {
             relations,
@@ -714,7 +716,7 @@ impl LocalExecutor {
             distinct,
         } = body;
         let direct = grouping.is_none() && windows.is_empty();
-        let expected = sorter
+        hint.expected = sorter
             .needed
             .filter(|_| sorter.order.is_empty() && direct && !distinct);
 
@@ -726,7 +728,13 @@ impl LocalExecutor {
             row_expressions.extend(&mut projection);
         }
         let source = if row_expressions.iter().any(|e| e.has_subquery()) {
-            let rows = self.collect_relations(&relations, width, None, env)?.0;
+            let collect = ScanHint {
+                expected: None,
+                ..hint
+            };
+            let rows = self
+                .collect_relations(&relations, width, None, collect, env)?
+                .0;
             for expression in row_expressions {
                 self.batch_subqueries(expression, rows.iter(), env)?;
             }
@@ -769,7 +777,7 @@ impl LocalExecutor {
                 }
             }
             None => {
-                self.run_relations(&relations, width, expected, env, &mut |row| {
+                self.run_relations(&relations, width, hint, env, &mut |row| {
                     accept(row, &mut |e, row| evaluate(e, row))
                 })?;
             }
@@ -946,15 +954,15 @@ impl LocalExecutor {
         Ok(false)
     }
 
-    fn scan_is_ordered(&self, body: &SelectBody, order: &[SortKey]) -> Result<bool> {
+    fn scan_order(&self, body: &SelectBody, order: &[SortKey]) -> Result<Option<bool>> {
         let ([relation], None) = (body.relations.as_slice(), &body.grouping) else {
-            return Ok(false);
+            return Ok(None);
         };
         let RelationSource::Table(table) = &relation.source else {
-            return Ok(false);
+            return Ok(None);
         };
-        if order.is_empty() || order.iter().any(|key| key.descending) {
-            return Ok(false);
+        if order.is_empty() {
+            return Ok(None);
         }
         let schema = self.resolve_table(table)?;
         let mut fixed = BTreeMap::new();
@@ -963,21 +971,24 @@ impl LocalExecutor {
             collect_primary_key_equalities(filter, &ids, &mut fixed);
         }
         let mut remaining = schema.primary_key_column_ids.iter().peekable();
+        let mut reverse = None;
         for key in order {
             let BoundExprKind::Column(column) = &body.projection[key.ordinal].kind else {
-                return Ok(false);
+                return Ok(None);
             };
             if fixed.contains_key(&column.column_id) {
                 continue;
             }
             while remaining.next_if(|id| fixed.contains_key(id)).is_some() {}
             match remaining.next() {
-                Some(id) if *id == column.column_id => {}
-                Some(_) => return Ok(false),
+                Some(id)
+                    if *id == column.column_id
+                        && *reverse.get_or_insert(key.descending) == key.descending => {}
+                Some(_) => return Ok(None),
                 None => break,
             }
         }
-        Ok(true)
+        Ok(Some(reverse.unwrap_or(false)))
     }
 
     fn collect_relations(
@@ -985,10 +996,11 @@ impl LocalExecutor {
         relations: &[BoundRelation],
         width: usize,
         cap: Option<usize>,
+        hint: ScanHint,
         env: &mut QueryEnv,
     ) -> Result<(Vec<Row>, bool)> {
         let mut buffer = Buffer::new(env.memory());
-        let complete = self.run_relations(relations, width, None, env, &mut |row| {
+        let complete = self.run_relations(relations, width, hint, env, &mut |row| {
             if cap.is_some_and(|cap| buffer.rows.len() >= cap) {
                 return Ok(false);
             }
@@ -1002,7 +1014,7 @@ impl LocalExecutor {
         &self,
         relations: &[BoundRelation],
         width: usize,
-        expected: Option<usize>,
+        hint: ScanHint,
         env: &mut QueryEnv,
         emit: &mut Emit,
     ) -> Result<bool> {
@@ -1010,20 +1022,17 @@ impl LocalExecutor {
             return emit(Row { values: Vec::new() });
         };
         if left.is_empty() {
-            return self.run_relation(
-                relation,
-                relation.filter.as_ref(),
-                expected,
-                env,
-                &mut |row| emit(place(relation, row, width)),
-            );
+            return self.run_relation(relation, relation.filter.as_ref(), hint, env, &mut |row| {
+                emit(place(relation, row, width))
+            });
         }
 
         let mut left_rows = None;
         let mut fetched = None;
         if let Some(single_key) = self.lookup_shape(relation)? {
             let cap = (left.len() == 1).then_some(MAX_LOOKUP_ROWS);
-            let (rows, complete) = self.collect_relations(left, width, cap, env)?;
+            let (rows, complete) =
+                self.collect_relations(left, width, cap, ScanHint::default(), env)?;
             if complete {
                 let mut keys = HashSet::new();
                 for row in &rows {
@@ -1044,10 +1053,16 @@ impl LocalExecutor {
             Some(rows) => rows,
             None => {
                 let mut buffer = Buffer::new(env.memory());
-                self.run_relation(relation, relation.filter.as_ref(), None, env, &mut |row| {
-                    buffer.push(row)?;
-                    Ok(true)
-                })?;
+                self.run_relation(
+                    relation,
+                    relation.filter.as_ref(),
+                    ScanHint::default(),
+                    env,
+                    &mut |row| {
+                        buffer.push(row)?;
+                        Ok(true)
+                    },
+                )?;
                 buffer.rows
             }
         };
@@ -1063,7 +1078,7 @@ impl LocalExecutor {
                 }
                 finished
             }
-            None => self.run_relations(left, width, None, env, &mut |row| {
+            None => self.run_relations(left, width, ScanHint::default(), env, &mut |row| {
                 built.probe(relation, row, emit)
             })?,
         };
@@ -1144,10 +1159,16 @@ impl LocalExecutor {
         };
         for conjuncts in filters {
             let filter = BoundExpr::all(relation.filter.iter().cloned().chain(conjuncts));
-            self.run_relation(relation, filter.as_ref(), None, env, &mut |row| {
-                buffer.push(row)?;
-                Ok(true)
-            })?;
+            self.run_relation(
+                relation,
+                filter.as_ref(),
+                ScanHint::default(),
+                env,
+                &mut |row| {
+                    buffer.push(row)?;
+                    Ok(true)
+                },
+            )?;
         }
         Ok(buffer.rows)
     }
@@ -1156,7 +1177,7 @@ impl LocalExecutor {
         &self,
         relation: &BoundRelation,
         filter: Option<&BoundExpr>,
-        expected: Option<usize>,
+        hint: ScanHint,
         env: &mut QueryEnv,
         emit: &mut Emit,
     ) -> Result<bool> {
@@ -1169,7 +1190,7 @@ impl LocalExecutor {
                     schema.as_ref(),
                     filter,
                     env.context.as_deref_mut(),
-                    expected,
+                    hint,
                     &mut |matched| {
                         finished = emit(matched.row)?;
                         Ok(finished)
