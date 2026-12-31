@@ -14,6 +14,8 @@ pub struct IntentCleanerPolicy {
     pub max_tablets_per_pass: usize,
     pub max_bytes_per_page: u32,
     pub timeout: Duration,
+    pub heartbeat_silence: Duration,
+    pub observation_retention: Duration,
 }
 
 impl IntentCleanerPolicy {
@@ -27,9 +29,11 @@ impl IntentCleanerPolicy {
             || self.max_bytes_per_page == 0
             || self.max_bytes_per_page > MAX_CLEANER_BYTES_PER_PAGE
             || self.timeout.is_zero()
+            || self.heartbeat_silence.is_zero()
+            || self.observation_retention.is_zero()
         {
             return Err(Error::InvalidArgument(
-                "intent cleaner page, tablet, byte, and timeout limits must be bounded and non-zero"
+                "intent cleaner page, tablet, byte, and time limits must be bounded and non-zero"
                     .to_string(),
             ));
         }
@@ -41,6 +45,35 @@ impl IntentCleanerPolicy {
 pub struct IntentCleanerProgress {
     next_route_after: Option<(TableId, ragnordb_common::ids::TabletId)>,
     pub(super) resume_after: BTreeMap<ragnordb_common::ids::TabletId, (u64, Vec<u8>)>,
+    pending: BTreeMap<TxnId, PendingObservation>,
+}
+
+#[derive(Debug)]
+struct PendingObservation {
+    lease_deadline_ms: u64,
+    unchanged_since: Instant,
+    last_seen: Instant,
+}
+
+impl IntentCleanerProgress {
+    pub(super) fn observe_silence(
+        &mut self,
+        txn_id: TxnId,
+        lease_deadline_ms: u64,
+        now: Instant,
+    ) -> Duration {
+        let seen = self.pending.entry(txn_id).or_insert(PendingObservation {
+            lease_deadline_ms,
+            unchanged_since: now,
+            last_seen: now,
+        });
+        if seen.lease_deadline_ms != lease_deadline_ms {
+            seen.lease_deadline_ms = lease_deadline_ms;
+            seen.unchanged_since = now;
+        }
+        seen.last_seen = now;
+        now.saturating_duration_since(seen.unchanged_since)
+    }
 }
 
 /// Perform one bounded round-robin sweep over current metadata routes.
@@ -53,6 +86,9 @@ pub fn clean_intents_once(
     shutdown: &CancellationToken,
 ) -> Result<IntentCleanupReport> {
     let policy = policy.validate()?;
+    progress
+        .pending
+        .retain(|_, seen| seen.last_seen.elapsed() < policy.observation_retention);
     let (_, mut routes, mut route_page_has_more) = gateway.tablet_route_page_with_generation(
         progress.next_route_after,
         policy.max_tablets_per_pass,
@@ -121,7 +157,8 @@ pub fn clean_intents_once(
                     gateway,
                     *table_id,
                     intent,
-                    policy.timeout,
+                    policy,
+                    progress,
                     &mut report,
                     &mut expired_transactions,
                 ) {
@@ -167,10 +204,12 @@ fn clean_one_intent(
     gateway: &TabletRpcClient,
     table_id: TableId,
     intent: &ragnordb_common::rpc_codec::TabletScanIntent,
-    timeout: Duration,
+    policy: IntentCleanerPolicy,
+    progress: &mut IntentCleanerProgress,
     report: &mut IntentCleanupReport,
     expired_transactions: &mut BTreeSet<TxnId>,
 ) -> Result<()> {
+    let timeout = policy.timeout;
     let primary = ragnordb_storage::key::decode_row_key(&intent.lock.primary_key)
         .map_err(|error| Error::CorruptData(error.to_string()))?;
     let status_route = gateway.lookup_tablet_route(primary.table_id, &primary.primary_key_bytes)?;
@@ -201,19 +240,36 @@ fn clean_one_intent(
                 return Ok(());
             };
             let now_ms = unix_time_millis();
-            if now_ms < deadline_ms {
+            let expired = now_ms >= deadline_ms;
+            let silence = progress.observe_silence(intent.lock.txn_id, deadline_ms, Instant::now());
+            if !expired && silence < policy.heartbeat_silence {
                 report.pending_intents = report.pending_intents.saturating_add(1);
                 return Ok(());
             }
-            let mut aborted = status.clone();
-            aborted.status = TxnStatus::Aborted;
-            aborted.commit_timestamp = None;
-            let command = ExpirePendingTransactionStatus {
-                expected_status: status.clone(),
-                now_ms,
+            let aborted = TxnStatusRecord {
+                status: TxnStatus::Aborted,
+                commit_timestamp: None,
+                ..status.clone()
             };
-            let identity =
-                maintenance_identity(intent.lock.txn_id, deadline_ms, CommandKind::Catalog);
+            let (kind, command) = if expired {
+                (
+                    CommandKind::Catalog,
+                    TabletCommand::ExpirePendingTransactionStatus(ExpirePendingTransactionStatus {
+                        expected_status: status.clone(),
+                        now_ms,
+                    }),
+                )
+            } else {
+                (
+                    CommandKind::Rollback,
+                    TabletCommand::PublishAbortedTransactionStatus(
+                        PublishAbortedTransactionStatus {
+                            status_record: aborted.clone(),
+                        },
+                    ),
+                )
+            };
+            let identity = maintenance_identity(intent.lock.txn_id, deadline_ms, kind);
             let request_id = request_id_for_logical_command(identity, status_route.raft_group_id)
                 .map_err(|error| Error::InvalidArgument(error.to_string()))?;
             match gateway.submit_command_with_identity_and_ack(
@@ -221,7 +277,7 @@ fn clean_one_intent(
                 request_id,
                 Some(identity),
                 None,
-                TabletCommand::ExpirePendingTransactionStatus(command),
+                command,
                 timeout,
             ) {
                 Ok(outcome)
@@ -229,6 +285,7 @@ fn clean_one_intent(
                         == ragnordb_tablet::command::TabletCommandApplyResult::PublishAbortedTransactionStatus =>
                 {
                     status = aborted;
+                    progress.pending.remove(&intent.lock.txn_id);
                     if expired_transactions.insert(intent.lock.txn_id) {
                         report.expired_transactions = report.expired_transactions.saturating_add(1);
                     }

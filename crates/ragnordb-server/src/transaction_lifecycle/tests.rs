@@ -31,6 +31,8 @@ fn valid_transaction_runtime_config() -> TransactionRuntimeConfig {
             max_tablets_per_pass: 1,
             max_bytes_per_page: 1_024,
             timeout: Duration::from_millis(2_000),
+            heartbeat_silence: Duration::from_millis(16_000),
+            observation_retention: Duration::from_millis(300_000),
         },
         gc_sweep_interval: Duration::from_millis(5_000),
         gc_protection_idle_grace: Duration::from_millis(5_000),
@@ -38,6 +40,22 @@ fn valid_transaction_runtime_config() -> TransactionRuntimeConfig {
         max_clock_skew_ms: 30_000,
         metadata_timeout: Duration::from_millis(5_000),
     }
+}
+
+#[test]
+fn heartbeat_restarts_the_observed_silence() {
+    let mut progress = IntentCleanerProgress::default();
+    let start = Instant::now();
+    let after = |seconds| start + Duration::from_secs(seconds);
+    let mut silence = |deadline_ms, now| {
+        progress
+            .observe_silence(TxnId(1), deadline_ms, now)
+            .as_secs()
+    };
+    assert_eq!(silence(1_000, start), 0);
+    assert_eq!(silence(1_000, after(10)), 10);
+    assert_eq!(silence(2_000, after(15)), 0);
+    assert_eq!(silence(2_000, after(20)), 5);
 }
 
 #[test]

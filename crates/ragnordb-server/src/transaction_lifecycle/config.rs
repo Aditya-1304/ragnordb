@@ -62,6 +62,14 @@ impl TransactionRuntimeConfig {
                 1_048_576_u32,
             )?,
             timeout: Duration::from_millis(cleaner_timeout_ms),
+            heartbeat_silence: Duration::from_millis(
+                heartbeat_interval_ms.saturating_mul(
+                    2 * max_active_transactions
+                        .div_ceil(heartbeat_batch_size.max(1))
+                        .max(4) as u64,
+                ),
+            ),
+            observation_retention: Duration::from_millis(status_lease_ms),
         }
         .validate()?;
         let gc_sweep_interval =
