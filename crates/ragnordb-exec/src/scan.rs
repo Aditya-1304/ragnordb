@@ -15,6 +15,9 @@ pub(super) struct PendingScanFragment {
     topology_refreshes: u32,
 }
 
+const MAX_CONCURRENT_POINT_READS: usize = 128;
+const POINT_READ_BATCH_TIMEOUT: Duration = Duration::from_secs(1);
+
 impl LocalExecutor {
     pub(super) fn matching_rows(
         &self,
@@ -607,6 +610,60 @@ impl LocalExecutor {
             emit_pending(key, mutation, emit)?;
         }
         Ok(())
+    }
+
+    pub(super) fn absent_keys(
+        &self,
+        transaction: &mut Transaction,
+        keys: &[&RowKey],
+        tablet_id: TabletId,
+        request_context: Option<&TabletRequestContext>,
+    ) -> Result<Vec<bool>> {
+        let mut absent = vec![false; keys.len()];
+        let (Some(gateway), Some(context), [first, _, ..]) =
+            (&self.tablet_gateway, request_context, keys)
+        else {
+            return Ok(absent);
+        };
+        if self.is_local_compatibility_route(first.table_id, tablet_id) {
+            return Ok(absent);
+        }
+        for (batch, keys) in keys.chunks(MAX_CONCURRENT_POINT_READS).enumerate() {
+            let timeout = context.remaining_timeout()?.min(POINT_READ_BATCH_TIMEOUT);
+            let deadline = Instant::now() + timeout;
+            let (sender, results) = std::sync::mpsc::channel();
+            let mut tickets = Vec::with_capacity(keys.len());
+            for (offset, key) in keys.iter().enumerate() {
+                if own_point_write(transaction, key)?.is_some() {
+                    continue;
+                }
+                let sender = sender.clone();
+                let started = gateway.start_point_read(
+                    (*key).clone(),
+                    context.client_id,
+                    transaction.start_ts(),
+                    timeout,
+                    Box::new(move |result| {
+                        let _ = sender.send((offset, result));
+                    }),
+                );
+                let Ok(ticket) = started else {
+                    break;
+                };
+                tickets.push(ticket);
+            }
+            drop(sender);
+            for _ in 0..tickets.len() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let Ok((offset, result)) = results.recv_timeout(remaining) else {
+                    return Ok(absent);
+                };
+                absent[batch * MAX_CONCURRENT_POINT_READS + offset] =
+                    result.is_ok_and(|read| read.intent.is_none() && read.visible_row.is_none());
+            }
+            context.check_active()?;
+        }
+        Ok(absent)
     }
 
     /// Read one row from the local compatibility tablet or the server gateway,

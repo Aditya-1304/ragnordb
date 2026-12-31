@@ -342,10 +342,13 @@ impl LocalExecutor {
         // Check every destination before buffering any mutation. Since this
         // executor holds exclusive access during the call, a later apply pass
         // cannot observe a different local storage state.
-        for (key, _) in &prepared {
-            if self
-                .point_row(transaction, key, &mut request_context)?
-                .is_some()
+        let keys = prepared.iter().map(|(key, _)| key).collect::<Vec<_>>();
+        let absent = self.absent_keys(transaction, &keys, tablet_id, request_context.as_deref())?;
+        for (key, absent) in keys.into_iter().zip(absent) {
+            if !absent
+                && self
+                    .point_row(transaction, key, &mut request_context)?
+                    .is_some()
             {
                 return Err(Error::ConstraintViolation(format!(
                     "cannot insert duplicate primary key into table {}",
