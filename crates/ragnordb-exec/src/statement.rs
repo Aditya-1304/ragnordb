@@ -339,6 +339,7 @@ impl LocalExecutor {
             mut rows,
             source,
             on_conflict,
+            returning,
         } = plan;
 
         let schema = self.resolve_table(&table)?;
@@ -387,6 +388,7 @@ impl LocalExecutor {
             return Ok(ExecutionResult::Mutation {
                 operation: DmlOperation::Insert,
                 affected_rows: 0,
+                returning: returning_rows(returning.as_ref(), [])?,
             });
         }
 
@@ -429,47 +431,99 @@ impl LocalExecutor {
             }
             let mut updated = existing;
             for assignment in &action.assignments {
-                updated.values[assignment.column.ordinal] = evaluate(&assignment.value, &combined)?;
+                let column = validate_bound_column(schema.as_ref(), &assignment.column)?;
+                updated.values[assignment.column.ordinal] =
+                    coerce_value(column, evaluate(&assignment.value, &combined)?)?;
             }
             validate_constructed_row(schema.as_ref(), &updated)?;
             writes.push((key, updated));
         }
-        let prepared = writes;
-
-        let affected_rows = prepared.len();
-
-        if prepared.is_empty() {
-        } else if self.is_local_compatibility_route(schema.id, tablet_id) {
-            let tablet = self.local_tablet_for_route(schema.id, tablet_id)?;
-            record_write_set_buffer(
-                Instant::now(),
-                affected_rows,
-                tablet.buffer_batch(
-                    transaction,
-                    prepared
-                        .into_iter()
-                        .map(|(key, row)| RowMutation::Put { key, row }),
-                ),
-            )?;
-        } else {
-            let mut writes = BTreeMap::new();
-            for (key, row) in prepared {
-                writes.insert(
-                    ragnordb_storage::key::encode_row_key(&key)?,
-                    Mutation::Put(encode_row(&row)?),
-                );
-            }
-            record_write_set_buffer(
-                Instant::now(),
-                affected_rows,
-                transaction.buffer_batch(writes),
-            )?;
-        }
+        let affected_rows = writes.len();
+        let returning = returning_rows(returning.as_ref(), writes.iter().map(|(_, row)| row))?;
+        let mutations = writes
+            .into_iter()
+            .map(|(key, row)| RowMutation::Put { key, row })
+            .collect();
+        self.buffer_mutations(schema.id, mutations, transaction)?;
 
         Ok(ExecutionResult::Mutation {
             operation: DmlOperation::Insert,
             affected_rows,
+            returning,
         })
+    }
+
+    pub(super) fn buffer_mutations(
+        &self,
+        table_id: TableId,
+        mutations: Vec<RowMutation>,
+        transaction: &mut Transaction,
+    ) -> Result<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let count = mutations.len();
+        let tablet_id = self.single_destination(
+            table_id,
+            mutations.iter().map(|mutation| match mutation {
+                RowMutation::Put { key, .. } | RowMutation::Delete { key } => key,
+            }),
+        )?;
+        let started = Instant::now();
+        let result = if self.is_local_compatibility_route(table_id, tablet_id) {
+            self.local_tablet_for_route(table_id, tablet_id)?
+                .buffer_batch(transaction, mutations)
+        } else {
+            let mut writes = BTreeMap::new();
+            for mutation in mutations {
+                let (key, mutation) = match mutation {
+                    RowMutation::Put { key, row } => (key, Mutation::Put(encode_row(&row)?)),
+                    RowMutation::Delete { key } => (key, Mutation::Delete),
+                };
+                writes.insert(ragnordb_storage::key::encode_row_key(&key)?, mutation);
+            }
+            transaction.buffer_batch(writes)
+        };
+        record_write_set_buffer(started, count, result)
+    }
+
+    fn matching_target_rows(
+        &self,
+        schema: &TableSchema,
+        mut filter: BoundExpr,
+        env: &mut query::QueryEnv,
+    ) -> Result<Vec<KeyedRow>> {
+        self.resolve_subqueries(&mut filter, None, env)?;
+        validate_filter(schema, &filter)?;
+        if !filter.has_subquery() {
+            return self.matching_rows(
+                env.transaction,
+                schema,
+                Some(&filter),
+                env.context.as_deref_mut(),
+            );
+        }
+        let mut conjuncts = Vec::new();
+        filter.conjuncts(&mut conjuncts);
+        let (correlated, plain): (Vec<_>, Vec<_>) =
+            conjuncts.into_iter().partition(BoundExpr::has_subquery);
+        let matched = self.matching_rows(
+            env.transaction,
+            schema,
+            BoundExpr::all(plain).as_ref(),
+            env.context.as_deref_mut(),
+        )?;
+        let Some(mut correlated) = BoundExpr::all(correlated) else {
+            return Ok(matched);
+        };
+        self.batch_subqueries(&mut correlated, matched.iter().map(|m| &m.row), env)?;
+        let mut kept = Vec::new();
+        for row in matched {
+            if self.evaluate_correlated(&correlated, &row.row, env)? == Value::Bool(true) {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
     }
 
     pub(super) fn execute_select(
@@ -535,12 +589,13 @@ impl LocalExecutor {
         &self,
         plan: UpdatePlan,
         transaction: &mut Transaction,
-        mut request_context: Option<&mut TabletRequestContext>,
+        request_context: Option<&mut TabletRequestContext>,
     ) -> Result<ExecutionResult> {
         let UpdatePlan {
             table,
             mut assignments,
-            mut filter,
+            filter,
+            returning,
         } = plan;
 
         let schema = self.resolve_table(&table)?;
@@ -551,77 +606,51 @@ impl LocalExecutor {
             ));
         }
 
-        let mut env = query::QueryEnv {
-            transaction,
-            context: request_context.as_deref_mut(),
-        };
-        for expression in assignments
-            .iter_mut()
-            .map(|a| &mut a.value)
-            .chain([&mut filter])
-        {
-            self.resolve_subqueries(expression, None, &mut env)?;
-        }
-
-        validate_filter(schema.as_ref(), &filter)?;
-
-        for assignment in &assignments {
+        let mut env = query::QueryEnv::new(transaction, request_context);
+        for assignment in &mut assignments {
+            self.resolve_subqueries(&mut assignment.value, None, &mut env)?;
             validate_update_assignment(schema.as_ref(), assignment)?;
         }
 
         let update_read_started = Instant::now();
-        let matching_result =
-            self.matching_rows(transaction, schema.as_ref(), Some(&filter), request_context);
+        let matching_result = self.matching_target_rows(schema.as_ref(), filter, &mut env);
         metrics::histogram!("ragnordb_txn_update_read_seconds")
             .record(update_read_started.elapsed().as_secs_f64());
         let matching = matching_result?;
-
-        let mut prepared = Vec::with_capacity(matching.len());
+        for assignment in &mut assignments {
+            let rows = matching.iter().map(|matched| &matched.row);
+            self.batch_subqueries(&mut assignment.value, rows, &mut env)?;
+        }
 
         // Evaluate all assignments for all rows before buffering anything. All
         // right-hand expressions observe the row as it existed before this
         // UPDATE statement, matching SQL simultaneous-assignment semantics.
-        for keyed_row in matching {
-            let updated = assign_row(schema.as_ref(), &assignments, &keyed_row.row)?;
-            prepared.push((keyed_row.key, updated));
+        let mut prepared = Vec::with_capacity(matching.len());
+        for matched in matching {
+            let row = assign_row(
+                schema.as_ref(),
+                &assignments,
+                &matched.row,
+                &mut |expression, row| self.evaluate_correlated(expression, row, &mut env),
+            )?;
+            prepared.push(KeyedRow {
+                key: matched.key,
+                row,
+            });
         }
 
         let affected_rows = prepared.len();
-        if !prepared.is_empty() {
-            let tablet_id =
-                self.single_destination(schema.id, prepared.iter().map(|(key, _)| key))?;
-            let mutations = prepared
-                .into_iter()
-                .map(|(key, row)| RowMutation::Put { key, row });
-            if self.is_local_compatibility_route(schema.id, tablet_id) {
-                let tablet = self.local_tablet_for_route(schema.id, tablet_id)?;
-                record_write_set_buffer(
-                    Instant::now(),
-                    affected_rows,
-                    tablet.buffer_batch(transaction, mutations),
-                )?;
-            } else {
-                let mut writes = BTreeMap::new();
-                for mutation in mutations {
-                    let RowMutation::Put { key, row } = mutation else {
-                        unreachable!("UPDATE only constructs put mutations")
-                    };
-                    writes.insert(
-                        ragnordb_storage::key::encode_row_key(&key)?,
-                        Mutation::Put(encode_row(&row)?),
-                    );
-                }
-                record_write_set_buffer(
-                    Instant::now(),
-                    affected_rows,
-                    transaction.buffer_batch(writes),
-                )?;
-            }
-        }
+        let returning = returning_rows(returning.as_ref(), prepared.iter().map(|row| &row.row))?;
+        let mutations = prepared
+            .into_iter()
+            .map(|KeyedRow { key, row }| RowMutation::Put { key, row })
+            .collect();
+        self.buffer_mutations(schema.id, mutations, env.transaction)?;
 
         Ok(ExecutionResult::Mutation {
             operation: DmlOperation::Update,
             affected_rows,
+            returning,
         })
     }
 
@@ -629,62 +658,30 @@ impl LocalExecutor {
         &self,
         plan: DeletePlan,
         transaction: &mut Transaction,
-        mut request_context: Option<&mut TabletRequestContext>,
+        request_context: Option<&mut TabletRequestContext>,
     ) -> Result<ExecutionResult> {
-        let DeletePlan { table, mut filter } = plan;
+        let DeletePlan {
+            table,
+            filter,
+            returning,
+        } = plan;
 
         let schema = self.resolve_table(&table)?;
+        let mut env = query::QueryEnv::new(transaction, request_context);
+        let matching = self.matching_target_rows(schema.as_ref(), filter, &mut env)?;
 
-        let mut env = query::QueryEnv {
-            transaction,
-            context: request_context.as_deref_mut(),
-        };
-        self.resolve_subqueries(&mut filter, None, &mut env)?;
-
-        validate_filter(schema.as_ref(), &filter)?;
-
-        let matching =
-            self.matching_rows(transaction, schema.as_ref(), Some(&filter), request_context)?;
-
-        // Matching completes before the atomic buffer operation, so neither a
-        // filter error nor a mutation-encoding error can partially apply this
-        // statement to the transaction.
         let affected_rows = matching.len();
-        if !matching.is_empty() {
-            let tablet_id =
-                self.single_destination(schema.id, matching.iter().map(|row| &row.key))?;
-            let mutations = matching
-                .into_iter()
-                .map(|keyed_row| RowMutation::Delete { key: keyed_row.key });
-            if self.is_local_compatibility_route(schema.id, tablet_id) {
-                let tablet = self.local_tablet_for_route(schema.id, tablet_id)?;
-                record_write_set_buffer(
-                    Instant::now(),
-                    affected_rows,
-                    tablet.buffer_batch(transaction, mutations),
-                )?;
-            } else {
-                let mut writes = BTreeMap::new();
-                for mutation in mutations {
-                    let RowMutation::Delete { key } = mutation else {
-                        unreachable!("DELETE only constructs delete mutations")
-                    };
-                    writes.insert(
-                        ragnordb_storage::key::encode_row_key(&key)?,
-                        Mutation::Delete,
-                    );
-                }
-                record_write_set_buffer(
-                    Instant::now(),
-                    affected_rows,
-                    transaction.buffer_batch(writes),
-                )?;
-            }
-        }
+        let returning = returning_rows(returning.as_ref(), matching.iter().map(|row| &row.row))?;
+        let mutations = matching
+            .into_iter()
+            .map(|matched| RowMutation::Delete { key: matched.key })
+            .collect();
+        self.buffer_mutations(schema.id, mutations, env.transaction)?;
 
         Ok(ExecutionResult::Mutation {
             operation: DmlOperation::Delete,
             affected_rows,
+            returning,
         })
     }
 }
@@ -693,14 +690,16 @@ pub(super) fn assign_row(
     schema: &TableSchema,
     assignments: &[UpdateAssignmentPlan],
     original: &Row,
+    eval: &mut query::Evaluate,
 ) -> Result<Row> {
     let evaluated = assignments
         .iter()
-        .map(|assignment| evaluate(&assignment.value, original))
+        .map(|assignment| eval(&assignment.value, original))
         .collect::<Result<Vec<_>>>()?;
     let mut updated = original.clone();
     for (assignment, value) in assignments.iter().zip(evaluated) {
         let column = validate_bound_column(schema, &assignment.column)?;
+        let value = coerce_value(column, value)?;
         validate_constructed_value(column, &value)?;
         updated.values[assignment.column.ordinal] = value;
     }

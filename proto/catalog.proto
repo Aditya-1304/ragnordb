@@ -8,6 +8,7 @@ enum DataType {
     DATA_TYPE_INT = 1;
     DATA_TYPE_TEXT = 2;
     DATA_TYPE_BOOL = 3;
+    DATA_TYPE_DECIMAL = 4;
 }
 
 message ColumnDefinition {
@@ -15,6 +16,7 @@ message ColumnDefinition {
     string name = 2;
     DataType type = 3;
     bool nullable = 4;
+    uint32 decimal_format = 5;
 }
 
 message TableDefinition {

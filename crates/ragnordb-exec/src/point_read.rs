@@ -35,11 +35,14 @@ pub fn split_point_literal(sql: &str) -> Option<(&str, Value)> {
 
 impl LocalExecutor {
     pub fn point_mutation(&self, plan: Plan) -> Result<Option<PointMutation>> {
-        let (table, filter, assignments) = match plan {
-            Plan::Update(plan) if !plan.assignments.is_empty() => {
-                (plan.table, plan.filter, Some(plan.assignments))
-            }
-            Plan::Delete(plan) => (plan.table, plan.filter, None),
+        let (table, filter, assignments, returning) = match plan {
+            Plan::Update(plan) if !plan.assignments.is_empty() => (
+                plan.table,
+                plan.filter,
+                Some(plan.assignments),
+                plan.returning,
+            ),
+            Plan::Delete(plan) => (plan.table, plan.filter, None, plan.returning),
             _ => return Ok(None),
         };
         let (Some(creator), Some(gateway)) = (&self.metadata_table_creator, &self.tablet_gateway)
@@ -71,6 +74,7 @@ impl LocalExecutor {
             key,
             filter,
             assignments,
+            returning,
         }))
     }
 
@@ -157,6 +161,7 @@ pub struct PointMutation {
     key: RowKey,
     filter: BoundExpr,
     assignments: Option<Vec<UpdateAssignmentPlan>>,
+    returning: Option<Returning>,
 }
 
 impl PointMutation {
@@ -177,7 +182,7 @@ impl PointMutation {
             Some(_) => DmlOperation::Update,
             None => DmlOperation::Delete,
         };
-        let mut affected_rows = 0;
+        let mut affected = None;
         if let Some(encoded_row) = encoded_row {
             let current = KeyedRow {
                 key: self.key,
@@ -185,29 +190,34 @@ impl PointMutation {
             };
             validate_stored_keyed_row(&self.schema, &current)?;
             if expression::evaluate_filter(&self.filter, &current.row)? {
-                let mutation = match &self.assignments {
-                    Some(assignments) => Mutation::Put(encode_row(&statement::assign_row(
-                        &self.schema,
-                        assignments,
-                        &current.row,
-                    )?)?),
-                    None => Mutation::Delete,
+                let (mutation, row) = match &self.assignments {
+                    Some(assignments) => {
+                        let row = statement::assign_row(
+                            &self.schema,
+                            assignments,
+                            &current.row,
+                            &mut evaluate,
+                        )?;
+                        (Mutation::Put(encode_row(&row)?), row)
+                    }
+                    None => (Mutation::Delete, current.row),
                 };
                 let writes = BTreeMap::from([(
                     ragnordb_storage::key::encode_row_key(&current.key)?,
                     mutation,
                 )]);
-                affected_rows = 1;
+                affected = Some(row);
                 statement::record_write_set_buffer(
                     Instant::now(),
-                    affected_rows,
+                    1,
                     transaction.buffer_batch(writes),
                 )?;
             }
         }
         Ok(ExecutionResult::Mutation {
             operation,
-            affected_rows,
+            affected_rows: usize::from(affected.is_some()),
+            returning: returning_rows(self.returning.as_ref(), &affected)?,
         })
     }
 }

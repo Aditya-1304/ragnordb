@@ -26,6 +26,7 @@ pub(super) fn materialize_insert_row(
             )));
         }
 
+        let value = coerce_value(column, value)?;
         validate_constructed_value(column, &value)?;
         values[target.ordinal] = value;
     }
@@ -34,6 +35,55 @@ pub(super) fn materialize_insert_row(
     validate_constructed_row(schema, &row)?;
 
     Ok(row)
+}
+
+pub(super) fn coerce_value(column: &ColumnSchema, value: Value) -> Result<Value> {
+    let decimal = match (&value, column.ty) {
+        (Value::Int(value), DataType::Decimal { .. }) => (*value).into(),
+        (Value::Decimal(value), DataType::Decimal { .. }) => *value,
+        _ => return Ok(value),
+    };
+    expression::fit_decimal(decimal, column.ty).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "{decimal} does not fit DECIMAL column {}",
+            column.name
+        ))
+    })
+}
+
+pub(super) fn returning_rows<'a>(
+    returning: Option<&Returning>,
+    rows: impl IntoIterator<Item = &'a Row>,
+) -> Result<Option<ResultSet>> {
+    let Some(returning) = returning else {
+        return Ok(None);
+    };
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let values = returning
+                .projection
+                .iter()
+                .map(|expression| evaluate(expression, row))
+                .collect::<Result<_>>()?;
+            Ok(Row { values })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(ResultSet {
+        columns: result_columns(&returning.columns),
+        rows,
+    }))
+}
+
+pub(super) fn result_columns(columns: &[QueryColumn]) -> Vec<ResultColumn> {
+    columns
+        .iter()
+        .map(|column| ResultColumn {
+            name: column.name.clone(),
+            data_type: column.data_type.into(),
+            nullable: column.nullable,
+        })
+        .collect()
 }
 
 pub(super) fn row_key_for_constructed_row(schema: &TableSchema, row: &Row) -> Result<RowKey> {
@@ -290,6 +340,7 @@ pub(super) fn value_matches_type(value: &Value, data_type: DataType) -> bool {
         (Value::Int(_), DataType::Int)
             | (Value::Text(_), DataType::Text)
             | (Value::Bool(_), DataType::Bool)
+            | (Value::Decimal(_), DataType::Decimal { .. })
     )
 }
 
@@ -298,6 +349,7 @@ pub(super) fn value_type_name(value: &Value) -> &'static str {
         Value::Int(_) => "INT",
         Value::Text(_) => "TEXT",
         Value::Bool(_) => "BOOL",
+        Value::Decimal(_) => "DECIMAL",
         Value::Null => "NULL",
     }
 }
@@ -307,5 +359,6 @@ pub(super) fn data_type_name(data_type: DataType) -> &'static str {
         DataType::Int => "INT",
         DataType::Text => "TEXT",
         DataType::Bool => "BOOL",
+        DataType::Decimal { .. } => "DECIMAL",
     }
 }

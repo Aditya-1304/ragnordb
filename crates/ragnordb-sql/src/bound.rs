@@ -3,7 +3,10 @@
 //! These types are entirely owned by RagnorDB. They deliberately expose no
 //! `sqlparser` AST values, identifiers, values, or operators.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use ragnordb_catalog::ColumnSchema;
 use ragnordb_common::catalog_codec::DataType;
@@ -35,6 +38,7 @@ pub enum ExpressionType {
     Int,
     Text,
     Bool,
+    Decimal,
     Null,
 }
 
@@ -44,6 +48,7 @@ impl std::fmt::Display for ExpressionType {
             Self::Int => "INT",
             Self::Text => "TEXT",
             Self::Bool => "BOOL",
+            Self::Decimal => "DECIMAL",
             Self::Null => "NULL",
         })
     }
@@ -133,10 +138,35 @@ pub enum BoundExprKind {
 
     Aggregate(usize),
 
+    Window(usize),
+
+    Keyed {
+        kind: SubqueryKind,
+        keys: Vec<BoundExpr>,
+        table: Arc<KeyedRows>,
+    },
+
     Subquery {
         kind: SubqueryKind,
         query: Box<BoundQuery>,
     },
+}
+
+pub const ANY_DECIMAL: DataType = DataType::Decimal {
+    precision: 0,
+    scale: 0,
+};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyedValues {
+    pub values: HashSet<Value>,
+    pub rows: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyedRows {
+    pub groups: HashMap<Vec<Value>, KeyedValues>,
+    pub missing: KeyedValues,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +193,9 @@ pub enum ScalarFunction {
     Replace,
     Like,
     ILike,
+    Round,
+    Floor,
+    Ceil,
     NotDistinct,
     Cast(DataType),
 }
@@ -181,6 +214,7 @@ impl BoundExpr {
             Value::Int(_) => ExpressionType::Int,
             Value::Text(_) => ExpressionType::Text,
             Value::Bool(_) => ExpressionType::Bool,
+            Value::Decimal(_) => ExpressionType::Decimal,
             Value::Null => ExpressionType::Null,
         };
         let nullable = value == Value::Null;
@@ -230,7 +264,8 @@ impl BoundExpr {
             BoundExprKind::Column(_)
             | BoundExprKind::Literal(_)
             | BoundExprKind::Outer(_)
-            | BoundExprKind::Aggregate(_) => Vec::new(),
+            | BoundExprKind::Aggregate(_)
+            | BoundExprKind::Window(_) => Vec::new(),
             BoundExprKind::Unary { expression, .. }
             | BoundExprKind::IsNull { expression, .. }
             | BoundExprKind::InSet { expression, .. } => vec![expression],
@@ -251,6 +286,12 @@ impl BoundExpr {
                 SubqueryKind::In(expression) => vec![expression],
                 _ => Vec::new(),
             },
+            BoundExprKind::Keyed { kind, keys, .. } => match kind {
+                SubqueryKind::In(expression) => {
+                    std::iter::once(&**expression).chain(keys).collect()
+                }
+                _ => keys.iter().collect(),
+            },
         }
     }
 
@@ -259,7 +300,8 @@ impl BoundExpr {
             BoundExprKind::Column(_)
             | BoundExprKind::Literal(_)
             | BoundExprKind::Outer(_)
-            | BoundExprKind::Aggregate(_) => Vec::new(),
+            | BoundExprKind::Aggregate(_)
+            | BoundExprKind::Window(_) => Vec::new(),
             BoundExprKind::Unary { expression, .. }
             | BoundExprKind::IsNull { expression, .. }
             | BoundExprKind::InSet { expression, .. } => vec![expression],
@@ -279,6 +321,12 @@ impl BoundExpr {
             BoundExprKind::Subquery { kind, .. } => match kind {
                 SubqueryKind::In(expression) => vec![expression],
                 _ => Vec::new(),
+            },
+            BoundExprKind::Keyed { kind, keys, .. } => match kind {
+                SubqueryKind::In(expression) => {
+                    std::iter::once(&mut **expression).chain(keys).collect()
+                }
+                _ => keys.iter_mut().collect(),
             },
         }
     }
@@ -320,6 +368,7 @@ impl From<DataType> for ExpressionType {
             DataType::Int => Self::Int,
             DataType::Text => Self::Text,
             DataType::Bool => Self::Bool,
+            DataType::Decimal { .. } => Self::Decimal,
         }
     }
 }
@@ -329,6 +378,7 @@ impl From<ExpressionType> for DataType {
         match data_type {
             ExpressionType::Int => Self::Int,
             ExpressionType::Bool => Self::Bool,
+            ExpressionType::Decimal => ANY_DECIMAL,
             ExpressionType::Text | ExpressionType::Null => Self::Text,
         }
     }
@@ -375,6 +425,52 @@ pub struct BoundAggregate {
     pub distinct: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFunction {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    Aggregate(AggregateFunction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBound {
+    Unbounded,
+    Offset(i64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOrder {
+    pub expression: BoundExpr,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundWindow {
+    pub function: WindowFunction,
+    pub arguments: Vec<BoundExpr>,
+    pub partition: Vec<BoundExpr>,
+    pub order: Vec<WindowOrder>,
+    pub by_row: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+impl BoundWindow {
+    pub fn expressions_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        self.arguments
+            .iter_mut()
+            .chain(&mut self.partition)
+            .chain(self.order.iter_mut().map(|key| &mut key.expression))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundGrouping {
     pub keys: Vec<BoundExpr>,
@@ -388,6 +484,7 @@ pub struct SelectBody {
     pub filter: Option<BoundExpr>,
     pub grouping: Option<BoundGrouping>,
     pub having: Option<BoundExpr>,
+    pub windows: Vec<BoundWindow>,
     pub projection: Vec<BoundExpr>,
     pub distinct: bool,
 }
@@ -410,6 +507,9 @@ impl SelectBody {
             }
         }
         expressions.extend(&mut self.having);
+        for window in &mut self.windows {
+            expressions.extend(window.expressions_mut());
+        }
         expressions.extend(&mut self.projection);
         expressions
     }
@@ -431,6 +531,20 @@ pub enum QueryBody {
         left: Box<BoundQuery>,
         right: Box<BoundQuery>,
     },
+    Recursive {
+        id: usize,
+        all: bool,
+        base: Box<BoundQuery>,
+        step: Box<BoundQuery>,
+    },
+    Working(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowLock {
+    pub table: BoundTableRef,
+    pub start: usize,
+    pub width: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -455,6 +569,7 @@ pub struct BoundQuery {
     pub limit: Option<usize>,
     pub offset: usize,
     pub correlated: bool,
+    pub locks: Vec<RowLock>,
 }
 
 impl BoundQuery {
@@ -471,7 +586,13 @@ impl BoundQuery {
                     expression.table_ids(into);
                 }
             }
-            QueryBody::Set { left, right, .. } => {
+            QueryBody::Working(_) => {}
+            QueryBody::Set { left, right, .. }
+            | QueryBody::Recursive {
+                base: left,
+                step: right,
+                ..
+            } => {
                 left.table_ids(into);
                 right.table_ids(into);
             }
@@ -489,6 +610,7 @@ impl BoundQuery {
                     });
                 }
             }
+            QueryBody::Recursive { .. } | QueryBody::Working(_) => {}
             QueryBody::Set { left, right, .. } => {
                 left.visit_outer(visit);
                 right.visit_outer(visit);
@@ -516,6 +638,13 @@ pub struct BoundInsert {
     pub rows: Vec<Vec<Value>>,
     pub source: Option<Box<BoundQuery>>,
     pub on_conflict: Option<ConflictAction>,
+    pub returning: Option<Returning>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Returning {
+    pub projection: Vec<BoundExpr>,
+    pub columns: Vec<QueryColumn>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -547,6 +676,7 @@ pub struct BoundUpdate {
     pub table: BoundTableRef,
     pub assignments: Vec<BoundAssignment>,
     pub filter: BoundExpr,
+    pub returning: Option<Returning>,
 }
 
 /// Fully bound DELETE statement
@@ -554,6 +684,7 @@ pub struct BoundUpdate {
 pub struct BoundDelete {
     pub table: BoundTableRef,
     pub filter: BoundExpr,
+    pub returning: Option<Returning>,
 }
 
 /// Final output of semantic analysis and binding

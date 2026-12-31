@@ -1099,6 +1099,7 @@ fn metadata_single_table_insert_submits_one_replicated_command() {
         ExecutionResult::Mutation {
             operation: DmlOperation::Insert,
             affected_rows: 1,
+            returning: None,
         }
     );
 

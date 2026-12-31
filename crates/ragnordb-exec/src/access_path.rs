@@ -221,6 +221,7 @@ fn compare_key_values(left: &Value, right: &Value) -> std::cmp::Ordering {
         (Value::Int(left), Value::Int(right)) => left.cmp(right),
         (Value::Text(left), Value::Text(right)) => left.cmp(right),
         (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
+        (Value::Decimal(left), Value::Decimal(right)) => left.cmp(right),
         _ => std::cmp::Ordering::Equal,
     }
 }
@@ -230,6 +231,10 @@ fn next_key_value(value: &Value) -> Option<Value> {
         Value::Int(value) => value.checked_add(1).map(Value::Int),
         Value::Text(value) => Some(Value::Text(format!("{value}\0"))),
         Value::Bool(value) => (!value).then_some(Value::Bool(true)),
+        Value::Decimal(value) => value
+            .raw()
+            .checked_add(1)
+            .map(|raw| Value::Decimal(Decimal::from_raw(raw))),
         Value::Null => None,
     }
 }

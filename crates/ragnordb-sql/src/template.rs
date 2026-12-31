@@ -1,6 +1,6 @@
 use ragnordb_common::codec::Value;
 
-use crate::bound::{BoundExpr, BoundExprKind};
+use crate::bound::{BoundExpr, BoundExprKind, Returning};
 use crate::planner::Plan;
 
 const MAX_SHAPE_BYTES: usize = 2048;
@@ -151,6 +151,7 @@ fn visit_literals(plan: &mut Plan, visit: &mut impl FnMut(&mut Value)) {
                     visit_expression(filter, visit);
                 }
             }
+            visit_returning(&mut insert.returning, visit);
         }
         Plan::Select(select) => {
             if let Some(filter) = &mut select.filter {
@@ -162,8 +163,12 @@ fn visit_literals(plan: &mut Plan, visit: &mut impl FnMut(&mut Value)) {
                 visit_expression(&mut assignment.value, visit);
             }
             visit_expression(&mut update.filter, visit);
+            visit_returning(&mut update.returning, visit);
         }
-        Plan::Delete(delete) => visit_expression(&mut delete.filter, visit),
+        Plan::Delete(delete) => {
+            visit_expression(&mut delete.filter, visit);
+            visit_returning(&mut delete.returning, visit);
+        }
         Plan::CreateTable(_)
         | Plan::Query(_)
         | Plan::Begin
@@ -171,6 +176,12 @@ fn visit_literals(plan: &mut Plan, visit: &mut impl FnMut(&mut Value)) {
         | Plan::Rollback
         | Plan::ShowTables
         | Plan::ShowTransactions => {}
+    }
+}
+
+fn visit_returning(returning: &mut Option<Returning>, visit: &mut impl FnMut(&mut Value)) {
+    for expression in returning.iter_mut().flat_map(|r| &mut r.projection) {
+        visit_expression(expression, visit);
     }
 }
 

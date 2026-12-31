@@ -13,6 +13,7 @@
 pub mod catalog_codec;
 pub mod codec;
 pub mod command_codec;
+pub mod decimal;
 pub mod disk;
 pub mod durability;
 pub mod encoding;

@@ -347,6 +347,7 @@ fn insert_and_select_support_read_your_writes() {
         ExecutionResult::Mutation {
             operation: DmlOperation::Insert,
             affected_rows: 2,
+            returning: None,
         }
     );
 
@@ -404,6 +405,7 @@ fn update_evaluates_expressions_against_original_row() {
         ExecutionResult::Mutation {
             operation: DmlOperation::Update,
             affected_rows: 1,
+            returning: None,
         }
     );
 
@@ -445,6 +447,7 @@ fn delete_buffers_tombstone_and_reports_affected_rows() {
         ExecutionResult::Mutation {
             operation: DmlOperation::Delete,
             affected_rows: 1,
+            returning: None,
         }
     );
 

@@ -5,7 +5,7 @@
 //! or PostgreSQL-compatible protocols.
 
 use ragnordb_common::{Error, codec::Value as SqlValue};
-use ragnordb_exec::{DmlOperation, ExecutionResult};
+use ragnordb_exec::{DmlOperation, ExecutionResult, ResultSet};
 use serde_json::{Value as JsonValue, json};
 
 /// row counters reported for one execution result.
@@ -37,6 +37,7 @@ pub fn execution_response(result: &ExecutionResult) -> JsonValue {
         ExecutionResult::Mutation {
             operation,
             affected_rows,
+            returning,
         } => json!({
             "ok": true,
             "result": {
@@ -44,8 +45,8 @@ pub fn execution_response(result: &ExecutionResult) -> JsonValue {
                 "operation": mutation_name(*operation),
                 "affected_rows": affected_rows
             },
-            "columns": [],
-            "rows": [],
+            "columns": returning.as_ref().map_or_else(Vec::new, column_names),
+            "rows": returning.as_ref().map_or_else(Vec::new, json_rows),
             "stats": {
                 "rows_read": stats.rows_read,
                 "rows_written": stats.rows_written
@@ -53,17 +54,8 @@ pub fn execution_response(result: &ExecutionResult) -> JsonValue {
         }),
 
         ExecutionResult::Query(result_set) => {
-            let columns = result_set
-                .columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect::<Vec<_>>();
-
-            let rows = result_set
-                .rows
-                .iter()
-                .map(|row| row.values.iter().map(sql_value_to_json).collect::<Vec<_>>())
-                .collect::<Vec<_>>();
+            let columns = column_names(result_set);
+            let rows = json_rows(result_set);
 
             json!({
                 "ok": true,
@@ -281,6 +273,18 @@ pub fn error_response(code: &str, message: &str, retryable: bool) -> JsonValue {
     })
 }
 
+fn column_names(result: &ResultSet) -> Vec<String> {
+    result.columns.iter().map(|c| c.name.clone()).collect()
+}
+
+fn json_rows(result: &ResultSet) -> Vec<Vec<JsonValue>> {
+    result
+        .rows
+        .iter()
+        .map(|row| row.values.iter().map(sql_value_to_json).collect())
+        .collect()
+}
+
 fn mutation_name(operation: DmlOperation) -> &'static str {
     match operation {
         DmlOperation::Insert => "insert",
@@ -294,6 +298,7 @@ fn sql_value_to_json(value: &SqlValue) -> JsonValue {
         SqlValue::Int(value) => json!(*value),
         SqlValue::Text(value) => json!(value),
         SqlValue::Bool(value) => json!(*value),
+        SqlValue::Decimal(value) => json!(value.to_string()),
         SqlValue::Null => JsonValue::Null,
     }
 }
@@ -306,7 +311,7 @@ fn usize_to_u64(value: usize) -> u64 {
 mod tests {
     use super::*;
     use ragnordb_common::{catalog_codec::DataType, codec::Row};
-    use ragnordb_exec::{ResultColumn, ResultSet};
+    use ragnordb_exec::ResultColumn;
 
     #[test]
     fn query_response_converts_every_sql_value_type() {

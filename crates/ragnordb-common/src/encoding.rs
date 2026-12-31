@@ -26,6 +26,7 @@
 //! corrupt internal bytes and therefore return `Error::CorruptData`.
 
 use crate::codec::{Row, Value};
+use crate::decimal::Decimal;
 use crate::{Error, Result};
 
 const ROW_FORMAT_VERSION: u8 = 1;
@@ -34,6 +35,7 @@ const VALUE_TAG_NULL: u8 = 0x00;
 const VALUE_TAG_INT: u8 = 0x01;
 const VALUE_TAG_TEXT: u8 = 0x02;
 const VALUE_TAG_BOOL: u8 = 0x03;
+const VALUE_TAG_DECIMAL: u8 = 0x04;
 
 /// Encode one SQL value into its deterministic storage representation
 pub fn encode_value(value: &Value) -> Result<Vec<u8>> {
@@ -134,6 +136,10 @@ fn encode_value_into(value: &Value, output: &mut Vec<u8>) -> Result<()> {
             output.push(VALUE_TAG_BOOL);
             output.push(u8::from(*value));
         }
+        Value::Decimal(value) => {
+            output.push(VALUE_TAG_DECIMAL);
+            output.extend_from_slice(&value.raw().to_be_bytes());
+        }
     }
 
     Ok(())
@@ -178,6 +184,14 @@ fn decode_value_from(decoder: &mut Decoder<'_>) -> Result<Value> {
                     format!("invalid BOOL payload {other}"),
                 )),
             }
+        }
+
+        VALUE_TAG_DECIMAL => {
+            let mut encoded = [0_u8; 16];
+            encoded.copy_from_slice(decoder.read_exact(16)?);
+            Ok(Value::Decimal(Decimal::from_raw(i128::from_be_bytes(
+                encoded,
+            ))))
         }
 
         tag => Err(corrupt_encoding(

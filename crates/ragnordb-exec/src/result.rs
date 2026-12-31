@@ -78,6 +78,7 @@ pub enum ExecutionResult {
     Mutation {
         operation: DmlOperation,
         affected_rows: usize,
+        returning: Option<ResultSet>,
     },
 
     /// A SELECT or SHOW statement returned rows.

@@ -1,3 +1,4 @@
+use crate::decimal::Decimal;
 use crate::ids::{TabletId, Timestamp, TxnId};
 use crate::proto::{mvcc, row};
 
@@ -6,11 +7,14 @@ use crate::proto::{mvcc, row};
 /// Maps to SQL's INT, TEXT, BOOL, and NULL
 /// These are the only supported types rn, will add more in future
 /// all are encoded by prost oneof
+const _: () = assert!(std::mem::size_of::<Value>() == 24);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Value {
     Int(i64),
     Text(String),
     Bool(bool),
+    Decimal(Decimal),
     Null,
 }
 
@@ -20,6 +24,7 @@ impl Value {
             Value::Int(v) => row::value::Kind::IntValue(*v),
             Value::Text(v) => row::value::Kind::TextValue(v.clone()),
             Value::Bool(v) => row::value::Kind::BoolValue(*v),
+            Value::Decimal(v) => row::value::Kind::DecimalValue(v.raw().to_be_bytes().to_vec()),
             Value::Null => row::value::Kind::NullValue(row::NullValue::Null as i32),
         };
 
@@ -31,6 +36,10 @@ impl Value {
             Some(row::value::Kind::IntValue(v)) => Ok(Value::Int(v)),
             Some(row::value::Kind::TextValue(v)) => Ok(Value::Text(v)),
             Some(row::value::Kind::BoolValue(v)) => Ok(Value::Bool(v)),
+            Some(row::value::Kind::DecimalValue(v)) => v
+                .try_into()
+                .map(|raw| Value::Decimal(Decimal::from_raw(i128::from_be_bytes(raw))))
+                .map_err(|_| "decimal value must be 16 bytes"),
             Some(row::value::Kind::NullValue(_)) => Ok(Value::Null),
             None => Err("missing value kind"),
         }

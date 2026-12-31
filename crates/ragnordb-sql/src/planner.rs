@@ -10,7 +10,7 @@ use ragnordb_common::ids::{ColumnId, TableId};
 
 use crate::bound::{
     BoundAssignment, BoundColumnRef, BoundCreateTable, BoundDelete, BoundExpr, BoundInsert,
-    BoundQuery, BoundSelect, BoundStatement, BoundTableRef, BoundUpdate, ConflictAction,
+    BoundQuery, BoundSelect, BoundStatement, BoundTableRef, BoundUpdate, ConflictAction, Returning,
 };
 
 /// Logical plan for one SQL statement.
@@ -80,6 +80,7 @@ pub struct InsertPlan {
     pub rows: Vec<Vec<Value>>,
     pub source: Option<Box<BoundQuery>>,
     pub on_conflict: Option<ConflictAction>,
+    pub returning: Option<Returning>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,12 +101,14 @@ pub struct UpdatePlan {
     pub table: BoundTableRef,
     pub assignments: Vec<UpdateAssignmentPlan>,
     pub filter: BoundExpr,
+    pub returning: Option<Returning>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeletePlan {
     pub table: BoundTableRef,
     pub filter: BoundExpr,
+    pub returning: Option<Returning>,
 }
 
 /// Perform structural lowering from a fully bound statement.
@@ -149,6 +152,7 @@ fn plan_insert(insert: BoundInsert) -> InsertPlan {
         rows: insert.rows,
         source: insert.source,
         on_conflict: insert.on_conflict,
+        returning: insert.returning,
     }
 }
 
@@ -169,6 +173,7 @@ fn plan_update(update: BoundUpdate) -> UpdatePlan {
             .map(plan_assignment)
             .collect(),
         filter: update.filter,
+        returning: update.returning,
     }
 }
 
@@ -183,6 +188,7 @@ fn plan_delete(delete: BoundDelete) -> DeletePlan {
     DeletePlan {
         table: delete.table,
         filter: delete.filter,
+        returning: delete.returning,
     }
 }
 

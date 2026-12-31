@@ -15,23 +15,26 @@ use std::collections::HashSet;
 use ragnordb_catalog::{Catalog, ColumnSchema, TableSchema};
 use ragnordb_common::catalog_codec::DataType;
 use ragnordb_common::codec::Value;
+use ragnordb_common::decimal::{Decimal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE};
 use ragnordb_common::ids::ColumnId;
 use ragnordb_common::{Error, Result};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnOption, ConflictTarget,
-    DataType as SqlDataType, Delete, Expr, FromTable, HiveDistributionStyle, Ident, ObjectName,
-    OnConflictAction, OnInsert, Query, SelectItem, SetExpr, ShowStatementOptions,
-    Statement as SqlStatement, TableConstraint, TableFactor, TableWithJoins, UnaryOperator,
-    Value as SqlValue, WildcardAdditionalOptions,
+    DataType as SqlDataType, Delete, ExactNumberInfo, Expr, FromTable, HiveDistributionStyle,
+    Ident, ObjectName, OnConflictAction, OnInsert, Query, SelectItem, SetExpr,
+    ShowStatementOptions, Statement as SqlStatement, TableConstraint, TableFactor, TableWithJoins,
+    UnaryOperator, Value as SqlValue, WildcardAdditionalOptions,
 };
 
 use crate::bound::{
-    BoundAssignment, BoundBinaryOperator, BoundColumnRef, BoundCreateTable, BoundDelete, BoundExpr,
-    BoundExprKind, BoundInsert, BoundStatement, BoundTableRef, BoundUnaryOperator, BoundUpdate,
-    ConflictAction, ExpressionType,
+    ANY_DECIMAL, BoundAssignment, BoundBinaryOperator, BoundColumnRef, BoundCreateTable,
+    BoundDelete, BoundExpr, BoundExprKind, BoundInsert, BoundStatement, BoundTableRef,
+    BoundUnaryOperator, BoundUpdate, ConflictAction, ExpressionType,
 };
 use crate::parser::Statement;
-use crate::query::{Scope, bind_extended_expression, bind_query, lower_query};
+use crate::query::{
+    Scope, bind_extended_expression, bind_query, bind_returning, coerce_numeric, lower_query,
+};
 
 /// Resolve and type-check one parsed SQL statement.
 ///
@@ -388,6 +391,11 @@ fn analyze_insert(
         .map(|on| bind_on_conflict(on, catalog, table.as_ref()))
         .transpose()?;
 
+    let returning = bind_returning(
+        &insert.returning,
+        &Scope::for_table(catalog, table.as_ref())?,
+    )?;
+
     let SetExpr::Values(values) = source.body.as_ref() else {
         let query = bind_query(source, catalog, &[], None)?;
         if query.columns.len() != target_columns.len() {
@@ -398,9 +406,7 @@ fn analyze_insert(
             )));
         }
         for (column, target) in query.columns.iter().zip(&target_columns) {
-            if column.data_type != ExpressionType::Null
-                && column.data_type != target.data_type.into()
-            {
+            if !assignable(column.data_type, target.data_type) {
                 return Err(Error::SchemaMismatch(format!(
                     "value for column {} does not match type {:?}",
                     target.name, target.data_type
@@ -413,6 +419,7 @@ fn analyze_insert(
             rows: Vec::new(),
             source: Some(Box::new(query)),
             on_conflict,
+            returning,
         }));
     };
 
@@ -458,6 +465,7 @@ fn analyze_insert(
         rows,
         source: None,
         on_conflict,
+        returning,
     }))
 }
 
@@ -509,7 +517,7 @@ fn bind_on_conflict(
             )));
         }
         let value = bind_expression(&assignment.value, &scope)?;
-        if value.data_type != ExpressionType::Null && value.data_type != column.data_type.into() {
+        if !assignable(value.data_type, column.data_type) {
             return Err(Error::SchemaMismatch(format!(
                 "assignment for column {name} requires {:?}, found {}",
                 column.data_type, value.data_type
@@ -536,18 +544,6 @@ fn bind_on_conflict(
     })
 }
 
-fn reject_correlated<'a>(expressions: impl IntoIterator<Item = &'a BoundExpr>) -> Result<()> {
-    if expressions
-        .into_iter()
-        .any(BoundExpr::has_correlated_subquery)
-    {
-        return Err(unsupported(
-            "correlated subqueries are not supported in UPDATE and DELETE",
-        ));
-    }
-    Ok(())
-}
-
 /// Bind and validate a single-table `UPDATE`.
 ///
 /// Requiring a `WHERE` clause is a deliberate initial safety boundary. Full
@@ -564,10 +560,6 @@ fn analyze_update(
 ) -> Result<BoundStatement> {
     if from.is_some() {
         return Err(unsupported("UPDATE ... FROM is not supported yet"));
-    }
-
-    if returning.is_some() {
-        return Err(unsupported("UPDATE ... RETURNING is not supported yet"));
     }
 
     if conflict_action.is_some() {
@@ -626,12 +618,12 @@ fn analyze_update(
     }
 
     let filter = bind_boolean_filter(selection, &scope)?;
-    reject_correlated(bound_assignments.iter().map(|a| &a.value).chain([&filter]))?;
 
     Ok(BoundStatement::Update(BoundUpdate {
         table: bind_table_ref(table.as_ref()),
         assignments: bound_assignments,
         filter,
+        returning: bind_returning(returning, &scope)?,
     }))
 }
 
@@ -647,10 +639,6 @@ fn analyze_delete(delete: &Delete, catalog: &dyn Catalog) -> Result<BoundStateme
 
     if delete.using.is_some() {
         return Err(unsupported("DELETE ... USING is not supported yet"));
-    }
-
-    if delete.returning.is_some() {
-        return Err(unsupported("DELETE ... RETURNING is not supported yet"));
     }
 
     if !delete.order_by.is_empty() {
@@ -682,12 +670,14 @@ fn analyze_delete(delete: &Delete, catalog: &dyn Catalog) -> Result<BoundStateme
         .as_ref()
         .ok_or_else(|| unsupported("DELETE requires a WHERE clause in the current SQL version"))?;
 
-    let filter = bind_boolean_filter(selection, &Scope::for_table(catalog, table.as_ref())?)?;
-    reject_correlated([&filter])?;
+    let scope = Scope::for_table(catalog, table.as_ref())?;
+    let filter = bind_boolean_filter(selection, &scope)?;
+    let returning = bind_returning(&delete.returning, &scope)?;
 
     Ok(BoundStatement::Delete(BoundDelete {
         table: bind_table_ref(table.as_ref()),
         filter,
+        returning,
     }))
 }
 
@@ -879,11 +869,9 @@ pub(crate) fn bind_is_null_expression(
 /// Bind a scalar literal and validate integer range boundaries.
 fn bind_literal(value: &SqlValue) -> Result<BoundExpr> {
     let (value, data_type, nullable) = match value {
-        SqlValue::Number(value, _) => (
-            Value::Int(parse_integer_literal(value, false)?),
-            ExpressionType::Int,
-            false,
-        ),
+        SqlValue::Number(value, _) => {
+            return parse_number(value, false).map(BoundExpr::literal);
+        }
         SqlValue::SingleQuotedString(value) => {
             (Value::Text(value.clone()), ExpressionType::Text, false)
         }
@@ -909,33 +897,21 @@ fn bind_unary_expression(
     // including i64::MIN, remains representable.
     if let Expr::Value(SqlValue::Number(value, _)) = expression {
         match operator {
-            UnaryOperator::Minus => {
-                return Ok(BoundExpr {
-                    kind: BoundExprKind::Literal(Value::Int(parse_integer_literal(value, true)?)),
-                    data_type: ExpressionType::Int,
-                    nullable: false,
-                });
-            }
-            UnaryOperator::Plus => {
-                return Ok(BoundExpr {
-                    kind: BoundExprKind::Literal(Value::Int(parse_integer_literal(value, false)?)),
-                    data_type: ExpressionType::Int,
-                    nullable: false,
-                });
-            }
+            UnaryOperator::Minus => return parse_number(value, true).map(BoundExpr::literal),
+            UnaryOperator::Plus => return parse_number(value, false).map(BoundExpr::literal),
             _ => {}
         }
     }
 
     let expression = bind_expression(expression, scope)?;
 
+    let numeric = matches!(
+        expression.data_type,
+        ExpressionType::Int | ExpressionType::Decimal
+    );
     let (operator, data_type) = match operator {
-        UnaryOperator::Plus if expression.data_type == ExpressionType::Int => {
-            (BoundUnaryOperator::Positive, ExpressionType::Int)
-        }
-        UnaryOperator::Minus if expression.data_type == ExpressionType::Int => {
-            (BoundUnaryOperator::Negative, ExpressionType::Int)
-        }
+        UnaryOperator::Plus if numeric => (BoundUnaryOperator::Positive, expression.data_type),
+        UnaryOperator::Minus if numeric => (BoundUnaryOperator::Negative, expression.data_type),
         UnaryOperator::Not if expression.data_type == ExpressionType::Bool => {
             (BoundUnaryOperator::Not, ExpressionType::Bool)
         }
@@ -985,12 +961,18 @@ fn bind_binary_expression(
 }
 
 pub(crate) fn bind_binary(
-    left: BoundExpr,
+    mut left: BoundExpr,
     operator: &BinaryOperator,
-    right: BoundExpr,
+    mut right: BoundExpr,
 ) -> Result<BoundExpr> {
+    coerce_numeric([&mut left, &mut right]);
     let left_type = left.data_type;
     let right_type = right.data_type;
+    let number = if left_type == ExpressionType::Decimal {
+        ExpressionType::Decimal
+    } else {
+        ExpressionType::Int
+    };
 
     let (operator, data_type) = match operator {
         BinaryOperator::And => {
@@ -1002,24 +984,24 @@ pub(crate) fn bind_binary(
             (BoundBinaryOperator::Or, ExpressionType::Bool)
         }
         BinaryOperator::Plus => {
-            require_types(operator, left_type, right_type, ExpressionType::Int)?;
-            (BoundBinaryOperator::Add, ExpressionType::Int)
+            require_types(operator, left_type, right_type, number)?;
+            (BoundBinaryOperator::Add, number)
         }
         BinaryOperator::Minus => {
-            require_types(operator, left_type, right_type, ExpressionType::Int)?;
-            (BoundBinaryOperator::Subtract, ExpressionType::Int)
+            require_types(operator, left_type, right_type, number)?;
+            (BoundBinaryOperator::Subtract, number)
         }
         BinaryOperator::Multiply => {
-            require_types(operator, left_type, right_type, ExpressionType::Int)?;
-            (BoundBinaryOperator::Multiply, ExpressionType::Int)
+            require_types(operator, left_type, right_type, number)?;
+            (BoundBinaryOperator::Multiply, number)
         }
         BinaryOperator::Divide => {
-            require_types(operator, left_type, right_type, ExpressionType::Int)?;
-            (BoundBinaryOperator::Divide, ExpressionType::Int)
+            require_types(operator, left_type, right_type, number)?;
+            (BoundBinaryOperator::Divide, number)
         }
         BinaryOperator::Modulo => {
-            require_types(operator, left_type, right_type, ExpressionType::Int)?;
-            (BoundBinaryOperator::Modulo, ExpressionType::Int)
+            require_types(operator, left_type, right_type, number)?;
+            (BoundBinaryOperator::Modulo, number)
         }
         BinaryOperator::Eq => {
             require_comparable_types(operator, left_type, right_type, false)?;
@@ -1104,13 +1086,24 @@ fn require_comparable_types(
         )));
     }
 
-    if ordered && !matches!(left, ExpressionType::Int | ExpressionType::Text) {
+    if ordered
+        && !matches!(
+            left,
+            ExpressionType::Int | ExpressionType::Text | ExpressionType::Decimal
+        )
+    {
         return Err(Error::SchemaMismatch(format!(
             "operator {operator} does not support ordered comparison for {left}"
         )));
     }
 
     Ok(())
+}
+
+fn assignable(found: ExpressionType, column: DataType) -> bool {
+    found == ExpressionType::Null
+        || found == column.into()
+        || (found == ExpressionType::Int && matches!(column, DataType::Decimal { .. }))
 }
 
 /// Validate that an UPDATE expression is assignable to its target column.
@@ -1128,7 +1121,7 @@ fn validate_assignment_expression(expression: &BoundExpr, column: &BoundColumnRe
 
     let expected = ExpressionType::from(column.data_type);
 
-    if expression.data_type != expected {
+    if !assignable(expression.data_type, column.data_type) {
         return Err(Error::SchemaMismatch(format!(
             "assignment for column {} requires {}, found {}",
             column.name, expected, expression.data_type
@@ -1155,16 +1148,12 @@ fn validate_assignment_expression(expression: &BoundExpr, column: &BoundColumnRe
 /// this phase.
 fn analyze_insert_literal(expression: &Expr) -> Result<Value> {
     match expression {
-        Expr::Value(SqlValue::Number(value, _)) => {
-            Ok(Value::Int(parse_integer_literal(value, false)?))
-        }
+        Expr::Value(SqlValue::Number(value, _)) => parse_number(value, false),
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
         } => match expr.as_ref() {
-            Expr::Value(SqlValue::Number(value, _)) => {
-                Ok(Value::Int(parse_integer_literal(value, true)?))
-            }
+            Expr::Value(SqlValue::Number(value, _)) => parse_number(value, true),
             _ => Err(unsupported(
                 "INSERT supports unary minus only on integer literals",
             )),
@@ -1173,9 +1162,7 @@ fn analyze_insert_literal(expression: &Expr) -> Result<Value> {
             op: UnaryOperator::Plus,
             expr,
         } => match expr.as_ref() {
-            Expr::Value(SqlValue::Number(value, _)) => {
-                Ok(Value::Int(parse_integer_literal(value, false)?))
-            }
+            Expr::Value(SqlValue::Number(value, _)) => parse_number(value, false),
             _ => Err(unsupported(
                 "INSERT supports unary plus only on integer literals",
             )),
@@ -1187,6 +1174,19 @@ fn analyze_insert_literal(expression: &Expr) -> Result<Value> {
             "INSERT values must be literals, found: {other}"
         ))),
     }
+}
+
+fn parse_number(value: &str, negative: bool) -> Result<Value> {
+    if !value.contains('.') {
+        return parse_integer_literal(value, negative).map(Value::Int);
+    }
+    let decimal = Decimal::parse(value)
+        .ok_or_else(|| Error::SchemaMismatch(format!("invalid DECIMAL literal: {value}")))?;
+    Ok(Value::Decimal(if negative {
+        Decimal::ZERO.checked_sub(decimal).unwrap_or(decimal)
+    } else {
+        decimal
+    }))
 }
 
 /// Parse an integer literal across the complete signed i64 range.
@@ -1227,6 +1227,11 @@ fn validate_value_for_bound_column(value: &Value, column: &BoundColumnRef) -> Re
         Value::Int(_) if column.data_type == DataType::Int => Ok(()),
         Value::Text(_) if column.data_type == DataType::Text => Ok(()),
         Value::Bool(_) if column.data_type == DataType::Bool => Ok(()),
+        Value::Int(_) | Value::Decimal(_)
+            if matches!(column.data_type, DataType::Decimal { .. }) =>
+        {
+            Ok(())
+        }
         _ => Err(Error::SchemaMismatch(format!(
             "value for column {} does not match type {:?}",
             column.name, column.data_type
@@ -1237,7 +1242,26 @@ fn validate_value_for_bound_column(value: &Value, column: &BoundColumnRef) -> Re
 /// Convert one supported SQL DDL type into RagnorDB's catalog type.
 pub(crate) fn analyze_data_type(data_type: &SqlDataType) -> Result<DataType> {
     match data_type {
-        SqlDataType::Int(_) | SqlDataType::Integer(_) => Ok(DataType::Int),
+        SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::BigInt(_) => Ok(DataType::Int),
+        SqlDataType::Decimal(info) | SqlDataType::Numeric(info) | SqlDataType::Dec(info) => {
+            let (precision, scale) = match info {
+                ExactNumberInfo::None => return Ok(ANY_DECIMAL),
+                ExactNumberInfo::Precision(precision) => (*precision, 0),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
+            };
+            if precision == 0
+                || precision > u64::from(MAX_DECIMAL_PRECISION)
+                || scale > precision.min(u64::from(MAX_DECIMAL_SCALE))
+            {
+                return Err(unsupported(format!(
+                    "DECIMAL supports up to {MAX_DECIMAL_PRECISION} digits with {MAX_DECIMAL_SCALE} after the point"
+                )));
+            }
+            Ok(DataType::Decimal {
+                precision: precision as u8,
+                scale: scale as u8,
+            })
+        }
         SqlDataType::Text => Ok(DataType::Text),
         SqlDataType::Bool | SqlDataType::Boolean => Ok(DataType::Bool),
         other => Err(unsupported(format!("unsupported data type: {other}"))),
@@ -1361,13 +1385,12 @@ fn reject_insert_features(insert: &sqlparser::ast::Insert) -> Result<()> {
         || insert.partitioned.is_some()
         || !insert.after_columns.is_empty()
         || insert.table
-        || insert.returning.is_some()
         || insert.replace_into
         || insert.priority.is_some()
         || insert.insert_alias.is_some()
     {
         return Err(unsupported(
-            "INSERT modifiers, aliases, partitions, and RETURNING are not supported yet",
+            "INSERT modifiers, aliases, and partitions are not supported yet",
         ));
     }
 
@@ -2082,16 +2105,6 @@ mod tests {
     }
 
     #[test]
-    fn reject_update_returning() {
-        let catalog = make_catalog();
-        let statement = parse("UPDATE users SET name = 'Grace' WHERE id = 1 RETURNING name");
-
-        let error = analyze(&statement, &catalog).unwrap_err();
-
-        assert!(error.to_string().contains("RETURNING"));
-    }
-
-    #[test]
     fn analyze_delete_success() {
         let catalog = make_catalog();
         let statement = parse("DELETE FROM users WHERE id = 1");
@@ -2140,16 +2153,6 @@ mod tests {
                 .to_string()
                 .contains("WHERE expression must evaluate to BOOL")
         );
-    }
-
-    #[test]
-    fn reject_delete_returning() {
-        let catalog = make_catalog();
-        let statement = parse("DELETE FROM users WHERE id = 1 RETURNING id");
-
-        let error = analyze(&statement, &catalog).unwrap_err();
-
-        assert!(error.to_string().contains("RETURNING"));
     }
 
     #[test]

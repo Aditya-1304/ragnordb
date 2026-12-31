@@ -34,6 +34,7 @@
 use ragnordb_common::{
     Error, Result,
     codec::Value,
+    decimal::Decimal,
     ids::{RowKey, TableId},
 };
 
@@ -42,11 +43,13 @@ const ROW_KEY_NAMESPACE: u8 = 0x01;
 const KEY_TAG_INT: u8 = 0x10;
 const KEY_TAG_TEXT: u8 = 0x20;
 const KEY_TAG_BOOL: u8 = 0x30;
+const KEY_TAG_DECIMAL: u8 = 0x40;
 
 const TEXT_ESCAPE: u8 = 0x00;
 const TEXT_TERMINATOR: u8 = 0x00;
 const TEXT_ESCAPED_ZERO: u8 = 0xff;
 
+const DECIMAL_SIGN_BIT: u128 = 1_u128 << 127;
 const SIGN_BIT: u64 = 1_u64 << 63;
 const ROW_KEY_HEADER_LENGTH: usize = 1 + 8;
 
@@ -195,6 +198,12 @@ fn encode_primary_key_value(value: &Value, output: &mut Vec<u8>) -> Result<()> {
             output.push(u8::from(*value));
         }
 
+        Value::Decimal(value) => {
+            output.push(KEY_TAG_DECIMAL);
+            let ordered = (value.raw() as u128) ^ DECIMAL_SIGN_BIT;
+            output.extend_from_slice(&ordered.to_be_bytes());
+        }
+
         Value::Null => {
             return Err(invalid_key("NULL cannot be encoded as a primary-key value"));
         }
@@ -227,6 +236,13 @@ fn decode_primary_key_value(decoder: &mut KeyDecoder<'_>) -> Result<Value> {
                 1 => Ok(Value::Bool(true)),
                 other => Err(corrupt_key(format!("invalid BOOL key payload {other}"))),
             }
+        }
+
+        KEY_TAG_DECIMAL => {
+            let mut encoded = [0_u8; 16];
+            encoded.copy_from_slice(decoder.read_exact(16)?);
+            let raw = (u128::from_be_bytes(encoded) ^ DECIMAL_SIGN_BIT) as i128;
+            Ok(Value::Decimal(Decimal::from_raw(raw)))
         }
 
         tag => Err(corrupt_key(format!("unknown primary-key tag 0x{tag:02x}"))),

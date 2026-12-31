@@ -4,8 +4,8 @@ use std::{
 };
 
 use ragnordb_sql::{
-    AggregateFunction, BoundAggregate, BoundGrouping, BoundQuery, BoundRelation, JoinKind,
-    QueryBody, RelationSource, SelectBody, SetOperation, SortKey, SubqueryKind,
+    AggregateFunction, BoundGrouping, BoundQuery, BoundRelation, JoinKind, KeyedRows, KeyedValues,
+    QueryBody, RelationSource, RowLock, SelectBody, SetOperation, SortKey, SubqueryKind,
 };
 
 use super::{expression::evaluate_filter, *};
@@ -14,14 +14,26 @@ const MAX_LOOKUP_ROWS: usize = MAX_LISTED_KEYS;
 const MAX_LOOKUP_RANGES: usize = 256;
 
 type Emit<'a> = dyn FnMut(Row) -> Result<bool> + 'a;
-type Evaluate<'a> = dyn FnMut(&BoundExpr, &Row) -> Result<Value> + 'a;
+pub(super) type Evaluate<'a> = dyn FnMut(&BoundExpr, &Row) -> Result<Value> + 'a;
 
 pub(super) struct QueryEnv<'a> {
     pub(super) transaction: &'a mut Transaction,
     pub(super) context: Option<&'a mut TabletRequestContext>,
+    working: HashMap<usize, Vec<Row>>,
 }
 
-impl QueryEnv<'_> {
+impl<'a> QueryEnv<'a> {
+    pub(super) fn new(
+        transaction: &'a mut Transaction,
+        context: Option<&'a mut TabletRequestContext>,
+    ) -> Self {
+        Self {
+            transaction,
+            context,
+            working: HashMap::new(),
+        }
+    }
+
     fn memory(&self) -> Option<Arc<MemoryCharge>> {
         self.context
             .as_deref()
@@ -99,7 +111,14 @@ impl Sorter<'_> {
             self.buffer.rows.sort_by(|left, right| {
                 order
                     .iter()
-                    .map(|key| compare(&left.values[key.ordinal], &right.values[key.ordinal], key))
+                    .map(|key| {
+                        compare(
+                            &left.values[key.ordinal],
+                            &right.values[key.ordinal],
+                            key.descending,
+                            key.nulls_first,
+                        )
+                    })
                     .find(|ordering| ordering.is_ne())
                     .unwrap_or(Ordering::Equal)
             });
@@ -112,33 +131,44 @@ impl Sorter<'_> {
     }
 }
 
-fn compare(left: &Value, right: &Value, key: &SortKey) -> Ordering {
+pub(super) fn compare(
+    left: &Value,
+    right: &Value,
+    descending: bool,
+    nulls_first: bool,
+) -> Ordering {
     match (left == &Value::Null, right == &Value::Null) {
         (true, true) => Ordering::Equal,
-        (true, false) if key.nulls_first => Ordering::Less,
+        (true, false) if nulls_first => Ordering::Less,
         (true, false) => Ordering::Greater,
-        (false, true) if key.nulls_first => Ordering::Greater,
+        (false, true) if nulls_first => Ordering::Greater,
         (false, true) => Ordering::Less,
-        _ if key.descending => right.cmp(left),
+        _ if descending => right.cmp(left),
         _ => left.cmp(right),
     }
 }
 
 #[derive(Default)]
-struct Accumulator {
+pub(super) struct Accumulator {
     count: i64,
+    decimal: bool,
     sum: i128,
     best: Option<Value>,
     seen: HashSet<Value>,
 }
 
 impl Accumulator {
-    fn add(&mut self, aggregate: &BoundAggregate, value: Value) -> Result<usize> {
+    pub(super) fn add(
+        &mut self,
+        function: AggregateFunction,
+        distinct: bool,
+        value: Value,
+    ) -> Result<usize> {
         if value == Value::Null {
             return Ok(0);
         }
         let mut bytes = 0;
-        if aggregate.distinct {
+        if distinct {
             bytes = size_of::<Value>() * 2
                 + match &value {
                     Value::Text(text) => text.len(),
@@ -149,9 +179,13 @@ impl Accumulator {
             }
         }
         self.count += 1;
-        match (aggregate.function, value) {
+        match (function, value) {
             (AggregateFunction::Sum | AggregateFunction::Avg, Value::Int(value)) => {
                 self.sum += i128::from(value);
+            }
+            (AggregateFunction::Sum | AggregateFunction::Avg, Value::Decimal(value)) => {
+                self.decimal = true;
+                self.sum = self.sum.checked_add(value.raw()).ok_or_else(sum_overflow)?;
             }
             (AggregateFunction::Min, value) if self.best.as_ref().is_none_or(|b| value < *b) => {
                 self.best = Some(value);
@@ -164,20 +198,33 @@ impl Accumulator {
         Ok(bytes)
     }
 
-    fn finish(self, function: AggregateFunction) -> Result<Value> {
-        let integer = |value: i128| {
-            i64::try_from(value)
-                .map(Value::Int)
-                .map_err(|_| Error::InvalidArgument("integer overflow in SUM".to_string()))
-        };
+    pub(super) fn finish(&self, function: AggregateFunction) -> Result<Value> {
         match function {
             AggregateFunction::Count => Ok(Value::Int(self.count)),
             _ if self.count == 0 => Ok(Value::Null),
-            AggregateFunction::Sum => integer(self.sum),
-            AggregateFunction::Avg => integer(self.sum / i128::from(self.count)),
-            AggregateFunction::Min | AggregateFunction::Max => Ok(self.best.unwrap_or(Value::Null)),
+            AggregateFunction::Sum if self.decimal => {
+                Ok(Value::Decimal(Decimal::from_raw(self.sum)))
+            }
+            AggregateFunction::Sum => i64::try_from(self.sum)
+                .map(Value::Int)
+                .map_err(|_| sum_overflow()),
+            AggregateFunction::Avg => {
+                let average = if self.decimal {
+                    Decimal::from_raw(self.sum).checked_div(self.count.into())
+                } else {
+                    Decimal::ratio(self.sum, self.count)
+                };
+                average.map(Value::Decimal).ok_or_else(sum_overflow)
+            }
+            AggregateFunction::Min | AggregateFunction::Max => {
+                Ok(self.best.clone().unwrap_or(Value::Null))
+            }
         }
     }
+}
+
+fn sum_overflow() -> Error {
+    Error::InvalidArgument("numeric overflow in SUM or AVG".to_string())
 }
 
 struct Groups {
@@ -224,7 +271,7 @@ impl Groups {
                 Some(argument) => eval(argument, row)?,
                 None => Value::Int(1),
             };
-            let bytes = accumulator.add(aggregate, value)?;
+            let bytes = accumulator.add(aggregate.function, aggregate.distinct, value)?;
             self.buffer.charge(bytes)?;
         }
         Ok(())
@@ -258,15 +305,13 @@ impl Groups {
 }
 
 struct Output<'a> {
-    projection: &'a [BoundExpr],
     seen: Option<(HashSet<Vec<Value>>, Buffer)>,
     sorter: Sorter<'a>,
 }
 
 impl Output<'_> {
-    fn accept(&mut self, row: &Row, eval: &mut Evaluate) -> Result<bool> {
-        let values = self
-            .projection
+    fn accept(&mut self, projection: &[BoundExpr], row: &Row, eval: &mut Evaluate) -> Result<bool> {
+        let values = projection
             .iter()
             .map(|expression| eval(expression, row))
             .collect::<Result<Vec<_>>>()?;
@@ -371,6 +416,147 @@ fn place(relation: &BoundRelation, row: Row, width: usize) -> Row {
     Row { values }
 }
 
+struct Batched {
+    query: BoundQuery,
+    outer: Vec<BoundExpr>,
+    inner: Vec<(usize, BoundExpr)>,
+    missing: Option<(BoundGrouping, Option<BoundExpr>, BoundExpr)>,
+    skip: usize,
+    take: usize,
+}
+
+fn count_outer(expression: &BoundExpr) -> usize {
+    usize::from(matches!(expression.kind, BoundExprKind::Outer(_)))
+        + expression
+            .children()
+            .into_iter()
+            .map(count_outer)
+            .sum::<usize>()
+}
+
+fn decorrelate(query: &BoundQuery) -> Option<Batched> {
+    let mut query = query.clone();
+    let mut references = 0;
+    query.visit_outer(&mut |_| references += 1);
+    let QueryBody::Select(body) = &mut query.body else {
+        return None;
+    };
+    if query.limit == Some(0) || !body.windows.is_empty() {
+        return None;
+    }
+
+    let mut outer = Vec::new();
+    let mut inner = Vec::new();
+    for (index, relation) in body.relations.iter_mut().enumerate() {
+        if relation.join != JoinKind::Inner {
+            continue;
+        }
+        let mut conjuncts = Vec::new();
+        if let Some(filter) = relation.filter.take() {
+            filter.conjuncts(&mut conjuncts);
+        }
+        let mut kept = Vec::new();
+        for conjunct in conjuncts {
+            let pair = match &conjunct.kind {
+                BoundExprKind::Binary {
+                    left,
+                    operator: BoundBinaryOperator::Equal,
+                    right,
+                } => {
+                    let has_column =
+                        |e: &BoundExpr| e.any(&|n| matches!(n.kind, BoundExprKind::Column(_)));
+                    let is_outer = |e: &BoundExpr| count_outer(e) > 0 && !has_column(e);
+                    let is_inner = |e: &BoundExpr| count_outer(e) == 0 && has_column(e);
+                    if conjunct.has_subquery() {
+                        None
+                    } else if is_outer(left) && is_inner(right) {
+                        Some((left, right))
+                    } else if is_outer(right) && is_inner(left) {
+                        Some((right, left))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some((outside, inside)) = pair else {
+                kept.push(conjunct);
+                continue;
+            };
+            references -= count_outer(outside);
+            let mut outside = (**outside).clone();
+            outside.visit_mut(&mut |node| {
+                if let BoundExprKind::Outer(column) = &node.kind {
+                    node.kind = BoundExprKind::Column(column.clone());
+                }
+            });
+            outer.push(outside);
+            inner.push((index, (**inside).clone()));
+        }
+        relation.filter = BoundExpr::all(kept);
+    }
+    if outer.is_empty() || references != 0 {
+        return None;
+    }
+
+    let missing = body
+        .grouping
+        .as_ref()
+        .filter(|grouping| grouping.keys.is_empty())
+        .map(|grouping| {
+            (
+                grouping.clone(),
+                body.having.clone(),
+                body.projection[0].clone(),
+            )
+        });
+    let outputs = query.columns.len();
+    for key in &mut query.order_by {
+        if key.ordinal >= outputs {
+            key.ordinal += inner.len();
+        }
+    }
+    let (skip, take) = (query.offset, query.limit.take().unwrap_or(usize::MAX));
+    query.offset = 0;
+    query.correlated = false;
+    for (relation, expression) in &inner {
+        let offset = body.relations[*relation].offset;
+        let mut key = expression.clone();
+        key.visit_mut(&mut |node| {
+            if let BoundExprKind::Column(column) = &mut node.kind {
+                column.ordinal += offset;
+            }
+        });
+        if let Some(grouping) = &mut body.grouping {
+            let ordinal = grouping.aggregates.len() + grouping.keys.len();
+            let column = BoundColumnRef {
+                table_id: TableId(0),
+                column_id: ColumnId(0),
+                ordinal,
+                name: String::new(),
+                data_type: key.data_type.into(),
+                nullable: key.nullable,
+            };
+            grouping.keys.push(key);
+            key = BoundExpr::column(column);
+        }
+        query.columns.push(QueryColumn {
+            name: String::new(),
+            data_type: key.data_type,
+            nullable: key.nullable,
+        });
+        body.projection.insert(query.columns.len() - 1, key);
+    }
+    Some(Batched {
+        query,
+        outer,
+        inner,
+        missing: missing.filter(|_| skip == 0),
+        skip,
+        take,
+    })
+}
+
 impl LocalExecutor {
     pub(super) fn execute_query(
         &self,
@@ -379,19 +565,8 @@ impl LocalExecutor {
         context: Option<&mut TabletRequestContext>,
         max_rows: usize,
     ) -> Result<ResultSet> {
-        let columns = query
-            .columns
-            .iter()
-            .map(|column| ResultColumn {
-                name: column.name.clone(),
-                data_type: column.data_type.into(),
-                nullable: column.nullable,
-            })
-            .collect();
-        let mut env = QueryEnv {
-            transaction,
-            context,
-        };
+        let columns = result_columns(&query.columns);
+        let mut env = QueryEnv::new(transaction, context);
         let rows = self.run_query(query, &mut env)?;
         if rows.len() > max_rows {
             ensure_result_row_limit(rows.len())?;
@@ -412,6 +587,7 @@ impl LocalExecutor {
             order_by,
             limit,
             offset,
+            locks,
             ..
         } = query;
         if limit == Some(0) {
@@ -425,6 +601,29 @@ impl LocalExecutor {
         };
         let rows = match body {
             QueryBody::Select(body) => self.run_select(*body, sorter, env)?,
+            QueryBody::Working(id) => env.working.get(&id).cloned().unwrap_or_default(),
+            QueryBody::Recursive {
+                id,
+                all,
+                base,
+                step,
+            } => {
+                let mut seen = HashSet::new();
+                let mut working = self.run_query(*base, env)?;
+                loop {
+                    working.retain(|row| all || seen.insert(row.values.clone()));
+                    if working.is_empty() {
+                        break;
+                    }
+                    for row in &working {
+                        sorter.buffer.push(row.clone())?;
+                    }
+                    env.working.insert(id, working);
+                    working = self.run_query((*step).clone(), env)?;
+                }
+                env.working.remove(&id);
+                sorter.finish()
+            }
             QueryBody::Set {
                 operation,
                 all,
@@ -460,10 +659,36 @@ impl LocalExecutor {
             .skip(offset)
             .take(limit.unwrap_or(usize::MAX))
             .collect::<Vec<_>>();
+        for lock in &locks {
+            self.lock_rows(lock, &rows, env)?;
+        }
         for row in &mut rows {
             row.values.truncate(columns.len());
         }
         Ok(rows)
+    }
+
+    fn lock_rows(&self, lock: &RowLock, rows: &[Row], env: &mut QueryEnv) -> Result<()> {
+        let schema = self.resolve_table(&lock.table)?;
+        let mut locked = BTreeMap::new();
+        for row in rows {
+            let row = Row {
+                values: row.values[lock.start..lock.start + lock.width].to_vec(),
+            };
+            if row.values.iter().all(|value| *value == Value::Null) {
+                continue;
+            }
+            let key = row_key_for_constructed_row(schema.as_ref(), &row)?;
+            let encoded = ragnordb_storage::key::encode_row_key(&key)?;
+            if env.transaction.pending_write(&encoded).is_none() {
+                locked.insert(key, row);
+            }
+        }
+        let mutations = locked
+            .into_iter()
+            .map(|(key, row)| RowMutation::Put { key, row })
+            .collect();
+        self.buffer_mutations(schema.id, mutations, env.transaction)
     }
 
     fn run_select(
@@ -478,21 +703,39 @@ impl LocalExecutor {
         if self.scan_is_ordered(&body, sorter.order)? {
             sorter.order = &[];
         }
-        let expected = sorter
-            .needed
-            .filter(|_| sorter.order.is_empty() && body.grouping.is_none() && !body.distinct);
         let SelectBody {
             relations,
             width,
-            filter,
-            grouping,
-            having,
-            projection,
+            mut filter,
+            mut grouping,
+            mut having,
+            mut windows,
+            mut projection,
             distinct,
-        } = &body;
+        } = body;
+        let direct = grouping.is_none() && windows.is_empty();
+        let expected = sorter
+            .needed
+            .filter(|_| sorter.order.is_empty() && direct && !distinct);
+
+        let mut row_expressions = filter.iter_mut().collect::<Vec<_>>();
+        if let Some(grouping) = &mut grouping {
+            row_expressions.extend(&mut grouping.keys);
+            row_expressions.extend(grouping.aggregates.iter_mut().flat_map(|a| &mut a.argument));
+        } else if direct {
+            row_expressions.extend(&mut projection);
+        }
+        let source = if row_expressions.iter().any(|e| e.has_subquery()) {
+            let rows = self.collect_relations(&relations, width, None, env)?.0;
+            for expression in row_expressions {
+                self.batch_subqueries(expression, rows.iter(), env)?;
+            }
+            Some(rows)
+        } else {
+            None
+        };
 
         let mut output = Output {
-            projection,
             seen: distinct.then(|| (HashSet::new(), Buffer::new(env.memory()))),
             sorter,
         };
@@ -501,56 +744,206 @@ impl LocalExecutor {
             accumulators: Vec::new(),
             buffer: Buffer::new(env.memory()),
         });
+        let mut collected = Buffer::new(env.memory());
         let mut accept = |row: Row, eval: &mut Evaluate| -> Result<bool> {
-            if let Some(filter) = filter
+            if let Some(filter) = &filter
                 && eval(filter, &row)? != Value::Bool(true)
             {
                 return Ok(true);
             }
-            match (&mut groups, grouping) {
-                (Some(groups), Some(grouping)) => {
-                    groups.add(grouping, &row, eval)?;
-                    Ok(true)
-                }
-                _ => output.accept(&row, eval),
+            if let (Some(groups), Some(grouping)) = (&mut groups, &grouping) {
+                groups.add(grouping, &row, eval)?;
+            } else if direct {
+                return output.accept(&projection, &row, eval);
+            } else {
+                collected.push(row)?;
             }
+            Ok(true)
         };
-
-        let row_expressions = filter.iter().chain(match grouping {
-            Some(grouping) => grouping
-                .keys
-                .iter()
-                .chain(grouping.aggregates.iter().flat_map(|a| &a.argument))
-                .collect::<Vec<_>>(),
-            None => projection.iter().collect(),
-        });
-        if row_expressions.into_iter().any(BoundExpr::has_subquery) {
-            let rows = self.collect_relations(relations, *width, None, env)?.0;
-            for row in rows {
-                if !accept(row, &mut |e, row| self.evaluate_correlated(e, row, env))? {
-                    break;
+        match source {
+            Some(rows) => {
+                for row in rows {
+                    if !accept(row, &mut |e, row| self.evaluate_correlated(e, row, env))? {
+                        break;
+                    }
                 }
             }
-        } else {
-            self.run_relations(relations, *width, expected, env, &mut |row| {
-                accept(row, &mut |e, row| evaluate(e, row))
-            })?;
+            None => {
+                self.run_relations(&relations, width, expected, env, &mut |row| {
+                    accept(row, &mut |e, row| evaluate(e, row))
+                })?;
+            }
+        }
+        if direct {
+            return Ok(output.sorter.finish());
         }
 
-        if let (Some(groups), Some(grouping)) = (groups, grouping) {
+        let mut rows = match (groups, &grouping) {
+            (Some(groups), Some(grouping)) => groups.finish(grouping)?,
+            _ => collected.rows,
+        };
+        if let Some(having) = &mut having {
+            self.batch_subqueries(having, rows.iter(), env)?;
+            let mut kept = Vec::new();
+            for row in rows {
+                if self.evaluate_correlated(having, &row, env)? == Value::Bool(true) {
+                    kept.push(row);
+                }
+            }
+            rows = kept;
+        }
+        let mut outputs = Vec::with_capacity(windows.len());
+        for window in &mut windows {
+            for expression in window.expressions_mut() {
+                self.batch_subqueries(expression, rows.iter(), env)?;
+            }
             let mut eval = |e: &BoundExpr, row: &Row| self.evaluate_correlated(e, row, env);
-            for row in groups.finish(grouping)? {
-                if let Some(having) = having
-                    && eval(having, &row)? != Value::Bool(true)
-                {
-                    continue;
-                }
-                if !output.accept(&row, &mut eval)? {
-                    break;
-                }
+            outputs.push(window::evaluate_window(window, &rows, &mut eval)?);
+        }
+        for values in outputs {
+            for (row, value) in rows.iter_mut().zip(values) {
+                row.values.push(value);
+            }
+        }
+        for expression in &mut projection {
+            self.batch_subqueries(expression, rows.iter(), env)?;
+        }
+        for row in rows {
+            let mut eval = |e: &BoundExpr, row: &Row| self.evaluate_correlated(e, row, env);
+            if !output.accept(&projection, &row, &mut eval)? {
+                break;
             }
         }
         Ok(output.sorter.finish())
+    }
+
+    pub(super) fn batch_subqueries<'r>(
+        &self,
+        expression: &mut BoundExpr,
+        rows: impl ExactSizeIterator<Item = &'r Row> + Clone,
+        env: &mut QueryEnv,
+    ) -> Result<()> {
+        if !expression.has_subquery() || rows.len() == 0 {
+            return Ok(());
+        }
+        for child in expression.children_mut() {
+            self.batch_subqueries(child, rows.clone(), env)?;
+        }
+        let BoundExprKind::Subquery { kind, query } = &expression.kind else {
+            return Ok(());
+        };
+        let Some(batched) = decorrelate(query) else {
+            return Ok(());
+        };
+        let Batched {
+            mut query,
+            outer,
+            inner,
+            missing,
+            skip,
+            take,
+        } = batched;
+        let QueryBody::Select(body) = &mut query.body else {
+            return Ok(());
+        };
+        if rows.len() <= MAX_LOOKUP_RANGES && self.scans_key_prefix(body, &inner)? {
+            return Ok(());
+        }
+
+        for (outer, (relation, inner)) in outer.iter().zip(&inner) {
+            let mut values = HashSet::new();
+            for row in rows.clone() {
+                values.insert(evaluate(outer, row)?);
+                if values.len() > MAX_LOOKUP_ROWS {
+                    break;
+                }
+            }
+            if values.len() <= MAX_LOOKUP_ROWS {
+                let listed = BoundExpr::new(
+                    BoundExprKind::InSet {
+                        expression: Box::new(inner.clone()),
+                        values: Arc::new(values),
+                    },
+                    ExpressionType::Bool,
+                    true,
+                );
+                let filter = &mut body.relations[*relation].filter;
+                *filter = BoundExpr::all(filter.take().into_iter().chain([listed]));
+            }
+        }
+
+        let missing = match missing {
+            Some((mut grouping, having, mut value)) => {
+                for aggregate in &mut grouping.aggregates {
+                    aggregate.argument = None;
+                }
+                let values = grouping
+                    .aggregates
+                    .iter()
+                    .map(|a| Accumulator::default().finish(a.function))
+                    .collect::<Result<_>>()?;
+                let row = Row { values };
+                self.resolve_subqueries(&mut value, None, env)?;
+                let kept = match having {
+                    Some(mut having) => {
+                        self.resolve_subqueries(&mut having, None, env)?;
+                        evaluate(&having, &row)? == Value::Bool(true)
+                    }
+                    None => true,
+                };
+                if kept {
+                    KeyedValues {
+                        values: HashSet::from([evaluate(&value, &row)?]),
+                        rows: 1,
+                    }
+                } else {
+                    KeyedValues::default()
+                }
+            }
+            None => KeyedValues::default(),
+        };
+        let key_start = query.columns.len() - outer.len();
+        let mut groups = HashMap::<_, (usize, KeyedValues)>::new();
+        for mut row in self.run_query(query, env)? {
+            let key = row.values.split_off(key_start);
+            if key.contains(&Value::Null) {
+                continue;
+            }
+            let (seen, group) = groups.entry(key).or_insert_with(Default::default);
+            *seen += 1;
+            if *seen <= skip || *seen - skip > take {
+                continue;
+            }
+            group.rows += 1;
+            group.values.extend(row.values.into_iter().next());
+        }
+        let groups = groups
+            .into_iter()
+            .map(|(key, (_, group))| (key, group))
+            .collect();
+        let kind = kind.clone();
+        expression.kind = BoundExprKind::Keyed {
+            kind,
+            keys: outer,
+            table: Arc::new(KeyedRows { groups, missing }),
+        };
+        Ok(())
+    }
+
+    fn scans_key_prefix(&self, body: &SelectBody, inner: &[(usize, BoundExpr)]) -> Result<bool> {
+        for (relation, inner) in inner {
+            let (RelationSource::Table(table), BoundExprKind::Column(column)) =
+                (&body.relations[*relation].source, &inner.kind)
+            else {
+                continue;
+            };
+            let schema = self.resolve_table(table)?;
+            let primary_key = &schema.primary_key_column_ids;
+            if primary_key.len() > 1 && primary_key[0] == column.column_id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn scan_is_ordered(&self, body: &SelectBody, order: &[SortKey]) -> Result<bool> {
@@ -800,7 +1193,7 @@ impl LocalExecutor {
         Ok(finished)
     }
 
-    fn evaluate_correlated(
+    pub(super) fn evaluate_correlated(
         &self,
         expression: &BoundExpr,
         row: &Row,

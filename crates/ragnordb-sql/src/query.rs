@@ -10,10 +10,11 @@ use ragnordb_common::{
     ids::{ColumnId, TableId},
 };
 use sqlparser::ast::{
-    BinaryOperator, CastKind, Distinct, DuplicateTreatment, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator, OrderByExpr,
-    Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor,
-    Value as SqlValue,
+    BinaryOperator, CastKind, CeilFloorKind, Cte, DateTimeField, Distinct, DuplicateTreatment,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint,
+    JoinOperator, NonBlock, OrderByExpr, Query, Select, SelectItem, SetExpr, SetOperator,
+    SetQuantifier, TableAlias, TableFactor, Value as SqlValue, WindowFrameBound, WindowFrameUnits,
+    WindowType,
 };
 
 use crate::{
@@ -40,6 +41,7 @@ pub(crate) struct Scope<'a> {
     relations: Vec<ScopeRelation>,
     correlated: Cell<bool>,
     aggregates: RefCell<Option<Vec<BoundAggregate>>>,
+    windows: RefCell<Option<Vec<BoundWindow>>>,
 }
 
 impl<'a> Scope<'a> {
@@ -51,6 +53,7 @@ impl<'a> Scope<'a> {
             relations: Vec::new(),
             correlated: Cell::new(false),
             aggregates: RefCell::new(None),
+            windows: RefCell::new(None),
         }
     }
 
@@ -200,6 +203,8 @@ fn synthetic_column(
 
 pub(crate) fn lower_query(query: BoundQuery) -> BoundStatement {
     if let QueryBody::Select(body) = &query.body
+        && query.locks.is_empty()
+        && body.windows.is_empty()
         && query.order_by.is_empty()
         && query.limit.is_none()
         && query.offset == 0
@@ -241,7 +246,6 @@ pub(crate) fn bind_query(
     parent: Option<&Scope>,
 ) -> Result<BoundQuery> {
     if !query.limit_by.is_empty()
-        || !query.locks.is_empty()
         || query.for_clause.is_some()
         || query.settings.is_some()
         || query.format_clause.is_some()
@@ -252,19 +256,23 @@ pub(crate) fn bind_query(
         || (query.fetch.is_some() && query.limit.is_some())
     {
         return Err(unsupported(
-            "LIMIT BY, WITH TIES, row locking, and format clauses are not supported yet",
+            "LIMIT BY, WITH TIES, and format clauses are not supported yet",
         ));
     }
 
     let mut ctes = ctes.to_vec();
     if let Some(with) = &query.with {
-        if with.recursive {
-            return Err(unsupported("WITH RECURSIVE is not supported yet"));
-        }
         for cte in &with.cte_tables {
+            let name = normalize_identifier(&cte.alias.name);
+            if with.recursive
+                && let Some(bound) = bind_recursive(&name, cte, catalog, &ctes)?
+            {
+                ctes.push((name, bound));
+                continue;
+            }
             let mut bound = bind_query(&cte.query, catalog, &ctes, None)?;
             rename_columns(&mut bound.columns, &cte.alias)?;
-            ctes.push((normalize_identifier(&cte.alias.name), bound));
+            ctes.push((name, bound));
         }
     }
 
@@ -297,7 +305,165 @@ pub(crate) fn bind_query(
         bound.limit = limit.or(fetch);
         bound.offset = offset.unwrap_or(0);
     }
+    if let Some(lock) = query.locks.first() {
+        if parent.is_some()
+            || lock.of.is_some()
+            || matches!(lock.nonblock, Some(NonBlock::SkipLocked))
+        {
+            return Err(unsupported(
+                "FOR UPDATE in subqueries, with OF, or with SKIP LOCKED is not supported yet",
+            ));
+        }
+        lock_rows(&mut bound, catalog)?;
+    }
     Ok(bound)
+}
+
+fn lock_rows(query: &mut BoundQuery, catalog: &dyn Catalog) -> Result<()> {
+    let refuse =
+        || unsupported("FOR UPDATE needs a plain SELECT from tables, without grouping or DISTINCT");
+    let QueryBody::Select(body) = &mut query.body else {
+        return Err(refuse());
+    };
+    if body.grouping.is_some() || body.distinct || !body.windows.is_empty() {
+        return Err(refuse());
+    }
+    for relation in &body.relations {
+        let RelationSource::Table(table) = &relation.source else {
+            continue;
+        };
+        let schema = catalog
+            .table_by_id(table.table_id)
+            .ok_or_else(|| Error::SchemaMismatch(format!("unknown table: {}", table.name)))?;
+        query.locks.push(RowLock {
+            table: table.clone(),
+            start: body.projection.len(),
+            width: relation.width,
+        });
+        for column in &schema.columns {
+            let mut column = bind_column_ref(&schema, column)?;
+            column.ordinal += relation.offset;
+            body.projection.push(BoundExpr::column(column));
+        }
+    }
+    if query.locks.is_empty() {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+fn bind_recursive(
+    name: &str,
+    cte: &Cte,
+    catalog: &dyn Catalog,
+    ctes: &Ctes,
+) -> Result<Option<BoundQuery>> {
+    let SetExpr::SetOperation {
+        op: SetOperator::Union,
+        set_quantifier,
+        left,
+        right,
+    } = cte.query.body.as_ref()
+    else {
+        return Ok(None);
+    };
+    let mut base = match bind_body(left, &[], catalog, ctes, None) {
+        Ok(base) => base,
+        Err(_) => return Ok(None),
+    };
+    if bind_body(right, &[], catalog, ctes, None).is_ok() {
+        return Ok(None);
+    }
+    rename_columns(&mut base.columns, &cte.alias)?;
+    let id = ctes.len();
+    let mut columns = base.columns.clone();
+    for column in &mut columns {
+        column.nullable = true;
+    }
+    let query = |body, columns| BoundQuery {
+        body,
+        columns,
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        correlated: false,
+        locks: Vec::new(),
+    };
+    let mut visible = ctes.to_vec();
+    visible.push((
+        name.to_string(),
+        query(QueryBody::Working(id), columns.clone()),
+    ));
+    let mut step = bind_body(right, &[], catalog, &visible, None)?;
+    if step.columns.len() != columns.len() {
+        return Err(Error::SchemaMismatch(format!(
+            "both parts of recursive {name} must return the same number of columns"
+        )));
+    }
+    for (index, column) in columns.iter().enumerate() {
+        if unify([column.data_type, step.columns[index].data_type])? != column.data_type {
+            return Err(Error::SchemaMismatch(format!(
+                "column {} of recursive {name} changes type; add a CAST",
+                column.name
+            )));
+        }
+        coerce_output(&mut step, index, column.data_type)?;
+    }
+    if cte.query.order_by.is_some() || cte.query.limit.is_some() || cte.query.offset.is_some() {
+        return Err(unsupported(
+            "ORDER BY and LIMIT inside a recursive WITH; put them on the outer query",
+        ));
+    }
+    Ok(Some(query(
+        QueryBody::Recursive {
+            id,
+            all: matches!(set_quantifier, SetQuantifier::All),
+            base: Box::new(base),
+            step: Box::new(step),
+        },
+        columns,
+    )))
+}
+
+pub(crate) fn coerce_numeric<'a>(expressions: impl IntoIterator<Item = &'a mut BoundExpr>) {
+    let expressions = expressions.into_iter().collect::<Vec<_>>();
+    if expressions
+        .iter()
+        .any(|expression| expression.data_type == ExpressionType::Decimal)
+    {
+        expressions.into_iter().for_each(to_decimal);
+    }
+}
+
+fn to_decimal(expression: &mut BoundExpr) {
+    if expression.data_type != ExpressionType::Int {
+        return;
+    }
+    expression.data_type = ExpressionType::Decimal;
+    if let BoundExprKind::Literal(Value::Int(value)) = expression.kind {
+        expression.kind = BoundExprKind::Literal(Value::Decimal(value.into()));
+        return;
+    }
+    let mut inner = expression.clone();
+    inner.data_type = ExpressionType::Int;
+    expression.kind = BoundExprKind::Function {
+        function: ScalarFunction::Cast(ANY_DECIMAL),
+        arguments: vec![inner],
+    };
+}
+
+fn coerce_output(query: &mut BoundQuery, index: usize, target: ExpressionType) -> Result<()> {
+    if target != ExpressionType::Decimal || query.columns[index].data_type != ExpressionType::Int {
+        return Ok(());
+    }
+    let QueryBody::Select(body) = &mut query.body else {
+        return Err(Error::SchemaMismatch(
+            "values must have one type, found INT and DECIMAL; add a CAST".to_string(),
+        ));
+    };
+    to_decimal(&mut body.projection[index]);
+    query.columns[index].data_type = target;
+    Ok(())
 }
 
 fn row_count(expression: &Expr) -> Result<Option<usize>> {
@@ -358,8 +524,8 @@ fn bind_body(
                     "INTERSECT ALL and EXCEPT ALL are not supported yet",
                 ));
             }
-            let left = bind_body(left, &[], catalog, ctes, parent)?;
-            let right = bind_body(right, &[], catalog, ctes, parent)?;
+            let mut left = bind_body(left, &[], catalog, ctes, parent)?;
+            let mut right = bind_body(right, &[], catalog, ctes, parent)?;
             if left.columns.len() != right.columns.len() {
                 return Err(Error::SchemaMismatch(format!(
                     "{op} requires the same number of columns, found {} and {}",
@@ -378,8 +544,13 @@ fn bind_body(
                         nullable: left.nullable || right.nullable,
                     })
                 })
-                .collect::<Result<_>>()?;
+                .collect::<Result<Vec<_>>>()?;
+            for (index, column) in columns.iter().enumerate() {
+                coerce_output(&mut left, index, column.data_type)?;
+                coerce_output(&mut right, index, column.data_type)?;
+            }
             BoundQuery {
+                locks: Vec::new(),
                 correlated: left.correlated || right.correlated,
                 body: QueryBody::Set {
                     operation,
@@ -625,9 +796,156 @@ fn bind_select(
     }
 
     *scope.aggregates.borrow_mut() = Some(Vec::new());
+    *scope.windows.borrow_mut() = Some(Vec::new());
+    let (mut projection, columns) = bind_projection(&select.projection, &scope)?;
+    let windows = scope.windows.take();
+
+    let mut keys = Vec::new();
+    match &select.group_by {
+        GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => {
+            for expression in expressions {
+                let ordinal = match expression {
+                    Expr::Identifier(name)
+                        if scope.find(None, &normalize_identifier(name))?.is_some() =>
+                    {
+                        None
+                    }
+                    other => output_ordinal(other, &columns)?,
+                };
+                let key = match ordinal {
+                    Some(ordinal) => projection[ordinal].clone(),
+                    None => bind_expression(expression, &scope)?,
+                };
+                if key.any(&|node| {
+                    matches!(
+                        node.kind,
+                        BoundExprKind::Aggregate(_) | BoundExprKind::Window(_)
+                    )
+                }) {
+                    return Err(Error::InvalidArgument(
+                        "GROUP BY cannot contain aggregate or window functions".to_string(),
+                    ));
+                }
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        _ => {
+            return Err(unsupported(
+                "GROUP BY ALL, ROLLUP, and CUBE are not supported yet",
+            ));
+        }
+    }
+
+    let mut having = select
+        .having
+        .as_ref()
+        .map(|having| bind_boolean_filter(having, &scope))
+        .transpose()?;
+
+    let distinct = select.distinct.is_some();
+    *scope.windows.borrow_mut() = windows;
+    let mut sort_keys = Vec::new();
+    for key in order_by {
+        let ordinal = match output_ordinal(&key.expr, &columns)? {
+            Some(ordinal) => ordinal,
+            None => {
+                let expression = bind_expression(&key.expr, &scope)?;
+                match projection.iter().position(|output| *output == expression) {
+                    Some(ordinal) => ordinal,
+                    None if distinct => {
+                        return Err(Error::InvalidArgument(
+                            "with SELECT DISTINCT, ORDER BY expressions must be in the select list"
+                                .to_string(),
+                        ));
+                    }
+                    None => {
+                        projection.push(expression);
+                        projection.len() - 1
+                    }
+                }
+            }
+        };
+        sort_keys.push(sort_key(key, ordinal));
+    }
+
+    let aggregates = scope.aggregates.take().unwrap_or_default();
+    let mut windows = scope.windows.take().unwrap_or_default();
+    let grouping = if keys.is_empty() && aggregates.is_empty() && having.is_none() {
+        None
+    } else {
+        for expression in projection
+            .iter_mut()
+            .chain(&mut having)
+            .chain(windows.iter_mut().flat_map(BoundWindow::expressions_mut))
+        {
+            regroup(expression, &mut keys, aggregates.len(), &scope)?;
+        }
+        Some(BoundGrouping { keys, aggregates })
+    };
+
+    let width = scope.width();
+    let window_start = grouping
+        .as_ref()
+        .map_or(width, |g| g.aggregates.len() + g.keys.len());
+    for expression in &mut projection {
+        expression.visit_mut(&mut |node| {
+            if let BoundExprKind::Window(index) = node.kind {
+                node.kind = BoundExprKind::Column(synthetic_column(
+                    String::new(),
+                    window_start + index,
+                    node.data_type,
+                    node.nullable,
+                ));
+            }
+        });
+    }
+    let (relations, filter) = place_conjuncts(items, where_conjuncts, on_conjuncts, &scope);
+    Ok(BoundQuery {
+        body: QueryBody::Select(Box::new(SelectBody {
+            relations,
+            width,
+            filter,
+            grouping,
+            having,
+            windows,
+            projection,
+            distinct,
+        })),
+        columns,
+        order_by: sort_keys,
+        limit: None,
+        offset: 0,
+        correlated: scope.correlated.get(),
+        locks: Vec::new(),
+    })
+}
+
+pub(crate) fn bind_returning(
+    items: &Option<Vec<SelectItem>>,
+    scope: &Scope,
+) -> Result<Option<Returning>> {
+    let Some(items) = items else {
+        return Ok(None);
+    };
+    let (projection, columns) = bind_projection(items, scope)?;
+    if projection.iter().any(BoundExpr::has_subquery) {
+        return Err(unsupported("subqueries are not supported in RETURNING"));
+    }
+    Ok(Some(Returning {
+        projection,
+        columns,
+    }))
+}
+
+fn bind_projection(
+    items: &[SelectItem],
+    scope: &Scope,
+) -> Result<(Vec<BoundExpr>, Vec<QueryColumn>)> {
     let mut projection = Vec::new();
     let mut columns = Vec::new();
-    for item in &select.projection {
+    for item in items {
         let wildcard = match item {
             SelectItem::Wildcard(options) if wildcard_options_are_empty(options) => None,
             SelectItem::QualifiedWildcard(name, options) if wildcard_options_are_empty(options) => {
@@ -638,7 +956,7 @@ fn bind_select(
                     &mut projection,
                     &mut columns,
                     output_name(expression),
-                    bind_expression(expression, &scope)?,
+                    bind_expression(expression, scope)?,
                 );
                 continue;
             }
@@ -647,7 +965,7 @@ fn bind_select(
                     &mut projection,
                     &mut columns,
                     normalize_identifier(alias),
-                    bind_expression(expr, &scope)?,
+                    bind_expression(expr, scope)?,
                 );
                 continue;
             }
@@ -680,99 +998,7 @@ fn bind_select(
             )));
         }
     }
-
-    let mut keys = Vec::new();
-    match &select.group_by {
-        GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => {
-            for expression in expressions {
-                let ordinal = match expression {
-                    Expr::Identifier(name)
-                        if scope.find(None, &normalize_identifier(name))?.is_some() =>
-                    {
-                        None
-                    }
-                    other => output_ordinal(other, &columns)?,
-                };
-                let key = match ordinal {
-                    Some(ordinal) => projection[ordinal].clone(),
-                    None => bind_expression(expression, &scope)?,
-                };
-                if key.any(&|node| matches!(node.kind, BoundExprKind::Aggregate(_))) {
-                    return Err(Error::InvalidArgument(
-                        "GROUP BY cannot contain aggregate functions".to_string(),
-                    ));
-                }
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
-        }
-        _ => {
-            return Err(unsupported(
-                "GROUP BY ALL, ROLLUP, and CUBE are not supported yet",
-            ));
-        }
-    }
-
-    let mut having = select
-        .having
-        .as_ref()
-        .map(|having| bind_boolean_filter(having, &scope))
-        .transpose()?;
-
-    let distinct = select.distinct.is_some();
-    let mut sort_keys = Vec::new();
-    for key in order_by {
-        let ordinal = match output_ordinal(&key.expr, &columns)? {
-            Some(ordinal) => ordinal,
-            None => {
-                let expression = bind_expression(&key.expr, &scope)?;
-                match projection.iter().position(|output| *output == expression) {
-                    Some(ordinal) => ordinal,
-                    None if distinct => {
-                        return Err(Error::InvalidArgument(
-                            "with SELECT DISTINCT, ORDER BY expressions must be in the select list"
-                                .to_string(),
-                        ));
-                    }
-                    None => {
-                        projection.push(expression);
-                        projection.len() - 1
-                    }
-                }
-            }
-        };
-        sort_keys.push(sort_key(key, ordinal));
-    }
-
-    let aggregates = scope.aggregates.take().unwrap_or_default();
-    let grouping = if keys.is_empty() && aggregates.is_empty() && having.is_none() {
-        None
-    } else {
-        for expression in projection.iter_mut().chain(&mut having) {
-            regroup(expression, &mut keys, aggregates.len(), &scope)?;
-        }
-        Some(BoundGrouping { keys, aggregates })
-    };
-
-    let width = scope.width();
-    let (relations, filter) = place_conjuncts(items, where_conjuncts, on_conjuncts, &scope);
-    Ok(BoundQuery {
-        body: QueryBody::Select(Box::new(SelectBody {
-            relations,
-            width,
-            filter,
-            grouping,
-            having,
-            projection,
-            distinct,
-        })),
-        columns,
-        order_by: sort_keys,
-        limit: None,
-        offset: 0,
-        correlated: scope.correlated.get(),
-    })
+    Ok((projection, columns))
 }
 
 fn push_output(
@@ -1082,6 +1308,12 @@ fn unify(types: impl IntoIterator<Item = ExpressionType>) -> Result<ExpressionTy
     for data_type in types {
         if found == ExpressionType::Null {
             found = data_type;
+        } else if matches!(
+            (found, data_type),
+            (ExpressionType::Int, ExpressionType::Decimal)
+                | (ExpressionType::Decimal, ExpressionType::Int)
+        ) {
+            found = ExpressionType::Decimal;
         } else if data_type != ExpressionType::Null && data_type != found {
             return Err(Error::SchemaMismatch(format!(
                 "values must have one type, found {found} and {data_type}"
@@ -1106,16 +1338,27 @@ fn negate(expression: BoundExpr, negated: bool) -> BoundExpr {
     )
 }
 
-fn call(function: ScalarFunction, arguments: Vec<BoundExpr>) -> Result<BoundExpr> {
-    use ExpressionType::{Bool, Int, Text};
+fn call(function: ScalarFunction, mut arguments: Vec<BoundExpr>) -> Result<BoundExpr> {
+    use ExpressionType::{Bool, Decimal, Int, Text};
     use ScalarFunction as F;
 
+    if matches!(
+        function,
+        F::Coalesce | F::Greatest | F::Least | F::NullIf | F::NotDistinct
+    ) {
+        coerce_numeric(&mut arguments);
+    }
     let any_nullable = arguments.iter().any(|argument| argument.nullable);
     let same = || unify(arguments.iter().map(|argument| argument.data_type));
     let (expected, data_type, nullable): (&[&[ExpressionType]], _, _) = match function {
         F::Lower | F::Upper | F::Trim => (&[&[Text]], Text, any_nullable),
         F::Length => (&[&[Text]], Int, any_nullable),
-        F::Abs => (&[&[Int]], Int, any_nullable),
+        F::Abs | F::Floor | F::Ceil => (&[&[Int], &[Decimal]], same()?, any_nullable),
+        F::Round => (
+            &[&[Int], &[Decimal], &[Int, Int], &[Decimal, Int]],
+            arguments.first().map_or(Int, |a| a.data_type),
+            any_nullable,
+        ),
         F::Substring => (&[&[Text, Int], &[Text, Int, Int]], Text, any_nullable),
         F::Replace => (&[&[Text, Text, Text]], Text, any_nullable),
         F::Like | F::ILike => (&[&[Text, Text]], Bool, any_nullable),
@@ -1181,71 +1424,6 @@ fn subquery(kind: SubqueryKind, query: BoundQuery, data_type: ExpressionType) ->
     )
 }
 
-fn decorrelate_exists(query: &BoundQuery, scope: &Scope) -> Option<BoundExpr> {
-    let mut query = query.clone();
-    let mut outer_references = 0;
-    query.visit_outer(&mut |_| outer_references += 1);
-    let QueryBody::Select(body) = &mut query.body else {
-        return None;
-    };
-    if outer_references != 1
-        || body.grouping.is_some()
-        || query.limit.is_some()
-        || query.offset != 0
-    {
-        return None;
-    }
-    let (outer, inner) = body.relations.iter_mut().find_map(|relation| {
-        let mut conjuncts = Vec::new();
-        if relation.join != JoinKind::Inner {
-            return None;
-        }
-        relation.filter.clone()?.conjuncts(&mut conjuncts);
-        let found = conjuncts.iter().enumerate().find_map(|(index, conjunct)| {
-            let (left, right) = equality(conjunct)?;
-            let (outer, inner) = match (&left.kind, &right.kind) {
-                (BoundExprKind::Outer(outer), BoundExprKind::Column(inner))
-                | (BoundExprKind::Column(inner), BoundExprKind::Outer(outer)) => (outer, inner),
-                _ => return None,
-            };
-            Some((index, outer.clone(), inner.clone()))
-        });
-        let (index, outer, mut inner) = found?;
-        if let RelationSource::Table(table) = &relation.source
-            && scope
-                .catalog
-                .table_by_id(table.table_id)?
-                .primary_key_column_ids
-                .first()
-                == Some(&inner.column_id)
-        {
-            return None;
-        }
-        conjuncts.remove(index);
-        relation.filter = BoundExpr::all(conjuncts);
-        inner.ordinal += relation.offset;
-        Some((outer, inner))
-    })?;
-    query.columns = vec![QueryColumn {
-        name: inner.name.clone(),
-        data_type: inner.data_type.into(),
-        nullable: inner.nullable,
-    }];
-    body.projection = vec![BoundExpr::column(inner)];
-    query.order_by.clear();
-    query.correlated = false;
-    let contained = subquery(
-        SubqueryKind::In(Box::new(BoundExpr::column(outer))),
-        query,
-        ExpressionType::Bool,
-    );
-    call(
-        ScalarFunction::NotDistinct,
-        vec![contained, BoundExpr::literal(Value::Bool(true))],
-    )
-    .ok()
-}
-
 pub(crate) fn bind_extended_expression(expression: &Expr, scope: &Scope) -> Result<BoundExpr> {
     let bind = |expression: &Expr| bind_expression(expression, scope);
     let truth = |inner: &Expr, value: bool, negated: bool| -> Result<BoundExpr> {
@@ -1280,8 +1458,9 @@ pub(crate) fn bind_extended_expression(expression: &Expr, scope: &Scope) -> Resu
             list,
             negated,
         } => {
-            let value = bind(expr)?;
-            let list = list.iter().map(bind).collect::<Result<Vec<_>>>()?;
+            let mut value = bind(expr)?;
+            let mut list = list.iter().map(bind).collect::<Result<Vec<_>>>()?;
+            coerce_numeric(std::iter::once(&mut value).chain(&mut list));
             unify(std::iter::once(&value).chain(&list).map(|e| e.data_type))?;
             let nullable = value.nullable || list.iter().any(|item| item.nullable);
             let contained = BoundExpr::new(
@@ -1299,9 +1478,13 @@ pub(crate) fn bind_extended_expression(expression: &Expr, scope: &Scope) -> Resu
             subquery: query,
             negated,
         } => {
-            let value = bind(expr)?;
-            let query = bind_subquery(query, scope)?;
-            unify([value.data_type, require_one_column(&query)?.data_type])?;
+            let mut value = bind(expr)?;
+            let mut query = bind_subquery(query, scope)?;
+            let common = unify([value.data_type, require_one_column(&query)?.data_type])?;
+            if common == ExpressionType::Decimal {
+                to_decimal(&mut value);
+                coerce_output(&mut query, 0, common)?;
+            }
             let kind = SubqueryKind::In(Box::new(value));
             Ok(negate(
                 subquery(kind, query, ExpressionType::Bool),
@@ -1313,8 +1496,7 @@ pub(crate) fn bind_extended_expression(expression: &Expr, scope: &Scope) -> Resu
             negated,
         } => {
             let query = bind_subquery(query, scope)?;
-            let exists = decorrelate_exists(&query, scope)
-                .unwrap_or_else(|| subquery(SubqueryKind::Exists, query, ExpressionType::Bool));
+            let exists = subquery(SubqueryKind::Exists, query, ExpressionType::Bool);
             Ok(negate(exists, *negated))
         }
         Expr::Subquery(query) => {
@@ -1364,7 +1546,13 @@ pub(crate) fn bind_extended_expression(expression: &Expr, scope: &Scope) -> Resu
                 };
                 branches.push((condition, bind(result)?));
             }
-            let otherwise = else_result.as_deref().map(bind).transpose()?;
+            let mut otherwise = else_result.as_deref().map(bind).transpose()?;
+            coerce_numeric(
+                branches
+                    .iter_mut()
+                    .map(|(_, result)| result)
+                    .chain(&mut otherwise),
+            );
             let results = || branches.iter().map(|(_, result)| result).chain(&otherwise);
             let data_type = unify(results().map(|result| result.data_type))?;
             let nullable = otherwise.is_none() || results().any(|result| result.nullable);
@@ -1408,6 +1596,14 @@ pub(crate) fn bind_extended_expression(expression: &Expr, scope: &Scope) -> Resu
             trim_what: None,
             trim_characters: None,
         } => call(ScalarFunction::Trim, vec![bind(expr)?]),
+        Expr::Floor {
+            expr,
+            field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+        } => call(ScalarFunction::Floor, vec![bind(expr)?]),
+        Expr::Ceil {
+            expr,
+            field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+        } => call(ScalarFunction::Ceil, vec![bind(expr)?]),
         Expr::Function(function) => bind_function(function, scope),
         other => Err(unsupported(format!("unsupported expression: {other}"))),
     }
@@ -1418,9 +1614,6 @@ fn bind_function(function: &Function, scope: &Scope) -> Result<BoundExpr> {
     let FunctionArguments::List(list) = &function.args else {
         return Err(unsupported(format!("unsupported function: {function}")));
     };
-    if function.over.is_some() {
-        return Err(unsupported("window functions are not supported yet"));
-    }
     if function.uses_odbc_syntax
         || function.filter.is_some()
         || !matches!(function.parameters, FunctionArguments::None)
@@ -1458,7 +1651,34 @@ fn bind_function(function: &Function, scope: &Scope) -> Result<BoundExpr> {
             .collect::<Result<Vec<_>>>()
     };
 
+    if let Some(over) = &function.over {
+        let mut windows = scope.windows.take().ok_or_else(|| {
+            Error::InvalidArgument(format!("window function {name} is not allowed here"))
+        })?;
+        let arguments = if star && name == "count" {
+            Vec::new()
+        } else {
+            arguments(scope)?
+        };
+        let (window, data_type, nullable) =
+            bind_window(&name, aggregate, distinct, arguments, over, scope)?;
+        let index = windows
+            .iter()
+            .position(|existing| *existing == window)
+            .unwrap_or_else(|| {
+                windows.push(window);
+                windows.len() - 1
+            });
+        *scope.windows.borrow_mut() = Some(windows);
+        return Ok(BoundExpr::new(
+            BoundExprKind::Window(index),
+            data_type,
+            nullable,
+        ));
+    }
+
     if let Some(kind) = aggregate {
+        let windows = scope.windows.take();
         let mut aggregates = scope.aggregates.take().ok_or_else(|| {
             Error::InvalidArgument(format!("aggregate function {name} is not allowed here"))
         })?;
@@ -1472,21 +1692,7 @@ fn bind_function(function: &Function, scope: &Scope) -> Result<BoundExpr> {
             arguments
         };
         let argument = arguments.pop();
-        let data_type = match (kind, &argument) {
-            (AggregateFunction::Min | AggregateFunction::Max, Some(argument)) => argument.data_type,
-            (AggregateFunction::Sum | AggregateFunction::Avg, Some(argument))
-                if !matches!(
-                    argument.data_type,
-                    ExpressionType::Int | ExpressionType::Null
-                ) =>
-            {
-                return Err(Error::SchemaMismatch(format!(
-                    "{name} requires INT, found {}",
-                    argument.data_type
-                )));
-            }
-            _ => ExpressionType::Int,
-        };
+        let data_type = aggregate_type(kind, argument.as_ref())?;
         let bound = BoundAggregate {
             function: kind,
             argument,
@@ -1500,6 +1706,7 @@ fn bind_function(function: &Function, scope: &Scope) -> Result<BoundExpr> {
                 aggregates.len() - 1
             });
         *scope.aggregates.borrow_mut() = Some(aggregates);
+        *scope.windows.borrow_mut() = windows;
         return Ok(BoundExpr::new(
             BoundExprKind::Aggregate(index),
             data_type,
@@ -1514,6 +1721,8 @@ fn bind_function(function: &Function, scope: &Scope) -> Result<BoundExpr> {
         "lower" => ScalarFunction::Lower,
         "upper" => ScalarFunction::Upper,
         "length" | "char_length" => ScalarFunction::Length,
+        "round" => ScalarFunction::Round,
+        "ceiling" => ScalarFunction::Ceil,
         "abs" => ScalarFunction::Abs,
         "concat" => ScalarFunction::Concat,
         "coalesce" => ScalarFunction::Coalesce,
@@ -1525,4 +1734,161 @@ fn bind_function(function: &Function, scope: &Scope) -> Result<BoundExpr> {
         _ => return Err(unsupported(format!("unknown function: {name}"))),
     };
     call(scalar, arguments(scope)?)
+}
+
+fn aggregate_type(
+    function: AggregateFunction,
+    argument: Option<&BoundExpr>,
+) -> Result<ExpressionType> {
+    let Some(argument) = argument else {
+        return Ok(ExpressionType::Int);
+    };
+    match (function, argument.data_type) {
+        (AggregateFunction::Count, _) => Ok(ExpressionType::Int),
+        (AggregateFunction::Min | AggregateFunction::Max, data_type) => Ok(data_type),
+        (AggregateFunction::Avg, ExpressionType::Int | ExpressionType::Null) => {
+            Ok(ExpressionType::Decimal)
+        }
+        (AggregateFunction::Sum, ExpressionType::Null) => Ok(ExpressionType::Int),
+        (_, data_type @ (ExpressionType::Int | ExpressionType::Decimal)) => Ok(data_type),
+        (_, data_type) => Err(Error::SchemaMismatch(format!(
+            "{function:?} requires a number, found {data_type}"
+        ))),
+    }
+}
+
+fn frame_bound(bound: &WindowFrameBound, start: bool) -> Result<FrameBound> {
+    let offset = |expression: &Expr| {
+        row_count(expression)?
+            .and_then(|rows| i64::try_from(rows).ok())
+            .ok_or_else(|| Error::InvalidArgument("invalid window frame offset".to_string()))
+    };
+    match bound {
+        WindowFrameBound::CurrentRow => Ok(FrameBound::Offset(0)),
+        WindowFrameBound::Preceding(Some(rows)) => Ok(FrameBound::Offset(-offset(rows)?)),
+        WindowFrameBound::Following(Some(rows)) => Ok(FrameBound::Offset(offset(rows)?)),
+        WindowFrameBound::Preceding(None) if start => Ok(FrameBound::Unbounded),
+        WindowFrameBound::Following(None) if !start => Ok(FrameBound::Unbounded),
+        _ => Err(Error::InvalidArgument(
+            "a window frame cannot start after it ends".to_string(),
+        )),
+    }
+}
+
+fn bind_window(
+    name: &str,
+    aggregate: Option<AggregateFunction>,
+    distinct: bool,
+    mut arguments: Vec<BoundExpr>,
+    over: &WindowType,
+    scope: &Scope,
+) -> Result<(BoundWindow, ExpressionType, bool)> {
+    use WindowFunction as W;
+
+    let WindowType::WindowSpec(spec) = over else {
+        return Err(unsupported("named windows are not supported yet"));
+    };
+    if spec.window_name.is_some() || distinct {
+        return Err(unsupported(
+            "named windows and DISTINCT in window functions are not supported yet",
+        ));
+    }
+    let function = match (aggregate, name) {
+        (Some(aggregate), _) => W::Aggregate(aggregate),
+        (None, "row_number") => W::RowNumber,
+        (None, "rank") => W::Rank,
+        (None, "dense_rank") => W::DenseRank,
+        (None, "ntile") => W::Ntile,
+        (None, "lag") => W::Lag,
+        (None, "lead") => W::Lead,
+        (None, "first_value") => W::FirstValue,
+        (None, "last_value") => W::LastValue,
+        _ => return Err(unsupported(format!("unknown window function: {name}"))),
+    };
+    let allowed = match function {
+        W::RowNumber | W::Rank | W::DenseRank => 0..=0,
+        W::Aggregate(AggregateFunction::Count) => 0..=1,
+        W::Lag | W::Lead => 1..=3,
+        _ => 1..=1,
+    };
+    if !allowed.contains(&arguments.len()) {
+        return Err(Error::SchemaMismatch(format!(
+            "{name} does not accept {} arguments",
+            arguments.len()
+        )));
+    }
+    let (data_type, nullable) = match function {
+        W::RowNumber | W::Rank | W::DenseRank => (ExpressionType::Int, false),
+        W::Ntile => {
+            if arguments[0].data_type != ExpressionType::Int {
+                return Err(Error::SchemaMismatch("ntile requires INT".to_string()));
+            }
+            (ExpressionType::Int, true)
+        }
+        W::Aggregate(aggregate) => (
+            aggregate_type(aggregate, arguments.first())?,
+            aggregate != AggregateFunction::Count,
+        ),
+        W::FirstValue | W::LastValue => (arguments[0].data_type, true),
+        W::Lag | W::Lead => {
+            if arguments
+                .get(1)
+                .is_some_and(|offset| offset.data_type != ExpressionType::Int)
+            {
+                return Err(Error::SchemaMismatch(format!("{name} offset must be INT")));
+            }
+            if let [value, _, default] = arguments.as_mut_slice() {
+                coerce_numeric([&mut *value, &mut *default]);
+                (unify([value.data_type, default.data_type])?, true)
+            } else {
+                (arguments[0].data_type, true)
+            }
+        }
+    };
+    let order = spec
+        .order_by
+        .iter()
+        .map(|key| {
+            let sort = sort_key(key, 0);
+            Ok(WindowOrder {
+                expression: bind_expression(&key.expr, scope)?,
+                descending: sort.descending,
+                nulls_first: sort.nulls_first,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (by_row, start, end) = match &spec.window_frame {
+        None if order.is_empty() => (false, FrameBound::Unbounded, FrameBound::Unbounded),
+        None => (false, FrameBound::Unbounded, FrameBound::Offset(0)),
+        Some(frame) => {
+            let start = frame_bound(&frame.start_bound, true)?;
+            let end = frame
+                .end_bound
+                .as_ref()
+                .map_or(Ok(FrameBound::Offset(0)), |end| frame_bound(end, false))?;
+            let by_row = frame.units == WindowFrameUnits::Rows;
+            let whole = |bound| matches!(bound, FrameBound::Unbounded | FrameBound::Offset(0));
+            if !by_row && (frame.units != WindowFrameUnits::Range || !whole(start) || !whole(end)) {
+                return Err(unsupported("window frames with an offset need ROWS"));
+            }
+            (by_row, start, end)
+        }
+    };
+    Ok((
+        BoundWindow {
+            function,
+            arguments,
+            partition: spec
+                .partition_by
+                .iter()
+                .map(|key| bind_expression(key, scope))
+                .collect::<Result<_>>()?,
+            order,
+            by_row,
+            start,
+            end,
+        },
+        data_type,
+        nullable,
+    ))
 }

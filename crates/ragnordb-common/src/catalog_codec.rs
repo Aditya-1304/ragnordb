@@ -24,6 +24,7 @@ pub enum DataType {
     Int,
     Text,
     Bool,
+    Decimal { precision: u8, scale: u8 },
 }
 
 impl DataType {
@@ -32,6 +33,7 @@ impl DataType {
             DataType::Int => catalog::DataType::Int,
             DataType::Text => catalog::DataType::Text,
             DataType::Bool => catalog::DataType::Bool,
+            DataType::Decimal { .. } => catalog::DataType::Decimal,
         }
     }
 
@@ -40,6 +42,10 @@ impl DataType {
             catalog::DataType::Int => Ok(DataType::Int),
             catalog::DataType::Text => Ok(DataType::Text),
             catalog::DataType::Bool => Ok(DataType::Bool),
+            catalog::DataType::Decimal => Ok(DataType::Decimal {
+                precision: 0,
+                scale: 0,
+            }),
             catalog::DataType::Unspecified => Err("unspecified data type"),
         }
     }
@@ -52,6 +58,12 @@ impl ColumnDefinition {
             name: self.name.clone(),
             r#type: self.ty.to_proto() as i32, //this is required by prost, to change type to r#type and cast it to i32
             nullable: self.nullable,
+            decimal_format: match self.ty {
+                DataType::Decimal { precision, scale } => {
+                    u32::from(precision) << 8 | u32::from(scale)
+                }
+                _ => 0,
+            },
         }
     }
 
@@ -59,9 +71,15 @@ impl ColumnDefinition {
         Ok(ColumnDefinition {
             column_id: ColumnId(proto.column_id),
             name: proto.name,
-            ty: DataType::from_proto(
+            ty: match DataType::from_proto(
                 catalog::DataType::try_from(proto.r#type).map_err(|_| "invalid enum")?,
-            )?,
+            )? {
+                DataType::Decimal { .. } => DataType::Decimal {
+                    precision: (proto.decimal_format >> 8) as u8,
+                    scale: proto.decimal_format as u8,
+                },
+                ty => ty,
+            },
             nullable: proto.nullable,
         })
     }

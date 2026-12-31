@@ -9,6 +9,8 @@ pub struct ColumnDefinition {
     pub r#type: i32,
     #[prost(bool, tag = "4")]
     pub nullable: bool,
+    #[prost(uint32, tag = "5")]
+    pub decimal_format: u32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TableDefinition {
@@ -32,6 +34,7 @@ pub enum DataType {
     Int = 1,
     Text = 2,
     Bool = 3,
+    Decimal = 4,
 }
 impl DataType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -44,6 +47,7 @@ impl DataType {
             Self::Int => "DATA_TYPE_INT",
             Self::Text => "DATA_TYPE_TEXT",
             Self::Bool => "DATA_TYPE_BOOL",
+            Self::Decimal => "DATA_TYPE_DECIMAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -53,6 +57,7 @@ impl DataType {
             "DATA_TYPE_INT" => Some(Self::Int),
             "DATA_TYPE_TEXT" => Some(Self::Text),
             "DATA_TYPE_BOOL" => Some(Self::Bool),
+            "DATA_TYPE_DECIMAL" => Some(Self::Decimal),
             _ => None,
         }
     }

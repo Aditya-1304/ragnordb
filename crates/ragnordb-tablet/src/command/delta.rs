@@ -168,6 +168,7 @@ fn encoded_row_upper_bound(
                 .checked_add(text.len())
                 .ok_or_else(|| delta_size_error("row text size overflowed"))?,
             ragnordb_common::codec::Value::Bool(_) => 2,
+            ragnordb_common::codec::Value::Decimal(_) => 17,
             ragnordb_common::codec::Value::Null => 1,
         };
         size = size

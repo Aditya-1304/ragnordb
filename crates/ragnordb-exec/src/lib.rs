@@ -34,6 +34,7 @@ mod scan;
 mod statement;
 mod transaction;
 mod view;
+mod window;
 
 use access_path::*;
 use dispatch::*;
@@ -68,6 +69,7 @@ use ragnordb_common::{
         CommitCommand, PrewriteCommand, PublishAbortedTransactionStatus, RollbackCommand,
         SingleShardCommitCommand, TabletCommand, WriteEntry,
     },
+    decimal::Decimal,
     encoding::{decode_row, encode_row},
     ids::{
         ClientRequestId, ColumnId, CommandKind, LogicalCommandId, ParticipantCommandPhase,
@@ -81,7 +83,8 @@ use ragnordb_common::{
 };
 use ragnordb_sql::{
     BoundBinaryOperator, BoundColumnRef, BoundExpr, BoundExprKind, BoundTableRef, CreateTablePlan,
-    DeletePlan, ExpressionType, InsertPlan, Plan, SelectPlan, UpdateAssignmentPlan, UpdatePlan,
+    DeletePlan, ExpressionType, InsertPlan, Plan, QueryColumn, Returning, SelectPlan,
+    UpdateAssignmentPlan, UpdatePlan,
 };
 
 use ragnordb_storage::{

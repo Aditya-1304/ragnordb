@@ -7,6 +7,7 @@ message Value {
         string text_value = 2;
         bool bool_value = 3;
         NullValue null_value = 4;
+        bytes decimal_value = 5;
     }
 }
 

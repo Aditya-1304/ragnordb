@@ -793,6 +793,7 @@ fn value_matches_type(value: &Value, expected: DataType, nullable: bool) -> bool
         Value::Int(_) => expected == DataType::Int,
         Value::Text(_) => expected == DataType::Text,
         Value::Bool(_) => expected == DataType::Bool,
+        Value::Decimal(_) => matches!(expected, DataType::Decimal { .. }),
     }
 }
 
@@ -802,6 +803,7 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Int(_) => "INT",
         Value::Text(_) => "TEXT",
         Value::Bool(_) => "BOOL",
+        Value::Decimal(_) => "DECIMAL",
     }
 }
 
