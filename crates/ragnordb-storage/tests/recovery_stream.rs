@@ -88,6 +88,7 @@ fn catalog_update(table_id: u64, table_name: &str, update_timestamp: u64) -> Cat
                     primary_key_column_ids: vec![ColumnId(1)],
                     schema_version: 1,
                     tablet_count: 1,
+                    index: None,
                 },
             }),
         },

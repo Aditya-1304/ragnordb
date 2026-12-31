@@ -1220,11 +1220,16 @@ fn dispatch_message(
                         count: request.count,
                         deadline: Instant::now() + TIMESTAMP_ATTEMPT_TIMEOUT,
                         reply: Box::new(move |result| {
+                            let (timestamp, schema_generation) = result
+                                .map_or((None, 0), |(first, generation)| {
+                                    (Some(first.to_proto()), generation)
+                                });
                             let payload = rpc::MetadataResponse {
                                 response: Some(
                                     rpc::metadata_response::Response::AllocateTimestamp(
                                         rpc::AllocateTimestampResponse {
-                                            timestamp: result.ok().map(|first| first.to_proto()),
+                                            timestamp,
+                                            schema_generation,
                                             rpc_attempt_id: Some(attempt_id),
                                         },
                                     ),

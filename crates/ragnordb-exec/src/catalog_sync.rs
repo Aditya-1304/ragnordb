@@ -31,7 +31,13 @@ impl LocalExecutor {
             let schema = self.catalog.catalog().table_by_id(table_id);
 
             if let Some(existing) = schema {
-                if existing.to_definition() != definition {
+                let current = existing.to_definition();
+                if definition.index.is_some() && definition.schema_version > current.schema_version
+                {
+                    self.catalog
+                        .install_replicated_definition(definition.clone())?;
+                    changed = true;
+                } else if current != definition {
                     return Err(Error::CorruptData(format!(
                         "metadata catalog definition for table {} conflicts with the local SQL cache",
                         definition.table_id,
@@ -156,6 +162,7 @@ impl LocalExecutor {
             table_name,
             columns,
             primary_key_column_ids,
+            unique: _,
         } = plan;
 
         let request = CreateTableRequest {
@@ -170,6 +177,7 @@ impl LocalExecutor {
                 })
                 .collect(),
             primary_key_column_ids,
+            index: None,
         };
 
         request
@@ -220,8 +228,10 @@ impl LocalExecutor {
         let table_id = TableId(topology.definition.table_id);
         let router = self.build_metadata_router(&topology.definition, &topology.tablets)?;
 
-        self.catalog
-            .install_replicated_definition(topology.definition)?;
+        if self.catalog.catalog().table_by_id(table_id).is_none() {
+            self.catalog
+                .install_replicated_definition(topology.definition)?;
+        }
         self.tablet_routers.insert(table_id, router);
         self.metadata_table_ids.insert(table_id);
         self.publish_view();

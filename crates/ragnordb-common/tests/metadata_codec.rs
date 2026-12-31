@@ -28,6 +28,7 @@ fn table() -> TableDefinition {
 
         schema_version: 1,
         tablet_count: 2,
+        index: None,
     }
 }
 
@@ -116,6 +117,7 @@ fn metadata_v2_commands_roundtrip_every_authoritative_field() {
                 nullable: false,
             }],
             primary_key_column_ids: vec![ColumnId(1)],
+            index: None,
         }),
         MetadataCommand::SetDesiredReplicaPlacement(placement()),
         MetadataCommand::RecordReplicaRetirement {
@@ -259,6 +261,7 @@ fn metadata_command_envelope_roundtrips_request_identity() {
                 nullable: false,
             }],
             primary_key_column_ids: vec![ColumnId(1)],
+            index: None,
         }),
     )
     .unwrap();

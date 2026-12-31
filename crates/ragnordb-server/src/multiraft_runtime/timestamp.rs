@@ -6,11 +6,13 @@ const TIMESTAMP_CONFIRM_RETRY: Duration = Duration::from_millis(200);
 
 const TIMESTAMP_BLOCK: u64 = 65_536;
 
+type TimestampReply = Box<dyn FnOnce(Result<(Timestamp, u64)>) + Send>;
+
 pub(crate) struct TimestampWaiter {
     pub after: Timestamp,
     pub count: u64,
     pub deadline: Instant,
-    pub reply: Box<dyn FnOnce(Result<Timestamp>) + Send>,
+    pub reply: TimestampReply,
 }
 
 #[derive(Default)]
@@ -63,6 +65,7 @@ impl TimestampAuthority {
 
         let state = metadata.state_snapshot();
         let safe_point = state.gc_safe_point().0;
+        let schema_generation = state.index_generation();
         if let Some(outcome) = self.reserved.take()
             && let Some((_, waiters)) = self.reserving.take()
         {
@@ -73,7 +76,7 @@ impl TimestampAuthority {
             {
                 (self.next, self.until) = (reserved_from.0, reserved_until.0);
             }
-            self.grant(waiters, safe_point);
+            self.grant(waiters, safe_point, schema_generation);
         }
         for (raft_group_id, read) in confirmed {
             if raft_group_id == METADATA_RAFT_GROUP_ID
@@ -81,7 +84,7 @@ impl TimestampAuthority {
                 && let Ok(context) = read.request_ctx.try_into()
                 && let Some((_, waiters)) = self.confirming.remove(&u64::from_be_bytes(context))
             {
-                self.grant(waiters, safe_point);
+                self.grant(waiters, safe_point, schema_generation);
             }
         }
 
@@ -135,12 +138,12 @@ impl TimestampAuthority {
         }
     }
 
-    fn grant(&mut self, waiters: Vec<TimestampWaiter>, safe_point: u64) {
+    fn grant(&mut self, waiters: Vec<TimestampWaiter>, safe_point: u64, schema_generation: u64) {
         for waiter in waiters {
             let first = self.next.max(waiter.after.0 + 1).max(safe_point + 1);
             if first + waiter.count <= self.until + 1 {
                 self.next = first + waiter.count;
-                (waiter.reply)(Ok(Timestamp(first)));
+                (waiter.reply)(Ok((Timestamp(first), schema_generation)));
             } else {
                 self.waiting.push(waiter);
             }
@@ -167,5 +170,9 @@ impl TimestampAllocator for MetadataTimestampClient {
     fn allocate_timestamps(&self, after: Timestamp, count: u64) -> Result<Timestamp> {
         self.metadata
             .allocate_timestamps(after, count, self.timeout)
+    }
+
+    fn schema_generation(&self) -> u64 {
+        self.metadata.schema_generation.load(Ordering::Acquire)
     }
 }

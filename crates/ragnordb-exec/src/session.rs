@@ -464,6 +464,7 @@ impl SqlSession {
             // Replicated servers replace this with their bounded lifecycle
             // snapshot before the executor boundary. The local compatibility
             // executor has no shared distributed lifecycle registry.
+            plan @ (Plan::CreateIndex(_) | Plan::DropIndex { .. }) => executor.execute(plan, None),
             Plan::ShowTransactions => executor.execute(Plan::ShowTransactions, None),
 
             plan @ (Plan::Insert(_)

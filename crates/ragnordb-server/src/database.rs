@@ -67,6 +67,8 @@ use wal::{
     wal::{WalHandle, report::RecoveryReport},
 };
 
+mod index;
+
 /// concrete local WAL adapter shared by transaction, catalog, checkpoint, and
 /// recovery-owned runtime paths
 type LocalWalAdapter = RagnorDbWalAdapter<FsSegmentDirectory, ()>;
@@ -89,6 +91,7 @@ pub struct DatabaseServices {
     durability_gate: DurabilityGate,
     statement_permits: Arc<Semaphore>,
     published_view_generation: AtomicU64,
+    index_generation: AtomicU64,
     timestamp_allocations_reported: AtomicU64,
     timestamp_reservations_reported: AtomicU64,
     timestamp_allocation_latency_reported: AtomicU64,
@@ -166,6 +169,10 @@ impl DatabaseServices {
             self.observe_gc_safe_point(manager);
             manager.begin_transaction()
         })
+        .and_then(|mut transaction| {
+            self.sync_schema(&mut transaction)?;
+            Ok(transaction)
+        })
     }
 
     fn with_gc_protection_admission<R>(&self, operation: impl FnOnce() -> Result<R>) -> Result<R> {
@@ -176,10 +183,21 @@ impl DatabaseServices {
         operation()
     }
 
-    fn allocate_commit_timestamp(&self, start_ts: Timestamp) -> Result<Timestamp> {
+    fn allocate_commit_timestamp(
+        &self,
+        start_ts: Timestamp,
+        schema_generation: u64,
+    ) -> Result<Timestamp> {
         let _timer =
             crate::metrics::HistogramTimer::start("ragnordb_commit_timestamp_allocation_seconds");
-        self.with_transaction_manager(|manager| manager.allocate_commit_timestamp(start_ts))
+        let timestamp =
+            self.with_transaction_manager(|manager| manager.allocate_commit_timestamp(start_ts))?;
+        if self.schema_generation() != schema_generation {
+            return Err(Error::WriteConflict(
+                "an index was created or dropped while the transaction was running".to_string(),
+            ));
+        }
+        Ok(timestamp)
     }
 
     fn timestamp_oracle_stats(&self) -> ragnordb_txn::TimestampOracleStats {
@@ -212,9 +230,9 @@ impl DatabaseServices {
     fn refresh_metadata_catalog(&self) -> Result<()> {
         match self.executor.try_write() {
             Ok(mut executor) => {
-                let _ = executor.refresh_metadata_catalog_changed()?;
-                self.published_view_generation
-                    .store(executor.published_view().generation(), Ordering::Release);
+                if executor.refresh_metadata_catalog_changed()? {
+                    self.publish(&executor);
+                }
                 Ok(())
             }
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -609,6 +627,33 @@ impl DatabaseServices {
         logical_request_id: Option<ragnordb_common::ids::ClientRequestId>,
         metadata_timeout: std::time::Duration,
     ) -> Result<ExecutionResult> {
+        let explicit = session.has_active_transaction();
+        let generation = self.schema_generation();
+        let mut execute = || {
+            self.execute_sql_once(
+                session,
+                sql,
+                metadata_request_id.clone(),
+                logical_request_id,
+                metadata_timeout,
+            )
+        };
+        match execute() {
+            Err(Error::WriteConflict(_)) if !explicit && self.schema_generation() != generation => {
+                execute()
+            }
+            result => result,
+        }
+    }
+
+    fn execute_sql_once(
+        &self,
+        session: &mut SqlSession,
+        sql: &str,
+        metadata_request_id: Option<RequestId>,
+        logical_request_id: Option<ragnordb_common::ids::ClientRequestId>,
+        metadata_timeout: std::time::Duration,
+    ) -> Result<ExecutionResult> {
         self.run_statement(session, sql, |session, plan| match plan {
             Plan::Begin => {
                 let _timer = crate::metrics::HistogramTimer::start("ragnordb_txn_begin_seconds");
@@ -620,6 +665,10 @@ impl DatabaseServices {
                     let transaction = session.current_transaction_mut().ok_or_else(|| {
                         Error::CorruptData("BEGIN did not retain its allocated transaction".into())
                     })?;
+                    if let Err(error) = self.sync_schema(transaction) {
+                        let _ = session.rollback_current_transaction();
+                        return Err(error);
+                    }
                     transaction.set_footprint_policy(
                         self.transaction_runtime
                             .as_ref()
@@ -653,7 +702,14 @@ impl DatabaseServices {
                 let executor = self.read_executor()?;
                 executor.execute_show_tables_read_only()
             }
-            Plan::CreateTable(create_plan) => {
+            Plan::CreateIndex(_) | Plan::DropIndex { .. } if session.has_active_transaction() => {
+                Err(Error::InvalidArgument(
+                    "CREATE INDEX and DROP INDEX cannot run inside a transaction".to_string(),
+                ))
+            }
+            Plan::CreateIndex(plan) => self.create_index(&plan),
+            Plan::DropIndex { name, if_exists } => self.drop_index(&name, if_exists),
+            Plan::CreateTable(mut create_plan) => {
                 if session.has_active_transaction() {
                     Err(Error::InvalidArgument(
                         "CREATE TABLE is autocommit-only and must not receive a transaction context"
@@ -672,6 +728,7 @@ impl DatabaseServices {
                     } else {
                         metadata_timeout.min(remaining)
                     };
+                    let unique = std::mem::take(&mut create_plan.unique);
                     let topology = {
                         let executor = self.read_executor()?;
                         let detached = executor.detached_remote_execution_view();
@@ -683,13 +740,23 @@ impl DatabaseServices {
                             metadata_timeout,
                         )?
                     };
-                    let mut executor = self.write_executor()?;
-                    let result = executor.install_metadata_table_topology(topology);
-                    if result.is_ok() {
-                        self.published_view_generation
-                            .store(executor.published_view().generation(), Ordering::Release);
+                    let table_id = ragnordb_common::ids::TableId(topology.definition.table_id);
+                    let result = {
+                        let mut executor = self.write_executor()?;
+                        let result = executor.install_metadata_table_topology(topology)?;
+                        self.publish(&executor);
+                        result
+                    };
+                    for (name, column_ids) in unique {
+                        self.create_index(&ragnordb_sql::BoundCreateIndex {
+                            name,
+                            table_id,
+                            column_ids,
+                            unique: true,
+                            if_not_exists: false,
+                        })?;
                     }
-                    result
+                    Ok(result)
                 }
             }
             Plan::Commit => {
@@ -796,6 +863,7 @@ impl DatabaseServices {
             });
         }
 
+        let schema_generation = transaction.schema_generation();
         let (local_target, distributed_target) = {
             let executor = self.read_executor()?;
             (
@@ -806,7 +874,8 @@ impl DatabaseServices {
         if local_target {
             request_context.check_active()?;
             let mut executor = self.write_executor()?;
-            let commit_timestamp = self.allocate_commit_timestamp(transaction.start_ts())?;
+            let commit_timestamp =
+                self.allocate_commit_timestamp(transaction.start_ts(), schema_generation)?;
             // Once the local commit method is entered, it owns the authoritative
             // durability outcome and must not be interrupted by later fencing.
             request_context.check_active()?;
@@ -830,7 +899,8 @@ impl DatabaseServices {
                     coordinator.participant_tablets().len() as u64,
                 );
 
-                let commit_timestamp = self.allocate_commit_timestamp(coordinator.commit_floor());
+                let commit_timestamp =
+                    self.allocate_commit_timestamp(coordinator.commit_floor(), schema_generation);
                 let commit_started = Instant::now();
                 let result = match commit_timestamp {
                     Ok(commit_timestamp) => executor.commit_prepared_distributed_transaction(
@@ -860,7 +930,8 @@ impl DatabaseServices {
             } else {
                 let mut floor = transaction.start_ts();
                 loop {
-                    let commit_timestamp = self.allocate_commit_timestamp(floor)?;
+                    let commit_timestamp =
+                        self.allocate_commit_timestamp(floor, schema_generation)?;
                     match executor.commit_remote_transaction_outcome_with_timestamp(
                         &transaction,
                         commit_timestamp,
@@ -1403,6 +1474,7 @@ impl LocalDatabase {
             durability_gate: self.durability_gate.clone(),
             statement_permits: Arc::new(Semaphore::new(parallelism)),
             published_view_generation: AtomicU64::new(published_view_generation),
+            index_generation: AtomicU64::new(0),
             timestamp_allocations_reported: AtomicU64::new(0),
             timestamp_reservations_reported: AtomicU64::new(0),
             timestamp_allocation_latency_reported: AtomicU64::new(0),
@@ -2102,6 +2174,7 @@ mod tests {
                 primary_key_column_ids: vec![ragnordb_common::ids::ColumnId(1)],
                 schema_version: 1,
                 tablet_count: 1,
+                index: None,
             },
             TabletDescriptor {
                 tablet_id: TabletId(table_id.0 + 100),

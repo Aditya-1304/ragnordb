@@ -29,6 +29,7 @@ fn table_definition(table_id: u64, name: &str) -> TableDefinition {
         primary_key_column_ids: vec![ColumnId(1)],
         schema_version: 1,
         tablet_count: 1,
+        index: None,
     }
 }
 
@@ -164,6 +165,7 @@ fn v1_catalog_update_golden_bytes_remain_decodable() {
                     primary_key_column_ids: vec![ColumnId(1)],
                     schema_version: 1,
                     tablet_count: 1,
+                    index: None,
                 },
             }),
         },

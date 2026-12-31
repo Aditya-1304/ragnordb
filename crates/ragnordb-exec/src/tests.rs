@@ -568,6 +568,7 @@ fn remote_executor() -> (LocalExecutor, Arc<RecordingGateway>, RowKey) {
         primary_key_column_ids: vec![ColumnId(1)],
         schema_version: 1,
         tablet_count: 1,
+        index: None,
     };
     let route = TabletRoute {
         raft_group_id: descriptor.raft_group_id,
@@ -681,6 +682,7 @@ fn remote_scan_executor(
         primary_key_column_ids: vec![ColumnId(1)],
         schema_version: 1,
         tablet_count: 1,
+        index: None,
     };
     let routes = descriptors
         .iter()
@@ -915,6 +917,7 @@ fn metadata_refresh_replaces_a_complete_changed_route() {
             primary_key_column_ids: vec![ColumnId(1)],
             schema_version: 1,
             tablet_count: 1,
+            index: None,
         },
         descriptors: Mutex::new(vec![TabletDescriptor {
             tablet_id: TabletId(142),

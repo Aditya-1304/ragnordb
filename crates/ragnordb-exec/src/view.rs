@@ -15,6 +15,10 @@ impl SchemaSnapshot {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    pub fn index_generation(&self) -> u64 {
+        self.catalog.index_generation()
+    }
 }
 
 impl Catalog for SchemaSnapshot {
@@ -28,6 +32,14 @@ impl Catalog for SchemaSnapshot {
 
     fn list_tables(&self) -> Vec<Arc<TableSchema>> {
         self.catalog.list_tables()
+    }
+
+    fn index_by_name(&self, name: &str) -> Option<Arc<TableSchema>> {
+        self.catalog.index_by_name(name)
+    }
+
+    fn indexes_of(&self, id: TableId) -> Vec<Arc<TableSchema>> {
+        self.catalog.indexes_of(id)
     }
 }
 

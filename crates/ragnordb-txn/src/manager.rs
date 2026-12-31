@@ -45,6 +45,10 @@ pub trait TransactionManager {
     fn timestamp_oracle_stats(&self) -> TimestampOracleStats {
         TimestampOracleStats::default()
     }
+
+    fn schema_generation(&self) -> u64 {
+        0
+    }
 }
 
 impl<M> TransactionManager for Box<M>
@@ -1122,10 +1126,18 @@ pub trait SharedTransactionManager: Send + Sync {
     fn last_allocated_transaction_id_shared(&self) -> TxnId;
     fn last_allocated_timestamp_shared(&self) -> Timestamp;
     fn timestamp_oracle_stats_shared(&self) -> TimestampOracleStats;
+
+    fn schema_generation_shared(&self) -> u64 {
+        0
+    }
 }
 
 pub trait TimestampAllocator: Send + Sync {
     fn allocate_timestamps(&self, after: Timestamp, count: u64) -> Result<Timestamp>;
+
+    fn schema_generation(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Default)]
@@ -1242,6 +1254,10 @@ impl<P: TimestampAllocator> ClusterTimestampTransactionManager<P> {
 }
 
 impl<P: TimestampAllocator> SharedTransactionManager for ClusterTimestampTransactionManager<P> {
+    fn schema_generation_shared(&self) -> u64 {
+        self.allocator.schema_generation()
+    }
+
     fn begin_transaction_shared(&self) -> Result<Transaction> {
         let start_ts = self.allocate(Timestamp(0))?;
         Transaction::new(TxnId(start_ts.0), start_ts)
@@ -1288,6 +1304,10 @@ impl<P> SharedTransactionManagerHandle<P> {
 }
 
 impl<P: TimestampAllocator> TransactionManager for SharedTransactionManagerHandle<P> {
+    fn schema_generation(&self) -> u64 {
+        self.inner.schema_generation_shared()
+    }
+
     fn begin_transaction(&mut self) -> Result<Transaction> {
         self.inner.begin_transaction_shared()
     }

@@ -21,15 +21,15 @@ use ragnordb_common::{Error, Result};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, ColumnOption, ConflictTarget,
     DataType as SqlDataType, Delete, ExactNumberInfo, Expr, FromTable, HiveDistributionStyle,
-    Ident, ObjectName, OnConflictAction, OnInsert, Query, SelectItem, SetExpr,
-    ShowStatementOptions, Statement as SqlStatement, TableConstraint, TableFactor, TableWithJoins,
-    UnaryOperator, Value as SqlValue, WildcardAdditionalOptions,
+    Ident, NullsDistinctOption, ObjectName, ObjectType, OnConflictAction, OnInsert, Query,
+    SelectItem, SetExpr, ShowStatementOptions, Statement as SqlStatement, TableConstraint,
+    TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue, WildcardAdditionalOptions,
 };
 
 use crate::bound::{
-    ANY_DECIMAL, BoundAssignment, BoundBinaryOperator, BoundColumnRef, BoundCreateTable,
-    BoundDelete, BoundExpr, BoundExprKind, BoundInsert, BoundStatement, BoundTableRef,
-    BoundUnaryOperator, BoundUpdate, ConflictAction, ExpressionType,
+    ANY_DECIMAL, BoundAssignment, BoundBinaryOperator, BoundColumnRef, BoundCreateIndex,
+    BoundCreateTable, BoundDelete, BoundExpr, BoundExprKind, BoundInsert, BoundStatement,
+    BoundTableRef, BoundUnaryOperator, BoundUpdate, ConflictAction, ConflictOn, ExpressionType,
 };
 use crate::parser::Statement;
 use crate::query::{
@@ -57,6 +57,24 @@ pub fn analyze(statement: &Statement, catalog: &dyn Catalog) -> Result<BoundStat
 
     match &statement.ast {
         SqlStatement::CreateTable(create) => analyze_create_table(create, catalog),
+        SqlStatement::CreateIndex(create) => analyze_create_index(create, catalog),
+        SqlStatement::Drop {
+            object_type: ObjectType::Index,
+            if_exists,
+            names,
+            cascade: false,
+            purge: false,
+            temporary: false,
+            ..
+        } => {
+            let [name] = names.as_slice() else {
+                return Err(unsupported("DROP INDEX takes one index"));
+            };
+            Ok(BoundStatement::DropIndex {
+                name: simple_name(name)?,
+                if_exists: *if_exists,
+            })
+        }
         SqlStatement::Insert(insert) => analyze_insert(insert, catalog),
         SqlStatement::Query(query) => Ok(lower_query(bind_query(query, catalog, &[], None)?)),
         SqlStatement::Update {
@@ -148,6 +166,7 @@ fn analyze_create_table(
     let mut seen_columns = HashSet::new();
     let mut columns = Vec::with_capacity(create.columns.len());
     let mut primary_key_definition: Option<Vec<String>> = None;
+    let mut unique_names = Vec::new();
 
     for (index, column) in create.columns.iter().enumerate() {
         if column.collation.is_some() {
@@ -194,6 +213,10 @@ fn analyze_create_table(
 
                     inline_primary_key = true;
                 }
+                ColumnOption::Unique {
+                    is_primary: false,
+                    characteristics: None,
+                } => unique_names.push((None, vec![name.clone()])),
                 other => {
                     return Err(unsupported(format!(
                         "unsupported column option on {name}: {other}"
@@ -268,6 +291,19 @@ fn analyze_create_table(
 
                 register_primary_key(&mut primary_key_definition, primary_key_columns)?;
             }
+            TableConstraint::Unique {
+                name,
+                index_name: None,
+                index_type: None,
+                columns,
+                index_options,
+                characteristics: None,
+                nulls_distinct: NullsDistinctOption::None | NullsDistinctOption::Distinct,
+                ..
+            } if index_options.is_empty() => unique_names.push((
+                name.as_ref().map(normalize_identifier),
+                columns.iter().map(normalize_identifier).collect(),
+            )),
             other => {
                 return Err(unsupported(format!(
                     "unsupported table constraint: {other}"
@@ -304,10 +340,92 @@ fn analyze_create_table(
         primary_key_column_ids.push(column.id);
     }
 
+    let mut unique = Vec::new();
+    for (name, column_names) in unique_names {
+        let ids = index_columns(&columns, &column_names)?;
+        if ids != primary_key_column_ids && unique.iter().all(|(_, other)| *other != ids) {
+            let name = name.unwrap_or_else(|| index_name(&table_name, &column_names, "key"));
+            unique.push((name, ids));
+        }
+    }
+
     Ok(BoundStatement::CreateTable(BoundCreateTable {
         table_name,
         columns,
         primary_key_column_ids,
+        unique,
+    }))
+}
+
+fn index_name(table: &str, columns: &[String], suffix: &str) -> String {
+    format!("{table}_{}_{suffix}", columns.join("_"))
+}
+
+fn index_columns(columns: &[ColumnSchema], names: &[String]) -> Result<Vec<ColumnId>> {
+    let mut ids = Vec::with_capacity(names.len());
+    for name in names {
+        let column = columns
+            .iter()
+            .find(|column| column.name == *name)
+            .ok_or_else(|| Error::SchemaMismatch(format!("unknown index column: {name}")))?;
+        if ids.contains(&column.id) {
+            return Err(Error::ConstraintViolation(format!(
+                "duplicate index column: {name}"
+            )));
+        }
+        ids.push(column.id);
+    }
+    if ids.is_empty() {
+        return Err(Error::ConstraintViolation(
+            "an index must contain at least one column".to_string(),
+        ));
+    }
+    Ok(ids)
+}
+
+fn analyze_create_index(
+    create: &sqlparser::ast::CreateIndex,
+    catalog: &dyn Catalog,
+) -> Result<BoundStatement> {
+    if create.using.is_some()
+        || !create.include.is_empty()
+        || create.nulls_distinct == Some(false)
+        || !create.with.is_empty()
+        || create.predicate.is_some()
+    {
+        return Err(unsupported(
+            "CREATE INDEX supports only [UNIQUE] name ON table (columns)",
+        ));
+    }
+    let table_name = simple_name(&create.table_name)?;
+    let table = catalog
+        .table_by_name(&table_name)
+        .ok_or_else(|| Error::SchemaMismatch(format!("unknown table: {table_name}")))?;
+    let names = create
+        .columns
+        .iter()
+        .map(|column| match &column.expr {
+            Expr::Identifier(name)
+                if column.asc != Some(false)
+                    && column.nulls_first != Some(true)
+                    && column.with_fill.is_none() =>
+            {
+                Ok(normalize_identifier(name))
+            }
+            _ => Err(unsupported("index columns must be plain ascending columns")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let column_ids = index_columns(&table.columns, &names)?;
+    let name = match &create.name {
+        Some(name) => simple_name(name)?,
+        None => index_name(&table_name, &names, "idx"),
+    };
+    Ok(BoundStatement::CreateIndex(BoundCreateIndex {
+        name,
+        table_id: table.id,
+        column_ids,
+        unique: create.unique,
+        if_not_exists: create.if_not_exists,
     }))
 }
 
@@ -477,7 +595,7 @@ fn bind_on_conflict(
     let OnInsert::OnConflict(conflict) = on else {
         return Err(unsupported("use INSERT ... ON CONFLICT for upserts"));
     };
-    match &conflict.conflict_target {
+    let on = match &conflict.conflict_target {
         Some(ConflictTarget::Columns(columns)) => {
             let target = columns
                 .iter()
@@ -487,15 +605,35 @@ fn bind_on_conflict(
                         .map(|c| c.id)
                 })
                 .collect::<Option<HashSet<_>>>();
-            if target != Some(table.primary_key_column_ids.iter().copied().collect()) {
-                return Err(unsupported("ON CONFLICT must name the primary key columns"));
+            let names = |ids: &[ColumnId]| target == Some(ids.iter().copied().collect());
+            if names(&table.primary_key_column_ids) {
+                ConflictOn::PrimaryKey
+            } else {
+                catalog
+                    .indexes_of(table.id)
+                    .iter()
+                    .find(|index| {
+                        index
+                            .index
+                            .as_ref()
+                            .is_some_and(|i| i.unique && names(&i.column_ids))
+                    })
+                    .map(|index| ConflictOn::Index(index.id))
+                    .ok_or_else(|| {
+                        unsupported("ON CONFLICT must name the primary key or a unique index")
+                    })?
             }
         }
-        None if matches!(conflict.action, OnConflictAction::DoNothing) => {}
-        _ => return Err(unsupported("ON CONFLICT must name the primary key columns")),
-    }
+        None if matches!(conflict.action, OnConflictAction::DoNothing) => ConflictOn::Any,
+        _ => {
+            return Err(unsupported(
+                "ON CONFLICT must name the primary key or a unique index",
+            ));
+        }
+    };
     let OnConflictAction::DoUpdate(update) = &conflict.action else {
         return Ok(ConflictAction {
+            on,
             assignments: Vec::new(),
             filter: None,
         });
@@ -539,6 +677,7 @@ fn bind_on_conflict(
         return Err(unsupported("subqueries are not supported in ON CONFLICT"));
     }
     Ok(ConflictAction {
+        on,
         assignments,
         filter,
     })

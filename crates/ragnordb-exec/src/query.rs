@@ -557,6 +557,18 @@ fn decorrelate(query: &BoundQuery) -> Option<Batched> {
     })
 }
 
+fn referenced_columns(body: &mut SelectBody) -> Option<BTreeSet<ColumnId>> {
+    let mut columns = BTreeSet::new();
+    let single = body.relations.len() == 1;
+    for expression in body.expressions_mut() {
+        if !single || expression.has_subquery() {
+            return None;
+        }
+        filter_columns(expression, &mut columns);
+    }
+    Some(columns)
+}
+
 impl LocalExecutor {
     pub(super) fn execute_query(
         &self,
@@ -688,7 +700,7 @@ impl LocalExecutor {
             .into_iter()
             .map(|(key, row)| RowMutation::Put { key, row })
             .collect();
-        self.buffer_mutations(schema.id, mutations, env.transaction)
+        self.buffer_mutations(schema.id, mutations, BTreeMap::new(), env.transaction)
     }
 
     fn run_select(
@@ -704,7 +716,14 @@ impl LocalExecutor {
         if let Some(reverse) = self.scan_order(&body, sorter.order)? {
             sorter.order = &[];
             hint.reverse = reverse;
+        } else if let Some((index, reverse)) =
+            self.index_scan_order(&body, &sorter, env.transaction.start_ts())?
+        {
+            sorter.order = &[];
+            hint.reverse = reverse;
+            hint.index = Some(index);
         }
+        hint.columns = referenced_columns(&mut body);
         let SelectBody {
             relations,
             width,
@@ -730,7 +749,7 @@ impl LocalExecutor {
         let source = if row_expressions.iter().any(|e| e.has_subquery()) {
             let collect = ScanHint {
                 expected: None,
-                ..hint
+                ..hint.clone()
             };
             let rows = self
                 .collect_relations(&relations, width, None, collect, env)?
@@ -991,6 +1010,41 @@ impl LocalExecutor {
         Ok(Some(reverse.unwrap_or(false)))
     }
 
+    fn index_scan_order(
+        &self,
+        body: &SelectBody,
+        sorter: &Sorter,
+        read_ts: Timestamp,
+    ) -> Result<Option<(Arc<TableSchema>, bool)>> {
+        let ([relation], None, None, true, false) = (
+            body.relations.as_slice(),
+            &body.grouping,
+            &body.filter,
+            body.windows.is_empty(),
+            body.distinct,
+        ) else {
+            return Ok(None);
+        };
+        let RelationSource::Table(table) = &relation.source else {
+            return Ok(None);
+        };
+        if sorter.order.is_empty()
+            || sorter.needed.is_none_or(|needed| needed > MAX_LOOKUP_ROWS)
+            || relation.filter.as_ref().is_some_and(|f| f.has_subquery())
+        {
+            return Ok(None);
+        }
+        let mut order = Vec::with_capacity(sorter.order.len());
+        for key in sorter.order {
+            let BoundExprKind::Column(column) = &body.projection[key.ordinal].kind else {
+                return Ok(None);
+            };
+            order.push((column.column_id, key.descending, key.nulls_first));
+        }
+        let schema = self.resolve_table(table)?;
+        self.index_order(&schema, relation.filter.as_ref(), &order, read_ts)
+    }
+
     fn collect_relations(
         &self,
         relations: &[BoundRelation],
@@ -1029,7 +1083,7 @@ impl LocalExecutor {
 
         let mut left_rows = None;
         let mut fetched = None;
-        if let Some(single_key) = self.lookup_shape(relation)? {
+        if let Some(single_key) = self.lookup_shape(relation, env.transaction.start_ts())? {
             let cap = (left.len() == 1).then_some(MAX_LOOKUP_ROWS);
             let (rows, complete) =
                 self.collect_relations(left, width, cap, ScanHint::default(), env)?;
@@ -1085,7 +1139,7 @@ impl LocalExecutor {
         Ok(finished && built.emit_unmatched(relation, width, emit)?)
     }
 
-    fn lookup_shape(&self, relation: &BoundRelation) -> Result<Option<bool>> {
+    fn lookup_shape(&self, relation: &BoundRelation, read_ts: Timestamp) -> Result<Option<bool>> {
         let RelationSource::Table(table) = &relation.source else {
             return Ok(None);
         };
@@ -1095,7 +1149,7 @@ impl LocalExecutor {
         let schema = self.resolve_table(table)?;
         let mut constrained = BTreeMap::new();
         if let Some(filter) = &relation.filter {
-            let ids = schema.primary_key_column_ids.iter().copied().collect();
+            let ids = schema.columns.iter().map(|column| column.id).collect();
             collect_primary_key_equalities(filter, &ids, &mut constrained);
         }
         let joined = relation
@@ -1111,7 +1165,14 @@ impl LocalExecutor {
             .iter()
             .find(|id| !constrained.contains_key(id));
         if !open.is_some_and(|id| joined.contains(id)) {
-            return Ok(None);
+            let indexed = self.usable_indexes(schema.id, read_ts).iter().any(|index| {
+                index
+                    .columns
+                    .iter()
+                    .find(|column| !constrained.contains_key(&column.id))
+                    .is_some_and(|column| joined.contains(&column.id))
+            });
+            return Ok(indexed.then_some(relation.keys.len() == 1));
         }
         let unlisted = schema
             .primary_key_column_ids

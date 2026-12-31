@@ -72,7 +72,15 @@ pub enum DmlOperation {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecutionResult {
     /// A table was published in the local catalog and assigned one tablet.
-    CreatedTable { table_id: TableId },
+    CreatedTable {
+        table_id: TableId,
+    },
+
+    CreatedIndex {
+        index_id: TableId,
+    },
+
+    DroppedIndex,
 
     /// A DML statement matched or inserted a number of rows.
     Mutation {

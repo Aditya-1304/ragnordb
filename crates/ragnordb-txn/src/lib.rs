@@ -76,6 +76,7 @@ pub struct Transaction {
     read_spans: BTreeSet<TransactionReadSpan>,
     memory: MemoryCharge,
     charged_write_bytes: usize,
+    schema_generation: u64,
 }
 
 /// Configurable limits for transaction-local memory and distributed prewrite
@@ -233,6 +234,7 @@ impl Transaction {
             read_spans: BTreeSet::new(),
             memory: node_memory().charge(MemoryUse::Transaction),
             charged_write_bytes: 0,
+            schema_generation: 0,
         })
     }
 
@@ -253,6 +255,14 @@ impl Transaction {
         }
         self.footprint_policy = policy;
         Ok(())
+    }
+
+    pub fn schema_generation(&self) -> u64 {
+        self.schema_generation
+    }
+
+    pub fn set_schema_generation(&mut self, generation: u64) {
+        self.schema_generation = generation;
     }
 
     /// Return the transaction's current bounded resource accounting.

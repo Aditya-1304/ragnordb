@@ -36,6 +36,22 @@ pub trait MetadataTableCreator: Send + Sync {
         ))
     }
 
+    fn create_index(
+        &self,
+        _request: CreateTableRequest,
+        _timeout: Duration,
+    ) -> Result<MetadataTableTopology> {
+        Err(Error::NotImplemented(
+            "indexes need a metadata-backed table",
+        ))
+    }
+
+    fn update_index(&self, _definition: TableDefinition, _timeout: Duration) -> Result<()> {
+        Err(Error::NotImplemented(
+            "indexes need a metadata-backed table",
+        ))
+    }
+
     /// Read the committed session epoch used to fence stale connections. A
     /// missing session is distinct from an expired epoch so a caller can
     /// choose registration or fail closed explicitly.

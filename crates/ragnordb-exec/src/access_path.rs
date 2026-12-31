@@ -10,6 +10,8 @@ pub(super) enum AccessPath {
     Scan(ScanSpan),
 }
 
+pub(super) const MAX_INDEX_SPANS: usize = 256;
+
 pub(super) fn ensure_result_row_limit(row_count: usize) -> Result<()> {
     if row_count > MAX_MATERIALIZED_RESULT_ROWS {
         return Err(Error::InvalidArgument(format!(
@@ -80,7 +82,10 @@ pub(super) fn choose_access_path(
     Ok(AccessPath::Point(make_row_key(schema.id, &values)?))
 }
 
-fn collect_lists(expression: &BoundExpr, lists: &mut BTreeMap<ColumnId, BTreeSet<Value>>) {
+pub(super) fn collect_lists(
+    expression: &BoundExpr,
+    lists: &mut BTreeMap<ColumnId, BTreeSet<Value>>,
+) {
     let (column, values) = match &expression.kind {
         BoundExprKind::Binary {
             left,
@@ -158,8 +163,8 @@ fn listed_keys(
 
 #[derive(Default)]
 pub(super) struct ColumnRange {
-    lower: Option<(Value, bool)>,
-    upper: Option<(Value, bool)>,
+    pub(super) lower: Option<(Value, bool)>,
+    pub(super) upper: Option<(Value, bool)>,
 }
 
 impl ColumnRange {
@@ -239,7 +244,7 @@ fn next_key_value(value: &Value) -> Option<Value> {
     }
 }
 
-fn key_after_prefix(prefix: &[Value]) -> Result<Option<Vec<u8>>> {
+pub(super) fn key_after_prefix(prefix: &[Value]) -> Result<Option<Vec<u8>>> {
     for (index, value) in prefix.iter().enumerate().rev() {
         if let Some(next) = next_key_value(value) {
             let mut values = prefix[..index].to_vec();
@@ -250,7 +255,7 @@ fn key_after_prefix(prefix: &[Value]) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn primary_key_scan(
+pub(super) fn primary_key_scan(
     schema: &TableSchema,
     filter: &BoundExpr,
     prefix: Vec<Value>,
@@ -279,6 +284,9 @@ fn primary_key_scan(
     let end_key = match &range.upper {
         Some((value, false)) => Some(encode(&extended(value))?),
         Some((value, true)) => key_after_prefix(&extended(value))?,
+        None if range.lower.is_some() && schema.index.is_some() => {
+            Some(encode(&extended(&Value::Null))?)
+        }
         None => key_after_prefix(&prefix)?,
     };
     if let (Some(start), Some(end)) = (&start_key, &end_key)

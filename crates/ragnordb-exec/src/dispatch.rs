@@ -771,6 +771,9 @@ pub(super) fn submit_with_outcome_recovery(
     }
 }
 
+const PENDING_INTENT_WAIT: Duration = Duration::from_secs(1);
+const MAX_PENDING_INTENT_PAUSE: Duration = Duration::from_millis(16);
+
 /// Resolve one terminal intent only after consulting its authoritative primary
 /// status record. Pending or unavailable status never authorizes a local guess.
 pub(super) fn resolve_foreground_intent(
@@ -794,72 +797,76 @@ pub(super) fn resolve_foreground_intent(
     status_route
         .validate()
         .map_err(|error| Error::CorruptData(error.to_string()))?;
-    let status_request_id = request_context.next_read_request_id(status_route.raft_group_id)?;
-    let status = gateway.transaction_status(
-        &status_route,
-        status_request_id,
-        lock.txn_id,
-        request_context.remaining_timeout()?,
-    )?;
-    request_context.check_active()?;
-    let status = status.ok_or_else(|| Error::TabletUnavailable {
-        reason: format!(
-            "transaction status for intent owner {} is not currently visible",
-            lock.txn_id.0
-        ),
-    })?;
-    if status.primary_tablet_id().map_err(|reason| {
-        Error::CorruptData(format!(
-            "transaction status has invalid authority: {reason}"
-        ))
-    })? != status_route.tablet_id
-    {
-        return Err(Error::CorruptData(format!(
-            "transaction status authority route for transaction {} does not match its participant list",
-            lock.txn_id.0
-        )));
-    }
-
-    match ragnordb_txn::plan_intent_resolution(encoded_key, lock, &status)? {
-        IntentResolutionDecision::Pending { .. } => {
-            let retry_after_ms = ragnordb_txn::pending_intent_retry_after_ms(lock)?;
-            Err(Error::WriteConflict(format!(
-                "transaction {} has a pending intent on this row; retry after at most {retry_after_ms} ms",
+    let give_up = Instant::now() + PENDING_INTENT_WAIT;
+    let mut pause = Duration::from_millis(1);
+    let plan = loop {
+        let status_request_id = request_context.next_read_request_id(status_route.raft_group_id)?;
+        let status = gateway.transaction_status(
+            &status_route,
+            status_request_id,
+            lock.txn_id,
+            request_context.remaining_timeout()?,
+        )?;
+        request_context.check_active()?;
+        let status = status.ok_or_else(|| Error::TabletUnavailable {
+            reason: format!(
+                "transaction status for intent owner {} is not currently visible",
                 lock.txn_id.0
-            )))
+            ),
+        })?;
+        if status.primary_tablet_id().map_err(|reason| {
+            Error::CorruptData(format!(
+                "transaction status has invalid authority: {reason}"
+            ))
+        })? != status_route.tablet_id
+        {
+            return Err(Error::CorruptData(format!(
+                "transaction status authority route for transaction {} does not match its participant list",
+                lock.txn_id.0
+            )));
         }
-        IntentResolutionDecision::Resolve(plan) => {
-            let participant_route =
-                gateway.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
-            participant_route
-                .validate()
-                .map_err(|error| Error::CorruptData(error.to_string()))?;
-            let request_id = request_id_for_logical_command(
-                plan.logical_command_id,
-                participant_route.raft_group_id,
-            )
-            .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-            let outcome = submit_with_outcome_recovery(
-                gateway,
-                &participant_route,
-                request_id,
-                plan.logical_command_id,
-                TabletCommand::ResolveIntent(plan.command),
-                request_context,
-            )
-            .map_err(participant_dispatch_error_to_error)?;
-            if !matches!(
-                outcome.result,
-                ragnordb_tablet::command::TabletCommandApplyResult::ResolveIntent
-            ) {
-                return Err(Error::CorruptData(
-                    "tablet returned a non-resolution outcome for an intent-resolution command"
-                        .to_string(),
-                ));
+
+        match ragnordb_txn::plan_intent_resolution(encoded_key, lock, &status)? {
+            IntentResolutionDecision::Resolve(plan) => break plan,
+            IntentResolutionDecision::Pending { .. } if Instant::now() < give_up => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(MAX_PENDING_INTENT_PAUSE);
             }
-            Ok(())
+            IntentResolutionDecision::Pending { .. } => {
+                let retry_after_ms = ragnordb_txn::pending_intent_retry_after_ms(lock)?;
+                return Err(Error::WriteConflict(format!(
+                    "transaction {} has a pending intent on this row; retry after at most {retry_after_ms} ms",
+                    lock.txn_id.0
+                )));
+            }
         }
+    };
+    let participant_route =
+        gateway.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
+    participant_route
+        .validate()
+        .map_err(|error| Error::CorruptData(error.to_string()))?;
+    let request_id =
+        request_id_for_logical_command(plan.logical_command_id, participant_route.raft_group_id)
+            .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    let outcome = submit_with_outcome_recovery(
+        gateway,
+        &participant_route,
+        request_id,
+        plan.logical_command_id,
+        TabletCommand::ResolveIntent(plan.command),
+        request_context,
+    )
+    .map_err(participant_dispatch_error_to_error)?;
+    if !matches!(
+        outcome.result,
+        ragnordb_tablet::command::TabletCommandApplyResult::ResolveIntent
+    ) {
+        return Err(Error::CorruptData(
+            "tablet returned a non-resolution outcome for an intent-resolution command".to_string(),
+        ));
     }
+    Ok(())
 }
 
 pub(super) const MAX_FOREGROUND_INTENT_RESOLUTIONS: usize = 3;

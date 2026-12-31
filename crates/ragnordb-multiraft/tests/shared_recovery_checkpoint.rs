@@ -59,6 +59,7 @@ fn pre_checkpoint_raft_history_is_recovered_with_checkpointed_database_state() {
                     primary_key_column_ids: vec![ColumnId(1)],
                     schema_version: 1,
                     tablet_count: 1,
+                    index: None,
                 },
             }),
         },

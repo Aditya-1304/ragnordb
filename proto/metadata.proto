@@ -164,6 +164,7 @@ message CreateTableTopology {
     string table_name = 1;
     repeated ragnordb.catalog.ColumnDefinition columns = 2;
     repeated uint64 primary_key_column_ids = 3;
+    ragnordb.catalog.IndexDefinition index = 4;
 }
 
 message HashPartition {

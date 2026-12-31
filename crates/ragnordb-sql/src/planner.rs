@@ -9,8 +9,9 @@ use ragnordb_common::codec::Value;
 use ragnordb_common::ids::{ColumnId, TableId};
 
 use crate::bound::{
-    BoundAssignment, BoundColumnRef, BoundCreateTable, BoundDelete, BoundExpr, BoundInsert,
-    BoundQuery, BoundSelect, BoundStatement, BoundTableRef, BoundUpdate, ConflictAction, Returning,
+    BoundAssignment, BoundColumnRef, BoundCreateIndex, BoundCreateTable, BoundDelete, BoundExpr,
+    BoundInsert, BoundQuery, BoundSelect, BoundStatement, BoundTableRef, BoundUpdate,
+    ConflictAction, Returning,
 };
 
 /// Logical plan for one SQL statement.
@@ -27,6 +28,8 @@ pub enum Plan {
     Rollback,
     ShowTables,
     ShowTransactions,
+    CreateIndex(BoundCreateIndex),
+    DropIndex { name: String, if_exists: bool },
 }
 
 impl Plan {
@@ -71,6 +74,7 @@ pub struct CreateTablePlan {
     pub table_name: String,
     pub columns: Vec<ColumnSchema>,
     pub primary_key_column_ids: Vec<ColumnId>,
+    pub unique: Vec<(String, Vec<ColumnId>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +138,8 @@ pub fn plan(statement: BoundStatement) -> Plan {
         BoundStatement::Rollback => Plan::Rollback,
         BoundStatement::ShowTables => Plan::ShowTables,
         BoundStatement::ShowTransactions => Plan::ShowTransactions,
+        BoundStatement::CreateIndex(index) => Plan::CreateIndex(index),
+        BoundStatement::DropIndex { name, if_exists } => Plan::DropIndex { name, if_exists },
     }
 }
 
@@ -142,6 +148,7 @@ fn plan_create_table(create: BoundCreateTable) -> CreateTablePlan {
         table_name: create.table_name,
         columns: create.columns,
         primary_key_column_ids: create.primary_key_column_ids,
+        unique: create.unique,
     }
 }
 

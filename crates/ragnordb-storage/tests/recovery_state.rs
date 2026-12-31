@@ -43,6 +43,7 @@ fn catalog_update(table_id: TableId) -> CatalogUpdate {
                     primary_key_column_ids: vec![ColumnId(1)],
                     schema_version: 1,
                     tablet_count: 1,
+                    index: None,
                 },
             }),
         },

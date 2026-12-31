@@ -10,7 +10,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    catalog_codec::{ColumnDefinition, TableDefinition},
+    catalog_codec::{ColumnDefinition, IndexDefinition, TableDefinition},
     ids::{
         ClientRequestId, ColumnId, CommandKind, LogicalCommandId, NodeId, RaftGroupId, ReplicaId,
         RequestId, TableId, TabletId, Timestamp,
@@ -173,6 +173,7 @@ pub struct CreateTableRequest {
     pub table_name: String,
     pub columns: Vec<ColumnDefinition>,
     pub primary_key_column_ids: Vec<ColumnId>,
+    pub index: Option<IndexDefinition>,
 }
 
 /// Durable metadata proposal envelope carrying the identity used for retry
@@ -1174,7 +1175,7 @@ impl CreateTableRequest {
                     "primary-key column ID must reference a declared column",
                 ))?;
 
-            if column.nullable {
+            if column.nullable && self.index.is_none() {
                 return Err(MetadataCommandCodecError::InvalidTable(
                     "primary-key columns cannot be nullable",
                 ));
@@ -1197,6 +1198,7 @@ impl CreateTableRequest {
                 .iter()
                 .map(|column_id| column_id.0)
                 .collect(),
+            index: self.index.as_ref().map(IndexDefinition::to_proto),
         }
     }
 
@@ -1216,6 +1218,7 @@ impl CreateTableRequest {
                 .into_iter()
                 .map(ColumnId)
                 .collect(),
+            index: proto.index.map(IndexDefinition::from_proto),
         };
 
         request.validate()?;

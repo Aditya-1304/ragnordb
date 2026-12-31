@@ -187,7 +187,7 @@ impl MetadataRpcClient {
         after: Timestamp,
         count: u64,
         timeout: Duration,
-    ) -> Result<Timestamp> {
+    ) -> Result<(Timestamp, u64)> {
         match self.send(
             target,
             METADATA_RAFT_GROUP_ID,
@@ -196,7 +196,8 @@ impl MetadataRpcClient {
         )? {
             MetadataResponse::AllocateTimestamp {
                 timestamp: Some(first),
-            } => Ok(first),
+                schema_generation,
+            } => Ok((first, schema_generation)),
             _ => Err(Error::ProposalUnavailable {
                 reason: "node cannot allocate cluster timestamps".to_string(),
             }),

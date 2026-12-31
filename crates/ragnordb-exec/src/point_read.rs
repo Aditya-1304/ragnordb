@@ -61,6 +61,20 @@ impl LocalExecutor {
         {
             return Ok(None);
         }
+        let indexed = self
+            .schema_snapshot()
+            .indexes_of(schema.id)
+            .iter()
+            .any(|index| {
+                assignments.as_ref().is_none_or(|assignments| {
+                    assignments
+                        .iter()
+                        .any(|a| index.column_by_id(a.column.column_id).is_some())
+                })
+            });
+        if indexed {
+            return Ok(None);
+        }
         validate_filter(&schema, &filter)?;
         for assignment in assignments.iter().flatten() {
             validate_update_assignment(&schema, assignment)?;
@@ -147,12 +161,16 @@ pub fn own_point_write(
 ) -> Result<Option<Option<Vec<u8>>>> {
     let encoded_key = ragnordb_storage::key::encode_row_key(key)?;
     transaction.record_read(encoded_key.clone())?;
-    Ok(transaction
-        .pending_write(&encoded_key)
+    Ok(pending_point(transaction, &encoded_key))
+}
+
+pub(super) fn pending_point(transaction: &Transaction, key: &[u8]) -> Option<Option<Vec<u8>>> {
+    transaction
+        .pending_write(key)
         .map(|mutation| match mutation {
             Mutation::Put(encoded_row) => Some(encoded_row.clone()),
             Mutation::Delete => None,
-        }))
+        })
 }
 
 pub struct PointMutation {

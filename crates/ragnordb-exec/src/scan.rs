@@ -1,6 +1,6 @@
 use super::*;
 
-const TABLET_SCAN_PAGE_ROWS: u32 = 1_024;
+pub(super) const TABLET_SCAN_PAGE_ROWS: u32 = 1_024;
 
 pub(super) const MATERIALIZED_ROW_COPIES: usize = 3;
 
@@ -15,10 +15,20 @@ pub(super) struct PendingScanFragment {
     topology_refreshes: u32,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ScanHint {
     pub(super) expected: Option<usize>,
     pub(super) reverse: bool,
+    pub(super) columns: Option<BTreeSet<ColumnId>>,
+    pub(super) index: Option<Arc<TableSchema>>,
+}
+
+impl ScanHint {
+    pub(super) fn covers(&self, index: &TableSchema) -> bool {
+        self.columns
+            .as_ref()
+            .is_some_and(|columns| columns.iter().all(|id| index.column_by_id(*id).is_some()))
+    }
 }
 
 const MAX_CONCURRENT_POINT_READS: usize = 128;
@@ -64,9 +74,12 @@ impl LocalExecutor {
         let first_page = hint.expected.map_or(TABLET_SCAN_PAGE_ROWS, |rows| {
             rows.clamp(16, TABLET_SCAN_PAGE_ROWS as usize) as u32
         });
+        let covered = std::cell::Cell::new(false);
         let mut emit = |key: RowKey, row: Row| -> Result<bool> {
             let row = KeyedRow { key, row };
-            validate_stored_keyed_row(schema, &row)?;
+            if !covered.get() {
+                validate_stored_keyed_row(schema, &row)?;
+            }
             if let Some(filter) = filter
                 && !expression::evaluate_filter(filter, &row.row)?
             {
@@ -74,6 +87,19 @@ impl LocalExecutor {
             }
             visit(row)
         };
+
+        if let Some(index) = &hint.index {
+            covered.set(hint.covers(index));
+            return self.for_each_in_index_order(
+                transaction,
+                schema,
+                index,
+                filter,
+                &hint,
+                &mut request_context,
+                &mut emit,
+            );
+        }
 
         match choose_access_path(schema, filter)? {
             AccessPath::Empty => Ok(()),
@@ -91,18 +117,8 @@ impl LocalExecutor {
                     keys.reverse();
                 }
                 let references = keys.iter().collect::<Vec<_>>();
-                let tablet_id = self.route_row_key(&keys[0])?;
-                let fetched = self.fetch_points(
-                    transaction,
-                    &references,
-                    tablet_id,
-                    request_context.as_deref(),
-                )?;
-                for (key, fetched) in keys.into_iter().zip(fetched) {
-                    let row = match fetched {
-                        Some(row) => row.map(|row| decode_row(&row)).transpose()?,
-                        None => self.point_row(transaction, &key, &mut request_context)?,
-                    };
+                let rows = self.point_rows(transaction, &references, &mut request_context, true)?;
+                for (key, row) in keys.into_iter().zip(rows) {
                     if let Some(row) = row
                         && !emit(key, row)?
                     {
@@ -113,6 +129,38 @@ impl LocalExecutor {
             }
             AccessPath::Scan(span) => {
                 transaction.record_read_span(transaction_read_span(schema.id, &span)?)?;
+                if let Some((mut rows, covers)) = self.index_candidates(
+                    transaction,
+                    schema,
+                    filter,
+                    &span,
+                    &hint,
+                    &mut request_context,
+                )? {
+                    covered.set(covers);
+                    if hint.reverse {
+                        rows.reverse();
+                    }
+                    let mut size = hint.expected.unwrap_or(MAX_LISTED_KEYS).max(16);
+                    let mut rows = rows.into_iter();
+                    loop {
+                        size = size.min(MAX_LISTED_KEYS);
+                        let batch = rows.by_ref().take(size).collect::<Vec<_>>();
+                        if batch.is_empty()
+                            || !self.emit_candidates(
+                                transaction,
+                                schema,
+                                batch,
+                                covers,
+                                &mut request_context,
+                                &mut emit,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                        size *= 4;
+                    }
+                }
                 if self.is_local_compatibility_table(schema.id) {
                     self.local_scan_each_row(
                         transaction,
@@ -468,7 +516,7 @@ impl LocalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn distributed_scan_each_row(
+    pub(super) fn distributed_scan_each_row(
         &self,
         transaction: &Transaction,
         table_id: TableId,
@@ -738,6 +786,7 @@ impl LocalExecutor {
         keys: &[&RowKey],
         tablet_id: TabletId,
         request_context: Option<&TabletRequestContext>,
+        track: bool,
     ) -> Result<Vec<Option<Option<Vec<u8>>>>> {
         let mut fetched = vec![None; keys.len()];
         let (Some(gateway), Some(context), [first, _, ..]) =
@@ -754,7 +803,13 @@ impl LocalExecutor {
             let (sender, results) = std::sync::mpsc::channel();
             let mut tickets = Vec::with_capacity(keys.len());
             for (offset, key) in keys.iter().enumerate() {
-                if own_point_write(transaction, key)?.is_some() {
+                let encoded_key = ragnordb_storage::key::encode_row_key(key)?;
+                let own = pending_point(transaction, &encoded_key);
+                if track {
+                    transaction.record_read(encoded_key)?;
+                }
+                if own.is_some() {
+                    fetched[batch * MAX_CONCURRENT_POINT_READS + offset] = own;
                     continue;
                 }
                 let sender = sender.clone();
@@ -801,8 +856,17 @@ impl LocalExecutor {
         if let Some(context) = request_context.as_deref_mut() {
             context.check_active()?;
         }
+        transaction.record_read(ragnordb_storage::key::encode_row_key(row_key)?)?;
+        self.untracked_point_row(transaction, row_key, request_context)
+    }
+
+    pub(super) fn untracked_point_row(
+        &self,
+        transaction: &Transaction,
+        row_key: &RowKey,
+        request_context: &mut Option<&mut TabletRequestContext>,
+    ) -> Result<Option<Row>> {
         let encoded_key = ragnordb_storage::key::encode_row_key(row_key)?;
-        transaction.record_read(encoded_key.clone())?;
         if let Some(mutation) = transaction.pending_write(&encoded_key) {
             return match mutation {
                 Mutation::Put(encoded_row) => decode_row(encoded_row).map(Some),

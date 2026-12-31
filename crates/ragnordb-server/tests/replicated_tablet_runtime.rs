@@ -967,6 +967,7 @@ async fn three_node_runtime_admits_concurrent_barriers_and_replicates_sql_commit
             },
         ],
         primary_key_column_ids: vec![ColumnId(1)],
+        index: None,
     };
     let request_id = RequestId {
         client_id: 0x55,
@@ -2096,6 +2097,7 @@ async fn stale_routed_tablet_leader_fails_over_after_runtime_drop() {
             },
         ],
         primary_key_column_ids: vec![ColumnId(1)],
+        index: None,
     };
     let request_id = RequestId {
         client_id: 0x66,

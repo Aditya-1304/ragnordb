@@ -203,6 +203,8 @@ pub struct CreateTableTopology {
     pub columns: ::prost::alloc::vec::Vec<super::catalog::ColumnDefinition>,
     #[prost(uint64, repeated, tag = "3")]
     pub primary_key_column_ids: ::prost::alloc::vec::Vec<u64>,
+    #[prost(message, optional, tag = "4")]
+    pub index: ::core::option::Option<super::catalog::IndexDefinition>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct HashPartition {

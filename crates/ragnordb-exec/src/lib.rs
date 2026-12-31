@@ -27,6 +27,7 @@ mod background_commit;
 mod catalog_sync;
 mod dispatch;
 mod gateway;
+mod index;
 mod point_read;
 mod query;
 mod rows;
@@ -39,6 +40,7 @@ mod window;
 use access_path::*;
 use dispatch::*;
 pub use gateway::*;
+use index::*;
 pub use point_read::*;
 use rows::*;
 use scan::*;
@@ -82,9 +84,9 @@ use ragnordb_common::{
     rpc_codec::{TabletPointReadInspection, TabletRoute, TabletScanBatch},
 };
 use ragnordb_sql::{
-    BoundBinaryOperator, BoundColumnRef, BoundExpr, BoundExprKind, BoundTableRef, CreateTablePlan,
-    DeletePlan, ExpressionType, InsertPlan, Plan, QueryColumn, Returning, SelectPlan,
-    UpdateAssignmentPlan, UpdatePlan,
+    BoundBinaryOperator, BoundColumnRef, BoundExpr, BoundExprKind, BoundTableRef, ConflictOn,
+    CreateTablePlan, DeletePlan, ExpressionType, InsertPlan, Plan, QueryColumn, Returning,
+    SelectPlan, UpdateAssignmentPlan, UpdatePlan,
 };
 
 use ragnordb_storage::{

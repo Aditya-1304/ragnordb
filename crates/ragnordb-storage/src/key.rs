@@ -15,7 +15,7 @@
 //! `0x00 0xff`; `0x00 0x00` terminates the component. this makes strings
 //! prefix free while preserving their bytewise ordering
 //!
-//! SQL primary key columns are non nullable, so `NULL` is rejected
+//! `NULL` sorts last and only appears in secondary index keys
 //!
 //! A complete row key uses this representation:
 //!
@@ -44,6 +44,7 @@ const KEY_TAG_INT: u8 = 0x10;
 const KEY_TAG_TEXT: u8 = 0x20;
 const KEY_TAG_BOOL: u8 = 0x30;
 const KEY_TAG_DECIMAL: u8 = 0x40;
+const KEY_TAG_NULL: u8 = 0xf0;
 
 const TEXT_ESCAPE: u8 = 0x00;
 const TEXT_TERMINATOR: u8 = 0x00;
@@ -204,9 +205,7 @@ fn encode_primary_key_value(value: &Value, output: &mut Vec<u8>) -> Result<()> {
             output.extend_from_slice(&ordered.to_be_bytes());
         }
 
-        Value::Null => {
-            return Err(invalid_key("NULL cannot be encoded as a primary-key value"));
-        }
+        Value::Null => output.push(KEY_TAG_NULL),
     }
 
     Ok(())
@@ -244,6 +243,8 @@ fn decode_primary_key_value(decoder: &mut KeyDecoder<'_>) -> Result<Value> {
             let raw = (u128::from_be_bytes(encoded) ^ DECIMAL_SIGN_BIT) as i128;
             Ok(Value::Decimal(Decimal::from_raw(raw)))
         }
+
+        KEY_TAG_NULL => Ok(Value::Null),
 
         tag => Err(corrupt_key(format!("unknown primary-key tag 0x{tag:02x}"))),
     }
@@ -491,11 +492,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_null_primary_key_as_invalid_argument() {
-        let error = encode_primary_key(&[Value::Null]).unwrap_err();
-
-        assert!(matches!(error, Error::InvalidArgument(_)));
-        assert!(error.to_string().contains("NULL cannot be encoded"));
+    fn null_sorts_after_every_value() {
+        let null = encode_primary_key(&[Value::Null]).unwrap();
+        for value in [
+            Value::Int(i64::MAX),
+            Value::Text("\u{10ffff}".into()),
+            Value::Bool(true),
+            Value::Decimal(Decimal::from_raw(i128::MAX)),
+        ] {
+            assert!(encode_primary_key(&[value]).unwrap() < null);
+        }
+        assert_eq!(decode_primary_key(&null).unwrap(), [Value::Null]);
     }
 
     #[test]

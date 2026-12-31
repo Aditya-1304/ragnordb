@@ -202,6 +202,10 @@ impl LocalExecutor {
 
             Plan::ShowTables => self.execute_show_tables(),
 
+            Plan::CreateIndex(_) | Plan::DropIndex { .. } => Err(Error::NotImplemented(
+                "indexes need a metadata-backed table",
+            )),
+
             // The distributed server replaces this with its bounded registry
             // snapshot. The local compatibility executor has no durable
             // transaction lifecycle entries, so its accurate result is empty.
@@ -222,7 +226,13 @@ impl LocalExecutor {
             table_name,
             columns,
             primary_key_column_ids,
+            unique,
         } = plan;
+        if !unique.is_empty() {
+            return Err(Error::NotImplemented(
+                "indexes need a metadata-backed table",
+            ));
+        }
 
         let outcome = {
             let catalog = &mut self.catalog;
@@ -254,7 +264,13 @@ impl LocalExecutor {
             table_name,
             columns,
             primary_key_column_ids,
+            unique,
         } = plan;
+        if !unique.is_empty() {
+            return Err(Error::NotImplemented(
+                "indexes need a metadata-backed table",
+            ));
+        }
 
         let outcome =
             self.catalog
@@ -309,6 +325,7 @@ impl LocalExecutor {
             .schema_snapshot()
             .list_tables()
             .into_iter()
+            .filter(|table| table.index.is_none())
             .take(MAX_MATERIALIZED_RESULT_ROWS + 1)
             .map(|table| Row {
                 values: vec![Value::Text(table.name.clone())],
@@ -357,9 +374,11 @@ impl LocalExecutor {
             )?;
             rows = result.rows.into_iter().map(|row| row.values).collect();
         }
-        let keep_first = on_conflict
+        let conflict_on = on_conflict.as_ref().map(|action| action.on);
+        let do_nothing = on_conflict
             .as_ref()
             .is_some_and(|action| action.assignments.is_empty());
+        let keep_first = do_nothing && !matches!(conflict_on, Some(ConflictOn::Index(_)));
 
         let mut prepared = Vec::with_capacity(rows.len());
         let mut statement_keys = BTreeSet::new();
@@ -395,56 +414,82 @@ impl LocalExecutor {
         // Establish the complete routing destination before performing any
         // duplicate checks. A statement spanning tablets must fail at this
         // boundary even when one of its keys already exists locally.
-        let tablet_id = self.single_destination(schema.id, prepared.iter().map(|(key, _)| key))?;
+        self.single_destination(schema.id, prepared.iter().map(|(key, _)| key))?;
 
-        // Check every destination before buffering any mutation. Since this
-        // executor holds exclusive access during the call, a later apply pass
-        // cannot observe a different local storage state.
+        let mut conflicting = match conflict_on {
+            Some(ConflictOn::Index(index)) => Some(self.conflicting_rows(
+                &schema,
+                index,
+                &mut prepared,
+                do_nothing,
+                transaction,
+                &mut request_context,
+            )?),
+            _ => None,
+        };
         let keys = prepared.iter().map(|(key, _)| key).collect::<Vec<_>>();
-        let fetched =
-            self.fetch_points(transaction, &keys, tablet_id, request_context.as_deref())?;
-        let mut writes = Vec::with_capacity(prepared.len());
-        for ((key, row), fetched) in prepared.into_iter().zip(fetched) {
-            let existing = match fetched {
-                Some(existing) => existing.map(|row| decode_row(&row)).transpose()?,
-                None => self.point_row(transaction, &key, &mut request_context)?,
+        let stored = self.point_rows(transaction, &keys, &mut request_context, true)?;
+        let mut changes = Vec::with_capacity(prepared.len());
+        for (position, ((key, row), stored)) in prepared.into_iter().zip(stored).enumerate() {
+            let existing = match &mut conflicting {
+                Some(conflicting) => conflicting[position].take(),
+                None => None,
             };
-            let Some(existing) = existing else {
-                writes.push((key, row));
+            let existing = match (existing, stored) {
+                (None, Some(row)) if conflicting.is_none() && on_conflict.is_some() => {
+                    Some(KeyedRow {
+                        key: key.clone(),
+                        row,
+                    })
+                }
+                (None, Some(_)) => {
+                    return Err(Error::ConstraintViolation(format!(
+                        "cannot insert duplicate primary key into table {}",
+                        schema.name
+                    )));
+                }
+                (existing, _) => existing,
+            };
+            let (Some(existing), Some(action)) = (existing, &on_conflict) else {
+                changes.push(RowChange {
+                    key,
+                    old: None,
+                    new: Some(row),
+                });
                 continue;
             };
-            let Some(action) = &on_conflict else {
-                return Err(Error::ConstraintViolation(format!(
-                    "cannot insert duplicate primary key into table {}",
-                    schema.name
-                )));
-            };
-            if action.assignments.is_empty() {
+            if do_nothing {
                 continue;
             }
-            let mut combined = existing.clone();
+            let mut combined = existing.row.clone();
             combined.values.extend(row.values);
             if let Some(filter) = &action.filter
                 && !expression::evaluate_filter(filter, &combined)?
             {
                 continue;
             }
-            let mut updated = existing;
+            let mut updated = existing.row.clone();
             for assignment in &action.assignments {
                 let column = validate_bound_column(schema.as_ref(), &assignment.column)?;
                 updated.values[assignment.column.ordinal] =
                     coerce_value(column, evaluate(&assignment.value, &combined)?)?;
             }
             validate_constructed_row(schema.as_ref(), &updated)?;
-            writes.push((key, updated));
+            changes.push(RowChange {
+                key: existing.key,
+                old: Some(existing.row),
+                new: Some(updated),
+            });
         }
-        let affected_rows = writes.len();
-        let returning = returning_rows(returning.as_ref(), writes.iter().map(|(_, row)| row))?;
-        let mutations = writes
-            .into_iter()
-            .map(|(key, row)| RowMutation::Put { key, row })
-            .collect();
-        self.buffer_mutations(schema.id, mutations, transaction)?;
+        if conflict_on == Some(ConflictOn::Any) {
+            self.drop_unique_conflicts(&schema, &mut changes, transaction, &mut request_context)?;
+        }
+        let affected_rows = changes.len();
+        let returning = returning_rows(
+            returning.as_ref(),
+            changes.iter().filter_map(|change| change.new.as_ref()),
+        )?;
+        self.buffer_changes(&schema, changes, transaction, &mut request_context)?;
 
         Ok(ExecutionResult::Mutation {
             operation: DmlOperation::Insert,
@@ -457,6 +502,7 @@ impl LocalExecutor {
         &self,
         table_id: TableId,
         mutations: Vec<RowMutation>,
+        mut writes: BTreeMap<Vec<u8>, Mutation>,
         transaction: &mut Transaction,
     ) -> Result<()> {
         if mutations.is_empty() {
@@ -474,7 +520,6 @@ impl LocalExecutor {
             self.local_tablet_for_route(table_id, tablet_id)?
                 .buffer_batch(transaction, mutations)
         } else {
-            let mut writes = BTreeMap::new();
             for mutation in mutations {
                 let (key, mutation) = match mutation {
                     RowMutation::Put { key, row } => (key, Mutation::Put(encode_row(&row)?)),
@@ -633,19 +678,19 @@ impl LocalExecutor {
                 &matched.row,
                 &mut |expression, row| self.evaluate_correlated(expression, row, &mut env),
             )?;
-            prepared.push(KeyedRow {
+            prepared.push(RowChange {
                 key: matched.key,
-                row,
+                old: Some(matched.row),
+                new: Some(row),
             });
         }
 
         let affected_rows = prepared.len();
-        let returning = returning_rows(returning.as_ref(), prepared.iter().map(|row| &row.row))?;
-        let mutations = prepared
-            .into_iter()
-            .map(|KeyedRow { key, row }| RowMutation::Put { key, row })
-            .collect();
-        self.buffer_mutations(schema.id, mutations, env.transaction)?;
+        let returning = returning_rows(
+            returning.as_ref(),
+            prepared.iter().filter_map(|change| change.new.as_ref()),
+        )?;
+        self.buffer_changes(&schema, prepared, env.transaction, &mut env.context)?;
 
         Ok(ExecutionResult::Mutation {
             operation: DmlOperation::Update,
@@ -672,11 +717,15 @@ impl LocalExecutor {
 
         let affected_rows = matching.len();
         let returning = returning_rows(returning.as_ref(), matching.iter().map(|row| &row.row))?;
-        let mutations = matching
+        let changes = matching
             .into_iter()
-            .map(|matched| RowMutation::Delete { key: matched.key })
+            .map(|matched| RowChange {
+                key: matched.key,
+                old: Some(matched.row),
+                new: None,
+            })
             .collect();
-        self.buffer_mutations(schema.id, mutations, env.transaction)?;
+        self.buffer_changes(&schema, changes, env.transaction, &mut env.context)?;
 
         Ok(ExecutionResult::Mutation {
             operation: DmlOperation::Delete,

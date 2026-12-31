@@ -418,6 +418,7 @@ mod tests {
                     primary_key_column_ids: vec![ColumnId(1)],
                     schema_version: 1,
                     tablet_count: 1,
+                    index: None,
                 },
             }),
             ragnordb_catalog::MetadataApplyOutcome::Applied

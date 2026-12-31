@@ -74,6 +74,7 @@ impl MetadataTableCreator for TestMetadataTableCreator {
             primary_key_column_ids: request.primary_key_column_ids,
             schema_version: 1,
             tablet_count: self.tablet_count,
+            index: None,
         })
     }
 

@@ -35,6 +35,7 @@ fn create_request(name: &str) -> CreateTableRequest {
         ],
 
         primary_key_column_ids: vec![ColumnId(1)],
+        index: None,
     }
 }
 
@@ -54,6 +55,7 @@ fn table() -> TableDefinition {
 
         schema_version: 1,
         tablet_count: 2,
+        index: None,
     }
 }
 

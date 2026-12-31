@@ -1,7 +1,7 @@
 //! this file uses r#type in multiple places
 //! The protobuf field `type` is Rust keyword, so prost generates it as `r#type`. The codec uses `self.ty.to_proto() as i32` for the prost field
 
-use crate::ids::ColumnId;
+use crate::ids::{ColumnId, TableId, Timestamp};
 use crate::proto::catalog;
 
 /// This describes a single column in a table schema, used in
@@ -99,6 +99,46 @@ pub struct TableDefinition {
     pub primary_key_column_ids: Vec<ColumnId>,
     pub schema_version: u64,
     pub tablet_count: u32,
+    pub index: Option<IndexDefinition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDefinition {
+    pub table_id: TableId,
+    pub column_ids: Vec<ColumnId>,
+    pub unique: bool,
+    pub ready_ts: Timestamp,
+}
+
+impl IndexDefinition {
+    pub const BUILDING: Timestamp = Timestamp(0);
+    pub const DROPPED: Timestamp = Timestamp(u64::MAX);
+
+    pub fn is_dropped(&self) -> bool {
+        self.ready_ts == Self::DROPPED
+    }
+
+    pub fn usable_at(&self, read_ts: Timestamp) -> bool {
+        self.ready_ts != Self::BUILDING && !self.is_dropped() && read_ts >= self.ready_ts
+    }
+
+    pub fn to_proto(&self) -> catalog::IndexDefinition {
+        catalog::IndexDefinition {
+            table_id: self.table_id.0,
+            column_ids: self.column_ids.iter().map(|id| id.0).collect(),
+            unique: self.unique,
+            ready_ts: self.ready_ts.0,
+        }
+    }
+
+    pub fn from_proto(proto: catalog::IndexDefinition) -> Self {
+        Self {
+            table_id: TableId(proto.table_id),
+            column_ids: proto.column_ids.into_iter().map(ColumnId).collect(),
+            unique: proto.unique,
+            ready_ts: Timestamp(proto.ready_ts),
+        }
+    }
 }
 
 impl TableDefinition {
@@ -114,6 +154,7 @@ impl TableDefinition {
                 .collect(),
             schema_version: self.schema_version,
             tablet_count: self.tablet_count,
+            index: self.index.as_ref().map(IndexDefinition::to_proto),
         }
     }
 
@@ -134,6 +175,7 @@ impl TableDefinition {
                 .collect(),
             schema_version: proto.schema_version,
             tablet_count: proto.tablet_count,
+            index: proto.index.map(IndexDefinition::from_proto),
         })
     }
 }
@@ -182,6 +224,7 @@ mod tests {
             primary_key_column_ids: vec![ColumnId(1)],
             schema_version: 1,
             tablet_count: 4,
+            index: None,
         };
 
         let proto = table.to_proto();

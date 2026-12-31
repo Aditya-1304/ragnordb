@@ -349,6 +349,7 @@ fn metadata_state_machine_replays_the_same_request_result() {
             nullable: false,
         }],
         primary_key_column_ids: vec![ColumnId(1)],
+        index: None,
     });
 
     for (index, command) in [

@@ -463,6 +463,8 @@ pub struct AllocateTimestampResponse {
     pub timestamp: ::core::option::Option<super::ids::Timestamp>,
     #[prost(uint64, optional, tag = "2")]
     pub rpc_attempt_id: ::core::option::Option<u64>,
+    #[prost(uint64, tag = "3")]
+    pub schema_generation: u64,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReplicaRoute {

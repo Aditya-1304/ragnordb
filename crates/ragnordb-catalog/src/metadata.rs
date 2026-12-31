@@ -1571,6 +1571,15 @@ impl MetadataState {
             ));
         }
 
+        if let Some(index) = &request.index
+            && self
+                .tables
+                .get(&index.table_id)
+                .is_none_or(|table| table.index.is_some())
+        {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTable(index.table_id));
+        }
+
         let Some((selected_nodes, placement_policy)) = select_initial_placement(&self.nodes) else {
             return MetadataApplyOutcome::Rejected(MetadataRejection::NoRegisteredNodes);
         };
@@ -1615,6 +1624,7 @@ impl MetadataState {
             primary_key_column_ids: request.primary_key_column_ids,
             schema_version: 1,
             tablet_count: INITIAL_TABLET_COUNT,
+            index: request.index,
         };
 
         let schema = match TableSchema::from_definition(table_definition) {
@@ -2205,7 +2215,20 @@ impl MetadataState {
             });
         }
 
-        if updated.name != existing.name {
+        let dropped = |schema: &TableSchema| schema.index.as_ref().is_some_and(|i| i.is_dropped());
+        let without_state = |schema: &TableSchema| {
+            schema
+                .index
+                .as_ref()
+                .map(|index| (index.table_id, index.column_ids.clone(), index.unique))
+        };
+        if dropped(&existing) || without_state(&existing) != without_state(&updated) {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::InvalidCommand(
+                "only the state of a live index can change".to_string(),
+            ));
+        }
+
+        if updated.name != existing.name && !dropped(&updated) {
             return MetadataApplyOutcome::Rejected(MetadataRejection::TableRenameNotSupported(
                 updated.id,
             ));
@@ -2266,6 +2289,7 @@ impl MetadataState {
 
         self.tables.insert(table_id, Arc::new(updated));
 
+        self.table_ids_by_name.remove(&existing.name);
         self.table_ids_by_name.insert(updated_name, table_id);
 
         MetadataApplyOutcome::Applied
@@ -2400,6 +2424,12 @@ fn request_id_for_logical_id(logical_command_id: &LogicalCommandId) -> RequestId
         client_id: logical_command_id.client_request_id.client_id,
         sequence: logical_command_id.client_request_id.request_sequence,
         raft_group_id: ragnordb_common::metadata_codec::RESERVED_METADATA_RAFT_GROUP_ID,
+    }
+}
+
+impl MetadataState {
+    pub fn index_generation(&self) -> u64 {
+        crate::index_generation(self.tables.values())
     }
 }
 

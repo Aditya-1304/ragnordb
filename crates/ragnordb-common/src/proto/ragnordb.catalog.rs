@@ -26,6 +26,19 @@ pub struct TableDefinition {
     pub schema_version: u64,
     #[prost(uint32, tag = "6")]
     pub tablet_count: u32,
+    #[prost(message, optional, tag = "7")]
+    pub index: ::core::option::Option<IndexDefinition>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IndexDefinition {
+    #[prost(uint64, tag = "1")]
+    pub table_id: u64,
+    #[prost(uint64, repeated, tag = "2")]
+    pub column_ids: ::prost::alloc::vec::Vec<u64>,
+    #[prost(bool, tag = "3")]
+    pub unique: bool,
+    #[prost(uint64, tag = "4")]
+    pub ready_ts: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

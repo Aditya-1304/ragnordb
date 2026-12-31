@@ -16,6 +16,7 @@ pub struct MetadataProposalClient {
     admin_client_id: u128,
     next_admin_sequence: Arc<AtomicU64>,
     timestamp_leader: Arc<AtomicU64>,
+    pub(super) schema_generation: Arc<AtomicU64>,
 }
 
 impl MetadataProposalClient {
@@ -45,6 +46,7 @@ impl MetadataProposalClient {
             admin_client_id,
             next_admin_sequence: Arc::new(AtomicU64::new(1)),
             timestamp_leader: Arc::new(AtomicU64::new(local_node_id.0)),
+            schema_generation: Arc::default(),
         }
     }
 
@@ -123,7 +125,12 @@ impl MetadataProposalClient {
             };
             let error = match result {
                 Err(error) if metadata_error_can_forward(&error) => error,
-                result => return result,
+                Ok((first, schema_generation)) => {
+                    self.schema_generation
+                        .fetch_max(schema_generation, Ordering::AcqRel);
+                    return Ok(first);
+                }
+                Err(error) => return Err(error),
             };
             let next = self
                 .metadata_nodes
@@ -144,7 +151,7 @@ impl MetadataProposalClient {
         after: Timestamp,
         count: u64,
         timeout: Duration,
-    ) -> Result<Timestamp> {
+    ) -> Result<(Timestamp, u64)> {
         let (reply, response) = mpsc::channel();
         self.requests
             .try_send(MetadataHostRequest::AllocateTimestamps(TimestampWaiter {
@@ -772,6 +779,32 @@ impl MetadataTableCreator for MetadataProposalClient {
         timeout: Duration,
     ) -> Result<MetadataTableTopology> {
         self.propose_create_table_topology(request, request_id, logical_request_id, timeout)
+    }
+
+    fn create_index(
+        &self,
+        request: CreateTableRequest,
+        timeout: Duration,
+    ) -> Result<MetadataTableTopology> {
+        let request_id = self.next_metadata_admin_request_id()?;
+        self.propose_create_table_topology(request, request_id, None, timeout)
+    }
+
+    fn update_index(
+        &self,
+        table: ragnordb_common::catalog_codec::TableDefinition,
+        timeout: Duration,
+    ) -> Result<()> {
+        let command = MetadataCommand::UpdateTableSchema {
+            expected_schema_version: table.schema_version - 1,
+            table,
+        };
+        match self.propose_admin_command(command, timeout)? {
+            MetadataApplyOutcome::Rejected(rejection) => {
+                Err(Error::WriteConflict(rejection.to_string()))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn register_client(

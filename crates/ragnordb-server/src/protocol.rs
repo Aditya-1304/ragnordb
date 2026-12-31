@@ -34,6 +34,25 @@ pub fn execution_response(result: &ExecutionResult) -> JsonValue {
             }
         }),
 
+        ExecutionResult::CreatedIndex { index_id } => json!({
+            "ok": true,
+            "result": {
+                "type": "created_index",
+                "index_id": index_id.0
+            },
+            "columns": [],
+            "rows": []
+        }),
+
+        ExecutionResult::DroppedIndex => json!({
+            "ok": true,
+            "result": {
+                "type": "dropped_index"
+            },
+            "columns": [],
+            "rows": []
+        }),
+
         ExecutionResult::Mutation {
             operation,
             affected_rows,
@@ -151,6 +170,8 @@ pub fn execution_stats(result: &ExecutionResult) -> ExecutionStats {
         },
 
         ExecutionResult::CreatedTable { .. }
+        | ExecutionResult::CreatedIndex { .. }
+        | ExecutionResult::DroppedIndex
         | ExecutionResult::TransactionStarted { .. }
         | ExecutionResult::TransactionRolledBack { .. } => ExecutionStats {
             rows_read: 0,

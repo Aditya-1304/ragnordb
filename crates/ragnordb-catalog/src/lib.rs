@@ -20,7 +20,9 @@ pub use metadata::{MetadataApplyOutcome, MetadataRejection, MetadataState, Metad
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use ragnordb_common::catalog_codec::{ColumnDefinition, DataType, TableDefinition};
+use ragnordb_common::catalog_codec::{
+    ColumnDefinition, DataType, IndexDefinition, TableDefinition,
+};
 use ragnordb_common::ids::{ColumnId, TableId};
 use ragnordb_common::{Error, Result};
 
@@ -92,6 +94,8 @@ pub struct TableSchema {
 
     /// Number of tablets assigned to the table.
     pub tablet_count: u32,
+
+    pub index: Option<IndexDefinition>,
 }
 
 impl TableSchema {
@@ -108,6 +112,13 @@ impl TableSchema {
     /// Return the row-layout ordinal for a stable column identifier.
     pub fn column_ordinal(&self, id: ColumnId) -> Option<usize> {
         self.columns.iter().position(|column| column.id == id)
+    }
+
+    pub fn key_column_ids(&self) -> &[ColumnId] {
+        match &self.index {
+            Some(index) if index.unique => &index.column_ids,
+            _ => &self.primary_key_column_ids,
+        }
     }
 
     /// Resolve the primary-key columns in key-encoding order.
@@ -141,6 +152,7 @@ impl TableSchema {
             primary_key_column_ids: self.primary_key_column_ids.clone(),
             schema_version: self.schema_version,
             tablet_count: self.tablet_count,
+            index: self.index.clone(),
         }
     }
 
@@ -156,6 +168,7 @@ impl TableSchema {
             primary_key_column_ids,
             schema_version,
             tablet_count,
+            index,
         } = definition;
 
         let schema = Self {
@@ -168,6 +181,7 @@ impl TableSchema {
             primary_key_column_ids,
             schema_version,
             tablet_count,
+            index,
         };
 
         validate_table_schema(&schema)?;
@@ -189,6 +203,22 @@ pub trait Catalog: Send + Sync {
 
     /// Return all tables in deterministic table-ID order.
     fn list_tables(&self) -> Vec<Arc<TableSchema>>;
+
+    fn index_by_name(&self, _name: &str) -> Option<Arc<TableSchema>> {
+        None
+    }
+
+    fn indexes_of(&self, _id: TableId) -> Vec<Arc<TableSchema>> {
+        Vec::new()
+    }
+}
+
+pub fn index_generation<'a>(tables: impl IntoIterator<Item = &'a Arc<TableSchema>>) -> u64 {
+    tables
+        .into_iter()
+        .filter_map(|table| table.index.as_ref())
+        .map(|index| 1 + u64::from(index.is_dropped()))
+        .sum()
 }
 
 /// In-memory catalog used by single-node mode and SQL-layer tests.
@@ -199,6 +229,7 @@ pub trait Catalog: Send + Sync {
 pub struct MemoryCatalog {
     table_ids_by_name: HashMap<String, TableId>,
     tables_by_id: BTreeMap<TableId, Arc<TableSchema>>,
+    indexes_by_table: BTreeMap<TableId, Vec<Arc<TableSchema>>>,
 
     /// Next locally allocatable table identifier.
     ///
@@ -219,6 +250,7 @@ impl MemoryCatalog {
         Self {
             table_ids_by_name: HashMap::new(),
             tables_by_id: BTreeMap::new(),
+            indexes_by_table: BTreeMap::new(),
             next_table_id: Some(1),
         }
     }
@@ -304,6 +336,7 @@ impl MemoryCatalog {
             primary_key_column_ids,
             schema_version: 1,
             tablet_count: 1,
+            index: None,
         };
 
         validate_table_schema(&schema)?;
@@ -365,6 +398,14 @@ impl MemoryCatalog {
                 return Ok(existing.clone());
             }
 
+            let updates_index = existing.index.is_some()
+                && schema.index.is_some()
+                && schema.schema_version > existing.schema_version;
+            if updates_index {
+                self.table_ids_by_name.remove(&existing.name);
+                return Ok(self.publish(schema));
+            }
+
             return Err(Error::ConstraintViolation(format!(
                 "table ID {} is already assigned to table {}",
                 schema.id.0, existing.name
@@ -385,13 +426,26 @@ impl MemoryCatalog {
             (Some(current), Some(candidate)) => Some(current.max(candidate)),
         };
 
-        let snapshot = Arc::new(schema);
+        Ok(self.publish(schema))
+    }
 
+    fn publish(&mut self, schema: TableSchema) -> Arc<TableSchema> {
+        let snapshot = Arc::new(schema);
+        if let Some(index) = &snapshot.index {
+            let indexes = self.indexes_by_table.entry(index.table_id).or_default();
+            indexes.retain(|existing| existing.id != snapshot.id);
+            if !index.is_dropped() {
+                indexes.push(snapshot.clone());
+            }
+        }
         self.table_ids_by_name
             .insert(snapshot.name.clone(), snapshot.id);
         self.tables_by_id.insert(snapshot.id, snapshot.clone());
+        snapshot
+    }
 
-        Ok(snapshot)
+    pub fn index_generation(&self) -> u64 {
+        index_generation(self.tables_by_id.values())
     }
 
     /// Decode, validate, and install a durable catalog definition.
@@ -403,7 +457,18 @@ impl MemoryCatalog {
 impl Catalog for MemoryCatalog {
     fn table_by_name(&self, name: &str) -> Option<Arc<TableSchema>> {
         let id = self.table_ids_by_name.get(name)?;
-        self.tables_by_id.get(id).cloned()
+        let table = self.tables_by_id.get(id)?;
+        table.index.is_none().then(|| table.clone())
+    }
+
+    fn index_by_name(&self, name: &str) -> Option<Arc<TableSchema>> {
+        let id = self.table_ids_by_name.get(name)?;
+        let table = self.tables_by_id.get(id)?;
+        table.index.is_some().then(|| table.clone())
+    }
+
+    fn indexes_of(&self, id: TableId) -> Vec<Arc<TableSchema>> {
+        self.indexes_by_table.get(&id).cloned().unwrap_or_default()
     }
 
     fn table_by_id(&self, id: TableId) -> Option<Arc<TableSchema>> {
@@ -441,6 +506,7 @@ fn validate_table_schema(schema: &TableSchema) -> Result<()> {
         &schema.name,
         &schema.columns,
         &schema.primary_key_column_ids,
+        schema.index.is_some(),
     )
 }
 
@@ -449,6 +515,7 @@ fn validate_table_definition(
     name: &str,
     columns: &[ColumnSchema],
     primary_key_column_ids: &[ColumnId],
+    nullable_key: bool,
 ) -> Result<()> {
     if name.trim().is_empty() {
         return Err(Error::ConstraintViolation(
@@ -520,7 +587,7 @@ fn validate_table_definition(
                 ))
             })?;
 
-        if column.nullable {
+        if column.nullable && !nullable_key {
             return Err(Error::ConstraintViolation(format!(
                 "primary-key column {} cannot be nullable",
                 column.name
@@ -560,6 +627,7 @@ mod tests {
             primary_key_column_ids: vec![ColumnId(1)],
             schema_version,
             tablet_count,
+            index: None,
         }
     }
 

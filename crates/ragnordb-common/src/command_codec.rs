@@ -2395,6 +2395,7 @@ mod tests {
                 primary_key_column_ids: vec![ColumnId(1)],
                 schema_version: 1,
                 tablet_count: 4,
+                index: None,
             },
         };
         let proto = op.to_proto();
@@ -2414,6 +2415,7 @@ mod tests {
                     primary_key_column_ids: vec![ColumnId(1)],
                     schema_version: 1,
                     tablet_count: 2,
+                    index: None,
                 },
             }),
         };

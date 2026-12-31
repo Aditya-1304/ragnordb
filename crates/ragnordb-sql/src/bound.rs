@@ -628,6 +628,23 @@ pub struct BoundCreateTable {
     pub table_name: String,
     pub columns: Vec<ColumnSchema>,
     pub primary_key_column_ids: Vec<ColumnId>,
+    pub unique: Vec<(String, Vec<ColumnId>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundCreateIndex {
+    pub name: String,
+    pub table_id: TableId,
+    pub column_ids: Vec<ColumnId>,
+    pub unique: bool,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictOn {
+    Any,
+    PrimaryKey,
+    Index(TableId),
 }
 
 /// Fully bound INSERT statement.
@@ -649,6 +666,7 @@ pub struct Returning {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConflictAction {
+    pub on: ConflictOn,
     pub assignments: Vec<BoundAssignment>,
     pub filter: Option<BoundExpr>,
 }
@@ -701,4 +719,6 @@ pub enum BoundStatement {
     Rollback,
     ShowTables,
     ShowTransactions,
+    CreateIndex(BoundCreateIndex),
+    DropIndex { name: String, if_exists: bool },
 }

@@ -26,4 +26,12 @@ message TableDefinition {
     repeated uint64 primary_key_column_ids = 4;
     uint64 schema_version = 5;
     uint32 tablet_count = 6;
+    IndexDefinition index = 7;
+}
+
+message IndexDefinition {
+    uint64 table_id = 1;
+    repeated uint64 column_ids = 2;
+    bool unique = 3;
+    uint64 ready_ts = 4;
 }
