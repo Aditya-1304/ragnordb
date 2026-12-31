@@ -714,6 +714,7 @@ impl DatabaseServices {
                 Err(_) => {
                     // Prepared or outcome-unknown work remains registered so
                     // authoritative recovery retains its bounded state and pin.
+                    runtime.lifecycle.abandon(transaction_id);
                 }
             }
         }

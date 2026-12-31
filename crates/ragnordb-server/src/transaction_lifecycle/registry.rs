@@ -84,6 +84,7 @@ pub(super) struct TrackedTransaction {
     pub(super) read_spans: usize,
     participants: BTreeSet<u64>,
     pub(super) participant_command_bytes: usize,
+    abandoned: bool,
 }
 
 #[derive(Debug, Default)]
@@ -204,6 +205,7 @@ impl TransactionLifecycleRegistry {
                 read_spans: footprint.map_or(0, |footprint| footprint.read_spans),
                 participants: BTreeSet::new(),
                 participant_command_bytes: 0,
+                abandoned: false,
             });
         set_active_gauge(&state);
     }
@@ -282,6 +284,18 @@ impl TransactionLifecycleRegistry {
         }
     }
 
+    /// The coordinator returned without a known outcome and will send no
+    /// further commands, so recovery may abort the transaction.
+    pub(crate) fn abandon(&self, txn_id: TxnId) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tracked) = state.active.get_mut(&txn_id) {
+            tracked.abandoned = true;
+        }
+    }
+
     pub fn unregister(&self, txn_id: TxnId) {
         let mut state = self
             .state
@@ -303,7 +317,7 @@ impl TransactionLifecycleRegistry {
     pub(super) fn heartbeat_candidates(
         &self,
         limit: usize,
-    ) -> Vec<(TxnId, TxnStatusRecord, Duration)> {
+    ) -> Vec<(TxnId, TxnStatusRecord, Duration, bool)> {
         use std::ops::Bound::{Excluded, Unbounded};
 
         let mut state = self
@@ -322,6 +336,7 @@ impl TransactionLifecycleRegistry {
                             *txn_id,
                             tracked.current_status.clone(),
                             tracked.started_at.elapsed(),
+                            tracked.abandoned,
                         )
                     }),
             );
@@ -331,6 +346,7 @@ impl TransactionLifecycleRegistry {
                     *txn_id,
                     tracked.current_status.clone(),
                     tracked.started_at.elapsed(),
+                    tracked.abandoned,
                 )
             }));
         }
@@ -346,11 +362,12 @@ impl TransactionLifecycleRegistry {
                             *txn_id,
                             tracked.current_status.clone(),
                             tracked.started_at.elapsed(),
+                            tracked.abandoned,
                         )
                     }),
             );
         }
-        if let Some((last, _, _)) = candidates.last() {
+        if let Some((last, ..)) = candidates.last() {
             state.heartbeat_cursor = Some(*last);
         }
         candidates

@@ -36,7 +36,7 @@ use ragnordb_common::{
     codec::{Row, TxnStatus, TxnStatusRecord, Value},
     command_codec::{
         CachedTabletCommandOutcome, ExpirePendingTransactionStatus, HeartbeatTransactionStatus,
-        PrewriteCommand, TabletCommand, TabletCommandEnvelope,
+        PrewriteCommand, PublishAbortedTransactionStatus, TabletCommand, TabletCommandEnvelope,
     },
     ids::{
         ClientRequestId, CommandKind, LogicalCommandId, NodeId, RequestId, RowKey, TableId,

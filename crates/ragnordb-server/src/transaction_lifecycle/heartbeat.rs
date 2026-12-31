@@ -14,7 +14,7 @@ pub async fn heartbeat_once_bounded(
     let permits = Arc::new(Semaphore::new(config.heartbeat_concurrency));
     let mut tasks = JoinSet::new();
 
-    for (txn_id, cached_status, age) in candidates {
+    for (txn_id, cached_status, age, abandoned) in candidates {
         let permit = permits
             .clone()
             .acquire_owned()
@@ -32,6 +32,7 @@ pub async fn heartbeat_once_bounded(
                     txn_id,
                     cached_status,
                     age,
+                    abandoned,
                     timeout,
                 )
             })
@@ -111,6 +112,7 @@ fn heartbeat_one(
     txn_id: TxnId,
     cached_status: TxnStatusRecord,
     age: Duration,
+    abandoned: bool,
     timeout: Duration,
 ) -> Result<bool> {
     metrics::record_heartbeat_attempt();
@@ -153,6 +155,31 @@ fn heartbeat_one(
             txn_id.0
         )));
     };
+    if abandoned {
+        let identity = maintenance_identity(txn_id, existing_deadline, CommandKind::Rollback);
+        let request_id = request_id_for_logical_command(identity, route.raft_group_id)
+            .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+        gateway.submit_command_with_identity_and_ack(
+            &route,
+            request_id,
+            Some(identity),
+            None,
+            TabletCommand::PublishAbortedTransactionStatus(PublishAbortedTransactionStatus {
+                status_record: TxnStatusRecord {
+                    status: TxnStatus::Aborted,
+                    ..current
+                },
+            }),
+            timeout,
+        )?;
+        metrics::counter_inc("ragnordb_txn_aborts_total");
+        release_recovered_transaction_ownership(
+            &runtime.lifecycle,
+            &runtime.gc_protection_tracker,
+            txn_id,
+        );
+        return Ok(false);
+    }
     let now_ms = unix_time_millis();
     if now_ms >= existing_deadline {
         // Expiry belongs to the cleaner's replicated CAS, never a local
