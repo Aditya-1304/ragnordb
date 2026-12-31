@@ -119,6 +119,8 @@ pub(super) fn host_scheduler_wait(
     startup_retry_wait.map_or(timer_wait, |retry_wait| timer_wait.min(retry_wait))
 }
 
+const BOOKKEEPING_INTERVAL: Duration = Duration::from_millis(10);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_host(
     mut host: MultiRaftHost<LocalWal>,
@@ -152,6 +154,8 @@ pub(super) fn run_host(
     let mut next_metadata_attempt = Instant::now();
 
     let mut startup_sender = Some(metadata_ready);
+    let mut next_bookkeeping = Instant::now();
+    let mut reconciled_generation = None;
 
     while !shutdown.load(Ordering::Acquire) {
         if let Err(error) = reconcile_draining_leadership(
@@ -308,32 +312,42 @@ pub(super) fn run_host(
             &mut timestamps,
         );
         timestamps.service(&mut host, &transport, &metadata, confirmed_reads);
-        if let Err(error) = tablet_lifecycle.reconcile(&mut host, &metadata, true) {
-            publish_host_status(&host_status, &host, pending_metadata.len());
-            signal_metadata_failure(&mut startup_sender, error.to_string());
-            fail_pending_metadata(
-                &mut pending_metadata,
-                &mut pending_metadata_by_request,
-                error,
-            );
-            tracing::error!("metadata tablet lifecycle reconciliation failed");
-            return;
-        }
-        if let Err(error) = tablet_lifecycle.reconcile_membership(
-            &mut host,
-            &metadata,
-            &replica_join_rpc,
-            &metadata_replica_to_node,
-        ) {
-            tracing::warn!(error = %error, "membership reconciliation pass failed; retrying");
-        }
-        if let Err(error) = tablet_lifecycle.reconcile_retirement_records(&mut host, &metadata) {
-            tracing::warn!(error = %error, "replica retirement publication pass failed; retrying");
-        }
-        if let Err(error) =
-            tablet_lifecycle.reconcile_node_drain(&mut host, &metadata, &metadata_replica_to_node)
-        {
-            tracing::warn!(error = %error, "node-drain orchestration pass failed; retrying");
+        let generation = Some(metadata.state_snapshot_with_generation().0);
+        let bookkeeping_due =
+            now >= next_bookkeeping || admitted_joins > 0 || generation != reconciled_generation;
+        if bookkeeping_due {
+            next_bookkeeping = now + BOOKKEEPING_INTERVAL;
+            reconciled_generation = generation;
+            if let Err(error) = tablet_lifecycle.reconcile(&mut host, &metadata, true) {
+                publish_host_status(&host_status, &host, pending_metadata.len());
+                signal_metadata_failure(&mut startup_sender, error.to_string());
+                fail_pending_metadata(
+                    &mut pending_metadata,
+                    &mut pending_metadata_by_request,
+                    error,
+                );
+                tracing::error!("metadata tablet lifecycle reconciliation failed");
+                return;
+            }
+            if let Err(error) = tablet_lifecycle.reconcile_membership(
+                &mut host,
+                &metadata,
+                &replica_join_rpc,
+                &metadata_replica_to_node,
+            ) {
+                tracing::warn!(error = %error, "membership reconciliation pass failed; retrying");
+            }
+            if let Err(error) = tablet_lifecycle.reconcile_retirement_records(&mut host, &metadata)
+            {
+                tracing::warn!(error = %error, "replica retirement publication pass failed; retrying");
+            }
+            if let Err(error) = tablet_lifecycle.reconcile_node_drain(
+                &mut host,
+                &metadata,
+                &metadata_replica_to_node,
+            ) {
+                tracing::warn!(error = %error, "node-drain orchestration pass failed; retrying");
+            }
         }
         expire_metadata_proposals(&mut pending_metadata, &mut pending_metadata_by_request, now);
 
@@ -407,7 +421,9 @@ pub(super) fn run_host(
             next_metadata_attempt = now + METADATA_BOOTSTRAP_RETRY_INTERVAL;
         }
 
-        publish_host_status(&host_status, &host, pending_metadata.len());
+        if bookkeeping_due {
+            publish_host_status(&host_status, &host, pending_metadata.len());
+        }
 
         let startup_retry_wait = startup_sender
             .is_some()
@@ -416,7 +432,11 @@ pub(super) fn run_host(
             .next_timer_delay_ticks()
             .map(|ticks| timer_clock.duration_until_ticks(ticks.max(1)))
             .unwrap_or_else(|| Duration::from_secs(1));
-        let wait = host_scheduler_wait(host.has_runnable_work(), timer_wait, startup_retry_wait);
+        let mut wait =
+            host_scheduler_wait(host.has_runnable_work(), timer_wait, startup_retry_wait);
+        if !bookkeeping_due {
+            wait = wait.min(next_bookkeeping.saturating_duration_since(Instant::now()));
+        }
 
         if wait.is_zero() {
             thread::yield_now();
