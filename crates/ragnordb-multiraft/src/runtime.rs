@@ -48,6 +48,7 @@ use raft::{
     types::{ConfChange, HardState, LogIndex, Snapshot, SnapshotMetadata, Term},
 };
 
+use crate::host::RaftMessageEnvelope;
 use crate::storage::{
     codec::{RAFT_SNAPSHOT_POINTER_RECORD_VERSION, RaftReplicaIdentity, RaftSnapshotPointerRecord},
     persistence::{
@@ -1151,13 +1152,28 @@ where
         &mut self,
         snapshot_pointer: Option<RaftSnapshotPointerRecord>,
     ) -> ReadyLoopResult {
+        self.persist_ready(snapshot_pointer, None)
+    }
+
+    pub fn persist_next_ready_replicating(
+        &mut self,
+        send: &mut dyn FnMut(RaftMessageEnvelope),
+    ) -> ReadyLoopResult {
+        self.persist_ready(None, Some(send))
+    }
+
+    fn persist_ready(
+        &mut self,
+        snapshot_pointer: Option<RaftSnapshotPointerRecord>,
+        send: Option<&mut dyn FnMut(RaftMessageEnvelope)>,
+    ) -> ReadyLoopResult {
         self.ensure_active()?;
 
         if self.pending_persistence.is_some() {
             return Err(ReadyLoopError::PendingReady);
         }
 
-        let Some(ready) = self.raft.ready() else {
+        let Some(mut ready) = self.raft.ready() else {
             if snapshot_pointer.is_some() {
                 return Err(ReadyLoopError::UnexpectedSnapshotPointer);
             }
@@ -1180,6 +1196,18 @@ where
                 return Err(ReadyLoopError::UnexpectedSnapshotPointer);
             }
             (None, None) => {}
+        }
+
+        if let (Some(send), Some(first)) = (send, ready.entries_to_persist.first()) {
+            let durable_term = self.raft.durable_hard_state().current_term;
+            let (early, held) = std::mem::take(&mut ready.messages)
+                .into_iter()
+                .partition::<Vec<_>, _>(|message| {
+                    matches!(&message.msg, Message::AppendEntries(append)
+                        if append.term == durable_term && append.leader_commit < first.index)
+                });
+            ready.messages = held;
+            early.into_iter().for_each(send);
         }
 
         let changes_membership = ready

@@ -1763,7 +1763,15 @@ where
     SS: StableStore,
 {
     let Some(ready) = ready_loop
-        .persist_next_ready(None)
+        .persist_next_ready_replicating(&mut |message| {
+            if let Err(source) = transport.try_send(message) {
+                warn!(
+                    group_id = transport.raft_group_id().0,
+                    error = %source,
+                    "Raft message could not be delivered; Raft will retry",
+                );
+            }
+        })
         .map_err(classify_ready_error)?
     else {
         return Ok(None);

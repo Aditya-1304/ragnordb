@@ -9,13 +9,17 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, watch},
+    task::JoinSet,
 };
 
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
@@ -61,6 +65,9 @@ enum Command {
 
         #[arg(long, default_value_t = 100)]
         batch_size: u64,
+
+        #[arg(long, default_value_t = 1)]
+        clients: u32,
 
         #[arg(long, default_value_t = 5_000)]
         timeout_ms: u64,
@@ -952,12 +959,14 @@ async fn exec_one(addr: String, sql: String, timeout_ms: u64) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct LoadConfig {
     addr: String,
     table: String,
     rows: u64,
     value_bytes: usize,
     batch_size: u64,
+    clients: u32,
     timeout_ms: u64,
     create_table: bool,
     protocol: Protocol,
@@ -967,23 +976,27 @@ struct LoadConfig {
 
 async fn load_table(config: LoadConfig) -> Result<()> {
     let LoadConfig {
-        addr,
-        table,
         rows,
         value_bytes,
         batch_size,
+        clients,
         timeout_ms,
         create_table,
         protocol,
         client_id,
         session_epoch,
+        ..
     } = config;
 
     if rows == 0 {
         bail!("rows must be greater than zero");
     }
 
-    validate_table_name(&table)?;
+    validate_table_name(&config.table)?;
+
+    if clients == 0 {
+        bail!("clients must be greater than zero");
+    }
 
     if batch_size == 0 {
         bail!("batch-size must be greater than zero");
@@ -997,35 +1010,76 @@ async fn load_table(config: LoadConfig) -> Result<()> {
         bail!("session-epoch must be non-zero for V2");
     }
 
-    let timeout = Duration::from_millis(timeout_ms);
-    let mut client = SqlClient::connect(&addr, timeout).await?;
-    let mut request_sequence = 1_u64;
-
     if create_table {
+        let mut client =
+            SqlClient::connect(&config.addr, Duration::from_millis(timeout_ms)).await?;
         let response = execute_benchmark_request(
             &mut client,
             protocol,
             client_id,
             session_epoch,
-            request_sequence,
-            &format!("CREATE TABLE {table} (id INT PRIMARY KEY, value TEXT NOT NULL)"),
+            1,
+            &format!(
+                "CREATE TABLE {} (id INT PRIMARY KEY, value TEXT NOT NULL)",
+                config.table
+            ),
         )
         .await?;
-        request_sequence = request_sequence
-            .checked_add(1)
-            .context("benchmark request sequence exhausted while creating table")?;
-
         if !response_is_success(&response) {
             bail!("creating benchmark table failed: {response}");
         }
     }
 
-    let value = "x".repeat(value_bytes);
     let started = Instant::now();
+    let next_row = Arc::new(AtomicU64::new(1));
+    let mut workers = JoinSet::new();
+    for worker in 0..clients {
+        workers.spawn(load_batches(
+            config.clone(),
+            client_id + u128::from(worker),
+            Arc::clone(&next_row),
+        ));
+    }
+    while let Some(worker) = workers.join_next().await {
+        worker.context("join load worker")??;
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "loaded_rows": rows,
+            "value_bytes": value_bytes,
+            "batch_size": batch_size,
+            "clients": clients,
+            "elapsed_seconds": started.elapsed().as_secs_f64()
+        }))?
+    );
+
+    Ok(())
+}
+
+async fn load_batches(config: LoadConfig, client_id: u128, next_row: Arc<AtomicU64>) -> Result<()> {
+    let LoadConfig {
+        addr,
+        table,
+        rows,
+        value_bytes,
+        batch_size,
+        timeout_ms,
+        protocol,
+        session_epoch,
+        ..
+    } = config;
+    let mut client = SqlClient::connect(&addr, Duration::from_millis(timeout_ms)).await?;
+    let mut request_sequence = 2_u64;
+    let value = "x".repeat(value_bytes);
     let setup_retry_deadline = Instant::now() + Duration::from_secs(30);
 
-    let mut first = 1_u64;
-    while first <= rows {
+    loop {
+        let first = next_row.fetch_add(batch_size, Ordering::Relaxed);
+        if first > rows {
+            return Ok(());
+        }
         let last = first.saturating_add(batch_size - 1).min(rows);
 
         let mut sql = format!("INSERT INTO {table} (id, value) VALUES ");
@@ -1073,21 +1127,7 @@ async fn load_table(config: LoadConfig) -> Result<()> {
         if !response_is_success(&response) {
             bail!("load failed for rows {first}..={last}: {response}");
         }
-
-        first = last + 1;
     }
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "loaded_rows": rows,
-            "value_bytes": value_bytes,
-            "batch_size": batch_size,
-            "elapsed_seconds": started.elapsed().as_secs_f64()
-        }))?
-    );
-
-    Ok(())
 }
 
 struct BenchmarkConfig {
@@ -1373,6 +1413,7 @@ async fn main() -> Result<()> {
             rows,
             value_bytes,
             batch_size,
+            clients,
             timeout_ms,
             create_table,
             protocol,
@@ -1385,6 +1426,7 @@ async fn main() -> Result<()> {
                 rows,
                 value_bytes,
                 batch_size,
+                clients,
                 timeout_ms,
                 create_table,
                 protocol,
