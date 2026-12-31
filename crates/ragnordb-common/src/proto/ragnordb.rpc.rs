@@ -178,6 +178,8 @@ pub struct TabletScanBatch {
     pub exhausted: bool,
     #[prost(message, repeated, tag = "4")]
     pub intents: ::prost::alloc::vec::Vec<TabletScanIntent>,
+    #[prost(bool, tag = "5")]
+    pub reverse: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TabletCommandResponse {

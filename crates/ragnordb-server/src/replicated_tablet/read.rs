@@ -862,6 +862,7 @@ fn scan_intent_only_batch<S: MvccStorage>(
         intents,
         next_resume_after,
         exhausted: !has_more,
+        reverse: false,
     };
     batch
         .validate_for(request)
@@ -921,6 +922,7 @@ fn scan_conflicting_intent_batch<S: MvccStorage>(
         intents,
         next_resume_after: None,
         exhausted: false,
+        reverse: false,
     };
     batch
         .validate_for(request)
@@ -1047,6 +1049,7 @@ pub(super) fn evaluate_scan_request(
             rows,
             intents: Vec::new(),
             exhausted: next_resume_after.is_none(),
+            reverse: request.reverse,
             next_resume_after,
         };
         batch

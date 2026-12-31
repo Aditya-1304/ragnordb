@@ -142,6 +142,7 @@ message TabletScanBatch {
         optional bytes next_resume_after = 2;
         bool exhausted = 3;
         repeated TabletScanIntent intents = 4;
+        bool reverse = 5;
 }
 
 message TabletCommandResponse {

@@ -364,6 +364,7 @@ impl TabletGateway for RecordingScanGateway {
                 intents: Vec::new(),
                 next_resume_after,
                 exhausted: false,
+                reverse: false,
             }
         } else {
             TabletScanBatch {
@@ -371,6 +372,7 @@ impl TabletGateway for RecordingScanGateway {
                 intents: Vec::new(),
                 next_resume_after: None,
                 exhausted: true,
+                reverse: false,
             }
         })
     }
@@ -1223,4 +1225,203 @@ fn unknown_remote_commit_queries_original_outcome_without_resubmission() {
     ));
     assert!(gateway.commands.lock().unwrap().is_empty());
     assert_eq!(gateway.outcome_queries.lock().unwrap().len(), 1);
+}
+
+struct PagedScanGateway {
+    routes: Mutex<Vec<TabletScanRoute>>,
+    split: Vec<TabletScanRoute>,
+    rows: BTreeMap<Vec<u8>, Vec<u8>>,
+    honors_reverse: bool,
+    calls: Mutex<usize>,
+    stale_call: usize,
+}
+
+impl TabletGateway for PagedScanGateway {
+    fn lookup_tablet_route(&self, _table_id: TableId, _key: &[u8]) -> Result<TabletRoute> {
+        Err(Error::NotImplemented("unused"))
+    }
+
+    fn read_point(
+        &self,
+        _route: &TabletRoute,
+        _request_id: RequestId,
+        _row_key: RowKey,
+        _read_timestamp: Timestamp,
+        _timeout: Duration,
+    ) -> Result<Option<Vec<u8>>> {
+        Err(Error::NotImplemented("unused"))
+    }
+
+    fn submit_command(
+        &self,
+        _route: &TabletRoute,
+        _request_id: RequestId,
+        _command: TabletCommand,
+        _timeout: Duration,
+    ) -> Result<TabletCommandApplyOutcome> {
+        Err(Error::NotImplemented("unused"))
+    }
+
+    fn lookup_scan_routes(
+        &self,
+        _table_id: TableId,
+        span: &ScanSpan,
+    ) -> Result<Vec<TabletScanRoute>> {
+        let mut routes = self.routes.lock().unwrap().clone();
+        for route in &mut routes {
+            let owned = &mut route.span;
+            owned.start_key = owned.start_key.take().max(span.start_key.clone());
+            owned.end_key = [owned.end_key.take(), span.end_key.clone()]
+                .into_iter()
+                .flatten()
+                .min();
+        }
+        routes.retain(|route| {
+            let ScanSpan { start_key, end_key } = &route.span;
+            start_key.is_none() || end_key.is_none() || start_key < end_key
+        });
+        Ok(routes)
+    }
+
+    fn scan_page(
+        &self,
+        route: &TabletRoute,
+        _request_id: RequestId,
+        span: &ScanSpan,
+        resume_after: Option<&[u8]>,
+        _read_timestamp: Timestamp,
+        _max_rows: u32,
+        _max_bytes: u32,
+        _timeout: Duration,
+        reverse: bool,
+    ) -> Result<TabletScanBatch> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == self.stale_call {
+            *self.routes.lock().unwrap() = self.split.clone();
+            return Err(Error::StaleTabletEpoch {
+                current_epoch: route.tablet_epoch + 1,
+                expected_epoch: route.tablet_epoch,
+            });
+        }
+        let reverse = reverse && self.honors_reverse;
+        let mut rows = self
+            .rows
+            .iter()
+            .filter(|(key, _)| {
+                span_contains(span, key) && resume_after.is_none_or(|after| key.as_slice() > after)
+            })
+            .map(|(key, row)| TabletScanRow {
+                key: key.clone(),
+                row: row.clone(),
+            })
+            .collect::<Vec<_>>();
+        if reverse {
+            rows.reverse();
+        }
+        let exhausted = rows.len() <= 2;
+        rows.truncate(2);
+        Ok(TabletScanBatch {
+            next_resume_after: rows
+                .last()
+                .filter(|_| !exhausted)
+                .map(|row| row.key.clone()),
+            rows,
+            intents: Vec::new(),
+            exhausted,
+            reverse,
+        })
+    }
+}
+
+#[test]
+fn ordered_scan_crosses_range_tablets_splits_and_older_nodes() {
+    let table_id = TableId(52);
+    let key = |id| make_row_key(table_id, &[Value::Int(id)]).unwrap();
+    let row = |id, name: &str| Row {
+        values: vec![Value::Int(id), Value::Text(name.to_string())],
+    };
+    for (honors_reverse, stale_call) in [true, false]
+        .into_iter()
+        .flat_map(|h| (0..9).map(move |call| (h, call)))
+    {
+        let (mut executor, recorded) = remote_scan_executor(None);
+        let routes = recorded.routes.clone();
+        let mut split = vec![routes[0].clone(), routes[0].clone(), routes[1].clone()];
+        split[0].span.end_key = Some(key(-2).primary_key_bytes);
+        split[1].span.start_key = Some(key(-2).primary_key_bytes);
+        split[1].route.tablet_id = TabletId(154);
+        let gateway = Arc::new(PagedScanGateway {
+            routes: Mutex::new(routes.clone()),
+            split,
+            rows: (-6..=7)
+                .map(|id| {
+                    (
+                        key(id).primary_key_bytes,
+                        encode_row(&row(id, "stored")).unwrap(),
+                    )
+                })
+                .collect(),
+            honors_reverse,
+            calls: Mutex::new(0),
+            stale_call,
+        });
+        executor.replace_tablet_gateway(gateway.clone());
+        let mut transaction = Transaction::new(TxnId(1), Timestamp(77)).unwrap();
+        for id in [-9, -3, 4, 9] {
+            let encoded = ragnordb_storage::key::encode_row_key(&key(id)).unwrap();
+            transaction
+                .buffer_put(encoded, encode_row(&row(id, "mine")).unwrap())
+                .unwrap();
+        }
+        for id in [-6, 2, 7] {
+            let encoded = ragnordb_storage::key::encode_row_key(&key(id)).unwrap();
+            transaction.buffer_delete(encoded).unwrap();
+        }
+        let mut context = TabletRequestContext::new(904).unwrap();
+        let all = [9, 6, 5, 4, 3, 1, 0, -1, -2, -3, -4, -5, -9];
+        let ascending = all.into_iter().rev().collect::<Vec<_>>();
+        for (sql, ids) in [
+            (
+                "SELECT id, name FROM remote_scan ORDER BY id",
+                &ascending[..],
+            ),
+            (
+                "SELECT id, name FROM remote_scan ORDER BY id DESC",
+                &all[..],
+            ),
+            (
+                "SELECT id, name FROM remote_scan ORDER BY id DESC LIMIT 7",
+                &all[..7],
+            ),
+            (
+                "SELECT id, name FROM remote_scan WHERE id > -5 AND id < 6 ORDER BY id DESC",
+                &all[2..11],
+            ),
+        ] {
+            *gateway.calls.lock().unwrap() = 0;
+            *gateway.routes.lock().unwrap() = routes.clone();
+            let plan = build(&executor, sql);
+            let result = executor
+                .execute_with_request_context(plan, Some(&mut transaction), &mut context)
+                .unwrap();
+            let ExecutionResult::Query(result) = result else {
+                panic!("expected query result");
+            };
+            let expected = ids
+                .iter()
+                .map(|id| {
+                    row(
+                        *id,
+                        if [-9, -3, 4, 9].contains(id) {
+                            "mine"
+                        } else {
+                            "stored"
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(result.rows, expected, "{sql} {honors_reverse} {stale_call}");
+        }
+    }
 }

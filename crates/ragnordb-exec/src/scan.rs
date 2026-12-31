@@ -251,6 +251,7 @@ impl LocalExecutor {
             rows,
             intents: Vec::new(),
             exhausted: next_resume_after.is_none(),
+            reverse,
             next_resume_after,
         })
     }
@@ -332,7 +333,8 @@ impl LocalExecutor {
                         refreshed,
                         pending.resume_after.as_deref(),
                         pending.topology_refreshes + 1,
-                    );
+                        &mut progress,
+                    )?;
                     for route in refreshed.into_iter().rev() {
                         work.push_front(route);
                     }
@@ -578,7 +580,8 @@ impl LocalExecutor {
                         refreshed,
                         pending.resume_after.as_deref(),
                         pending.topology_refreshes + 1,
-                    );
+                        &mut progress,
+                    )?;
                     if !reverse {
                         routes.reverse();
                     }
@@ -640,6 +643,28 @@ impl LocalExecutor {
                 }
                 work.push_front(pending);
                 continue;
+            }
+            if reverse && !batch.reverse {
+                let span = ScanSpan {
+                    start_key: logical_span.start_key.clone(),
+                    end_key: pending.route.span.end_key,
+                };
+                let rows =
+                    self.distributed_scan_rows(transaction, table_id, &span, request_context)?;
+                while let Some((key, mutation)) =
+                    overlay.next_if(|(key, _)| !span_contains(&span, &key.primary_key_bytes))
+                {
+                    if !emit_pending(key, mutation, emit)? {
+                        return Ok(());
+                    }
+                }
+                for (key, row) in rows.into_iter().rev() {
+                    request_context.check_active()?;
+                    if !emit(key, row)? {
+                        break;
+                    }
+                }
+                return Ok(());
             }
             for scan_row in &batch.rows {
                 request_context.check_active()?;
@@ -923,36 +948,37 @@ fn resume_scan_routes(
     routes: Vec<TabletScanRoute>,
     resume_after: Option<&[u8]>,
     topology_refreshes: u32,
-) -> Vec<PendingScanFragment> {
-    routes
-        .into_iter()
-        .filter_map(|route| {
-            let route_is_finished = resume_after.is_some_and(|resume_after| {
+    progress: &mut ScanProgress,
+) -> Result<Vec<PendingScanFragment>> {
+    let mut fragments = Vec::with_capacity(routes.len());
+    for route in routes {
+        let route_is_finished = resume_after.is_some_and(|resume_after| {
+            route
+                .span
+                .end_key
+                .as_deref()
+                .is_some_and(|end_key| end_key <= resume_after)
+        });
+        if route_is_finished {
+            progress.mark_completed(route.span)?;
+            continue;
+        }
+        let resume_for_route = resume_after
+            .filter(|resume_after| {
                 route
                     .span
-                    .end_key
+                    .start_key
                     .as_deref()
-                    .is_some_and(|end_key| end_key <= resume_after)
-            });
-            if route_is_finished {
-                return None;
-            }
-            let resume_for_route = resume_after
-                .filter(|resume_after| {
-                    route
-                        .span
-                        .start_key
-                        .as_deref()
-                        .is_none_or(|start_key| start_key <= *resume_after)
-                })
-                .map(ToOwned::to_owned);
-            Some(PendingScanFragment {
-                route,
-                resume_after: resume_for_route,
-                topology_refreshes,
+                    .is_none_or(|start_key| start_key <= *resume_after)
             })
-        })
-        .collect()
+            .map(ToOwned::to_owned);
+        fragments.push(PendingScanFragment {
+            route,
+            resume_after: resume_for_route,
+            topology_refreshes,
+        });
+    }
+    Ok(fragments)
 }
 
 fn scan_failure(tablet_id: TabletId, error: Error) -> Error {

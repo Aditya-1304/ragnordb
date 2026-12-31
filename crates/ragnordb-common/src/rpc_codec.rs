@@ -725,6 +725,7 @@ pub struct TabletScanBatch {
     pub intents: Vec<TabletScanIntent>,
     pub next_resume_after: Option<Vec<u8>>,
     pub exhausted: bool,
+    pub reverse: bool,
 }
 
 impl TabletScanBatch {
@@ -733,6 +734,7 @@ impl TabletScanBatch {
             rows: self.rows.iter().map(TabletScanRow::to_proto).collect(),
             next_resume_after: self.next_resume_after.clone(),
             exhausted: self.exhausted,
+            reverse: self.reverse,
             intents: self
                 .intents
                 .iter()
@@ -755,6 +757,7 @@ impl TabletScanBatch {
                 .collect::<Result<Vec<_>, _>>()?,
             next_resume_after: proto.next_resume_after,
             exhausted: proto.exhausted,
+            reverse: proto.reverse,
         };
         batch.validate()?;
         Ok(batch)
@@ -804,8 +807,11 @@ impl TabletScanBatch {
     pub fn validate_for(&self, request: &TabletScanRequest) -> Result<(), &'static str> {
         request.validate()?;
         self.validate()?;
+        if self.reverse && !request.reverse {
+            return Err("forward tablet scan returned a reverse batch");
+        }
         let ordered = |left: &[u8], right: &[u8]| {
-            if request.reverse {
+            if self.reverse {
                 left > right
             } else {
                 left < right
@@ -2446,6 +2452,7 @@ mod tests {
             intents: Vec::new(),
             next_resume_after: Some(b"o".to_vec()),
             exhausted: false,
+            reverse: false,
         };
 
         let decoded_request = TabletScanRequest::from_proto(request.to_proto()).unwrap();
@@ -2491,6 +2498,7 @@ mod tests {
             }],
             next_resume_after: None,
             exhausted: false,
+            reverse: false,
         };
 
         let decoded = TabletScanBatch::from_proto(batch.to_proto().unwrap()).unwrap();
@@ -2502,6 +2510,7 @@ mod tests {
             intents: Vec::new(),
             next_resume_after: None,
             exhausted: false,
+            reverse: false,
         };
         assert!(invalid.validate().is_err());
     }
