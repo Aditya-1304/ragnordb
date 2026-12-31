@@ -1187,9 +1187,16 @@ async fn handle_connection_with_policy(
         }
 
         let point_read = match &database_services {
-            Some(services) if !session.sql.has_active_transaction() => {
+            Some(services) => {
+                let client_id = session.client_id();
                 services
-                    .point_read(&trimmed, session.client_id(), statement_deadline)
+                    .point_read(
+                        &mut session.sql,
+                        &trimmed,
+                        client_id,
+                        statement_deadline,
+                        statement_timeout_ms,
+                    )
                     .await
             }
             _ => None,

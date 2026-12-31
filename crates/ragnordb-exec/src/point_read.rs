@@ -102,23 +102,40 @@ impl PointReadTemplate {
         self.creator.metadata_generation() == Some(self.generation)
     }
 
-    pub fn start(
-        &self,
-        value: Value,
-        client_id: u128,
-        timeout: Duration,
-        done: PointReadCallback,
-    ) -> Result<(RowKey, PointReadTicket)> {
+    pub fn key(&self, value: Value) -> Result<RowKey> {
         if !value_matches_type(&value, self.key_type) {
             return Err(Error::SchemaMismatch(
                 "primary-key literal type does not match its column".to_string(),
             ));
         }
-        let key = make_row_key(self.schema.id, &[value])?;
-        let ticket = self
-            .gateway
-            .start_latest_point_read(key.clone(), client_id, timeout, done)?;
-        Ok((key, ticket))
+        make_row_key(self.schema.id, &[value])
+    }
+
+    pub fn own_write(
+        &self,
+        transaction: &mut Transaction,
+        key: &RowKey,
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        let encoded_key = ragnordb_storage::key::encode_row_key(key)?;
+        transaction.record_read(encoded_key.clone())?;
+        Ok(transaction
+            .pending_write(&encoded_key)
+            .map(|mutation| match mutation {
+                Mutation::Put(encoded_row) => Some(encoded_row.clone()),
+                Mutation::Delete => None,
+            }))
+    }
+
+    pub fn start(
+        &self,
+        key: RowKey,
+        client_id: u128,
+        read_timestamp: Timestamp,
+        timeout: Duration,
+        done: PointReadCallback,
+    ) -> Result<PointReadTicket> {
+        self.gateway
+            .start_point_read(key, client_id, read_timestamp, timeout, done)
     }
 
     pub fn finish(&self, key: RowKey, encoded_row: Option<Vec<u8>>) -> Result<ExecutionResult> {

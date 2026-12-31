@@ -66,9 +66,7 @@ use crate::bootstrap::METADATA_RAFT_GROUP_ID;
 use crate::multiraft_runtime::{
     HostWake, MetadataHostRequest, TIMESTAMP_ATTEMPT_TIMEOUT, TimestampWaiter,
 };
-use crate::replicated_tablet::{
-    LATEST_READ_TIMESTAMP, ReadSpan, ReplicatedTabletHandle, ReplicatedTabletStatus,
-};
+use crate::replicated_tablet::{ReadSpan, ReplicatedTabletHandle, ReplicatedTabletStatus};
 use crate::replicated_tablet::{TabletRpcCompletion, TabletRpcCompletionSink};
 
 /// Group-qualified handles published by the lifecycle owner after a tablet
@@ -904,14 +902,15 @@ impl TabletGateway for TabletRpcClient {
         TabletRpcClient::read_point(self, route, request_id, row_key, read_timestamp, timeout)
     }
 
-    fn start_latest_point_read(
+    fn start_point_read(
         &self,
         row_key: RowKey,
         client_id: u128,
+        read_timestamp: Timestamp,
         timeout: Duration,
         done: PointReadCallback,
     ) -> Result<PointReadTicket> {
-        TabletRpcClient::start_latest_point_read(self, row_key, client_id, timeout, done)
+        TabletRpcClient::start_point_read(self, row_key, client_id, read_timestamp, timeout, done)
     }
 
     fn inspect_point(

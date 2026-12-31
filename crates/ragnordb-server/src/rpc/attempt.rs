@@ -180,13 +180,15 @@ impl TabletRpcClient {
         point_inspection_response(response)
     }
 
-    pub(super) fn start_latest_point_read(
+    pub(super) fn start_point_read(
         &self,
         row_key: RowKey,
         client_id: u128,
+        read_timestamp: Timestamp,
         timeout: Duration,
         done: PointReadCallback,
     ) -> Result<PointReadTicket> {
+        ensure_snapshot_not_collected(&self.metadata, read_timestamp)?;
         let route = self.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
         let target = route
             .replicas
@@ -204,7 +206,7 @@ impl TabletRpcClient {
             tablet_id: route.tablet_id,
             tablet_epoch: route.tablet_epoch,
             row_key,
-            read_timestamp: LATEST_READ_TIMESTAMP,
+            read_timestamp,
             deadline_remaining_ms: None,
         };
         if target == self.transport.local_node_id() {

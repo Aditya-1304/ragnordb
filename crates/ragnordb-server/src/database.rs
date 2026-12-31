@@ -21,6 +21,7 @@ use std::{
 };
 
 use crate::data_directory_lock::DataDirectoryLock;
+use crate::replicated_tablet::LATEST_READ_TIMESTAMP;
 use crate::transaction_lifecycle::TransactionRuntime;
 use raft::types::ConfState;
 use ragnordb_catalog::Catalog;
@@ -396,13 +397,16 @@ impl DatabaseServices {
         Ok(())
     }
 
-    /// Serve an autocommit primary-key read from the tablet leader's latest
-    /// applied state. `None` means the statement needs the general path.
+    /// Serve a primary-key read without a blocking thread: at the latest
+    /// applied state in autocommit, otherwise at the transaction's snapshot.
+    /// `None` means the statement needs the general path.
     pub(crate) async fn point_read(
         &self,
+        session: &mut SqlSession,
         sql: &str,
         client_id: u128,
         deadline: Instant,
+        statement_timeout_ms: u64,
     ) -> Option<ExecutionResult> {
         let (prefix, literal) = split_point_literal(sql)?;
         let template = self
@@ -414,14 +418,30 @@ impl DatabaseServices {
         if !template.is_current() || self.durability_gate.ensure_healthy().is_err() {
             return None;
         }
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(POINT_READ_ATTEMPT_TIMEOUT);
+        let key = template.key(literal).ok()?;
+        let mut timeout = deadline.saturating_duration_since(Instant::now());
+        let mut read_timestamp = LATEST_READ_TIMESTAMP;
+        let in_transaction = session.has_active_transaction();
+        if in_transaction {
+            session
+                .set_tablet_request_deadline(deadline, Arc::default(), statement_timeout_ms)
+                .ok()?;
+            session.set_tablet_request_gc_protection_health(self.gc_lease_state(), true);
+            timeout = session.remaining_tablet_request_timeout().ok()?;
+            let transaction = session.current_transaction_mut()?;
+            self.ensure_gc_protected(transaction.id()).ok()?;
+            read_timestamp = transaction.start_ts();
+            if let Some(row) = template.own_write(transaction, &key).ok()? {
+                return template.finish(key, row).ok();
+            }
+        }
+        let timeout = timeout.min(POINT_READ_ATTEMPT_TIMEOUT);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let (key, _ticket) = template
+        let _ticket = template
             .start(
-                literal,
+                key.clone(),
                 client_id,
+                read_timestamp,
                 timeout,
                 Box::new(move |result| {
                     let _ = sender.send(result);
@@ -433,7 +453,9 @@ impl DatabaseServices {
             .ok()?
             .ok()?
             .ok()?;
-        if inspection.intent.is_some() {
+        if inspection.intent.is_some()
+            || in_transaction && session.remaining_tablet_request_timeout().is_err()
+        {
             return None;
         }
         template.finish(key, inspection.visible_row).ok()

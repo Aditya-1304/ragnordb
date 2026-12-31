@@ -113,10 +113,11 @@ pub type PointReadTicket = Box<dyn std::any::Any + Send>;
 pub trait TabletGateway: Send + Sync {
     fn lookup_tablet_route(&self, table_id: TableId, key: &[u8]) -> Result<TabletRoute>;
 
-    fn start_latest_point_read(
+    fn start_point_read(
         &self,
         _row_key: RowKey,
         _client_id: u128,
+        _read_timestamp: Timestamp,
         _timeout: Duration,
         _done: PointReadCallback,
     ) -> Result<PointReadTicket> {
