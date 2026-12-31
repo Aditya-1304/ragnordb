@@ -51,11 +51,6 @@ pub(super) enum HostRequest {
         reply: mpsc::SyncSender<Result<Option<TxnStatusRecord>>>,
         deadline: Instant,
     },
-    PointInspection {
-        request: TabletPointInspectionRequest,
-        reply: mpsc::SyncSender<Result<TabletPointReadInspection>>,
-        deadline: Instant,
-    },
     Scan {
         request: TabletScanRequest,
         reply: mpsc::SyncSender<Result<TabletScanBatch>>,
@@ -391,7 +386,6 @@ impl MailboxSized for HostRequest {
                 .unwrap_or_else(|_| std::mem::size_of_val(request)),
             Self::ReadPoint { request, .. } => request.to_proto().encoded_len(),
             Self::TransactionStatus { request, .. } => request.to_proto().encoded_len(),
-            Self::PointInspection { request, .. } => request.to_proto().encoded_len(),
             Self::Scan { request, .. } => request.to_proto().encoded_len(),
             Self::OutcomeQuery { request, .. } => request.to_proto().encoded_len(),
             Self::RpcCommand { request, .. } => request

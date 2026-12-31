@@ -973,12 +973,6 @@ pub(super) fn admit_request<W, LS, SS>(
             )));
             return;
         }
-        HostRequest::PointInspection { reply, .. } => {
-            let _ = reply.send(Err(Error::InvalidArgument(
-                "point inspections must use the read admission path".to_string(),
-            )));
-            return;
-        }
         HostRequest::Scan { reply, .. } => {
             let _ = reply.send(Err(Error::InvalidArgument(
                 "tablet scans must use the scan admission path".to_string(),

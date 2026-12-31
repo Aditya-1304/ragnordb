@@ -116,7 +116,13 @@ impl ReplicaJoinRpcClient {
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(attempt_id, PendingResponse { target, sender });
+            .insert(
+                attempt_id,
+                PendingResponse {
+                    target,
+                    sender: sender.into(),
+                },
+            );
         let delivery = match self.transport.try_send_rpc(target, frame) {
             Ok(delivery) => delivery,
             Err(error) => {
@@ -220,7 +226,13 @@ impl MetadataRpcClient {
                     .map_err(|_| Error::ProposalUnavailable {
                         reason: "metadata RPC pending-response lock is poisoned".to_string(),
                     })?;
-            pending.insert(attempt_id, PendingResponse { target, sender });
+            pending.insert(
+                attempt_id,
+                PendingResponse {
+                    target,
+                    sender: sender.into(),
+                },
+            );
         }
         let delivery = match self.transport.try_send_rpc(
             target,
@@ -293,7 +305,13 @@ impl MetadataRpcClient {
             .map_err(|_| Error::ProposalUnavailable {
                 reason: "metadata ConfChange pending-response lock is poisoned".to_string(),
             })?
-            .insert(attempt_id, PendingResponse { target, sender });
+            .insert(
+                attempt_id,
+                PendingResponse {
+                    target,
+                    sender: sender.into(),
+                },
+            );
         let delivery = match self.transport.try_send_rpc(
             target,
             RpcFrame {

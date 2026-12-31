@@ -1,7 +1,15 @@
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use ragnordb_common::memory::{MemoryUse, node_memory, process_rss_bytes};
 use ragnordb_tablet::IntentCleanupReport;
-use std::{sync::OnceLock, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 use tracing::warn;
 
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
@@ -437,16 +445,63 @@ pub fn counter_inc(name: &'static str) {
     counter_add(name, 1);
 }
 
+static WAL_STATUS_SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn wal_status_due() -> bool {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    let now = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64 + 100;
+    let sampled = WAL_STATUS_SAMPLED_MS.load(Ordering::Relaxed);
+    now >= sampled + 100
+        && WAL_STATUS_SAMPLED_MS
+            .compare_exchange(sampled, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+#[derive(Default)]
+struct MetricHandles {
+    counters: HashMap<&'static str, metrics::Counter>,
+    gauges: HashMap<&'static str, metrics::Gauge>,
+    histograms: HashMap<&'static str, metrics::Histogram>,
+}
+
+thread_local! {
+    static METRIC_HANDLES: RefCell<MetricHandles> = RefCell::default();
+}
+
+fn with_metric_handles(record: impl FnOnce(&mut MetricHandles)) {
+    if PROMETHEUS_HANDLE.get().is_some() {
+        let _ = METRIC_HANDLES.try_with(|handles| record(&mut handles.borrow_mut()));
+    }
+}
+
 pub fn counter_add(name: &'static str, value: u64) {
-    metrics::counter!(name).increment(value);
+    with_metric_handles(|handles| {
+        handles
+            .counters
+            .entry(name)
+            .or_insert_with(|| metrics::counter!(name))
+            .increment(value)
+    });
 }
 
 pub fn gauge_set(name: &'static str, value: f64) {
-    metrics::gauge!(name).set(value);
+    with_metric_handles(|handles| {
+        handles
+            .gauges
+            .entry(name)
+            .or_insert_with(|| metrics::gauge!(name))
+            .set(value)
+    });
 }
 
 pub fn histogram_record(name: &'static str, value: f64) {
-    metrics::histogram!(name).record(value);
+    with_metric_handles(|handles| {
+        handles
+            .histograms
+            .entry(name)
+            .or_insert_with(|| metrics::histogram!(name))
+            .record(value)
+    });
 }
 
 /// Records one monotonic duration sample when the guarded scope exits.

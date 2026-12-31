@@ -9,7 +9,7 @@
 //! has succeeded
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt, fs,
     path::{Path, PathBuf},
     sync::{
@@ -17,7 +17,7 @@ use std::{
         RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::data_directory_lock::DataDirectoryLock;
@@ -32,8 +32,9 @@ use ragnordb_common::{
     proto::snapshot as snapshot_proto,
 };
 use ragnordb_exec::{
-    ExecutionResult, LocalExecutor, QueryResultSink, QueryStreamSummary, SharedCatalogLog,
-    SharedCommitLog, SharedMetadataTableCreator, SharedTabletGateway, SqlSession,
+    ExecutionResult, LocalExecutor, PointReadTemplate, QueryResultSink, QueryStreamSummary,
+    SharedCatalogLog, SharedCommitLog, SharedMetadataTableCreator, SharedTabletGateway, SqlSession,
+    split_point_literal,
 };
 use ragnordb_multiraft::storage::persistence::NodeRaftWal;
 use ragnordb_multiraft::storage::{
@@ -94,7 +95,11 @@ pub struct DatabaseServices {
     timestamp_refill_waits_reported: AtomicU64,
     timestamp_refill_wait_latency_reported: AtomicU64,
     transaction_runtime: Option<Arc<TransactionRuntime>>,
+    point_reads: RwLock<HashMap<Box<str>, Arc<PointReadTemplate>>>,
 }
+
+const MAX_POINT_READ_TEMPLATES: usize = 1024;
+const POINT_READ_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl fmt::Debug for DatabaseServices {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -308,7 +313,64 @@ impl DatabaseServices {
     fn plan_statement(&self, sql: &str) -> Result<Plan> {
         let schema = self.read_executor()?.schema_snapshot();
         let bound = analyze(&parse_one(sql)?, schema.as_ref())?;
-        Ok(plan(bound))
+        let plan = plan(bound);
+        if matches!(plan, Plan::Select(_))
+            && let Some((prefix, literal)) = split_point_literal(sql)
+            && let Some(template) = self.read_executor()?.point_read_template(&plan, &literal)?
+        {
+            let mut cache = self
+                .point_reads
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.len() >= MAX_POINT_READ_TEMPLATES {
+                cache.clear();
+            }
+            cache.insert(prefix.into(), Arc::new(template));
+        }
+        Ok(plan)
+    }
+
+    /// Serve an autocommit primary-key read from the tablet leader's latest
+    /// applied state. `None` means the statement needs the general path.
+    pub(crate) async fn point_read(
+        &self,
+        sql: &str,
+        client_id: u128,
+        deadline: Instant,
+    ) -> Option<ExecutionResult> {
+        let (prefix, literal) = split_point_literal(sql)?;
+        let template = self
+            .point_reads
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(prefix)
+            .cloned()?;
+        if !template.is_current() || self.durability_gate.ensure_healthy().is_err() {
+            return None;
+        }
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(POINT_READ_ATTEMPT_TIMEOUT);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (key, _ticket) = template
+            .start(
+                literal,
+                client_id,
+                timeout,
+                Box::new(move |result| {
+                    let _ = sender.send(result);
+                }),
+            )
+            .ok()?;
+        let inspection = tokio::time::timeout(timeout, receiver)
+            .await
+            .ok()?
+            .ok()?
+            .ok()?;
+        if inspection.intent.is_some() {
+            return None;
+        }
+        template.finish(key, inspection.visible_row).ok()
     }
 
     /// The single outer boundary of every distributed statement: admission,
@@ -1208,6 +1270,7 @@ impl LocalDatabase {
             timestamp_refill_waits_reported: AtomicU64::new(0),
             timestamp_refill_wait_latency_reported: AtomicU64::new(0),
             transaction_runtime,
+            point_reads: RwLock::default(),
         })
     }
 

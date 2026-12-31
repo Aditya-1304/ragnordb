@@ -147,12 +147,20 @@ impl TabletRpcClient {
         deadline: Instant,
     ) -> Result<TabletPointReadInspection> {
         if target == self.transport.local_node_id() {
-            let handle = self.local_handle(group_id)?;
-            handle.read_barrier_until(
+            let (reply, response) = mpsc::sync_channel(1);
+            self.local_handle(group_id)?.enqueue_rpc_point_inspection(
+                request,
                 deadline,
-                Some(ReadSpan::point(&request.row_key, request.read_timestamp)?),
+                0,
+                Arc::new(PointReadSink::new(Box::new(move |result| {
+                    let _ = reply.send(result);
+                }))),
             )?;
-            return handle.point_inspection_until(request, deadline);
+            return response
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| Error::ProposalUnavailable {
+                    reason: "point inspection deadline elapsed before evaluation".to_string(),
+                })?;
         }
 
         request.deadline_remaining_ms =
@@ -169,19 +177,85 @@ impl TabletRpcClient {
             timeout,
             false,
         )?;
-        if !response.success {
-            return Err(response_error(response));
+        point_inspection_response(response)
+    }
+
+    pub(super) fn start_latest_point_read(
+        &self,
+        row_key: RowKey,
+        client_id: u128,
+        timeout: Duration,
+        done: PointReadCallback,
+    ) -> Result<PointReadTicket> {
+        let route = self.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
+        let target = route
+            .replicas
+            .iter()
+            .find(|replica| replica.replica_id == route.leader_replica_id)
+            .ok_or(Error::LeaderUnknown)?
+            .node_id;
+        let deadline = Instant::now() + timeout;
+        let mut request = TabletPointInspectionRequest {
+            request_id: RequestId {
+                client_id: client_id.max(1),
+                sequence: 1,
+                raft_group_id: route.raft_group_id,
+            },
+            tablet_id: route.tablet_id,
+            tablet_epoch: route.tablet_epoch,
+            row_key,
+            read_timestamp: LATEST_READ_TIMESTAMP,
+            deadline_remaining_ms: None,
+        };
+        if target == self.transport.local_node_id() {
+            self.local_handle(route.raft_group_id)?
+                .enqueue_rpc_point_inspection(
+                    request,
+                    deadline,
+                    0,
+                    Arc::new(PointReadSink::new(done)),
+                )?;
+            return Ok(Box::new(()));
         }
-        if !response.found {
-            return Err(Error::CorruptData(
-                "point inspection response omitted its typed result".to_string(),
-            ));
-        }
-        let proto = rpc::TabletPointInspection::decode(response.result_data.as_slice()).map_err(
-            |error| Error::CorruptData(format!("invalid point inspection response: {error}")),
-        )?;
-        TabletPointReadInspection::from_proto(proto)
-            .map_err(|error| Error::CorruptData(error.to_string()))
+
+        request.deadline_remaining_ms =
+            Some(forwarded_foreground_budget_millis(deadline, timeout)?);
+        let attempt_id = self.rpc_state.next_attempt_id()?;
+        let msg_type = MessageType::TabletPointInspectionRequest;
+        let payload =
+            attach_rpc_attempt_id(msg_type, &request.to_proto().encode_to_vec(), attempt_id)?;
+        self.rpc_state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                attempt_id,
+                PendingResponse {
+                    target,
+                    sender: PendingResponseSender::Callback(Box::new(move |message| {
+                        if let PendingResponseMessage::Tablet(response) = message {
+                            done(point_inspection_response(response));
+                        }
+                    })),
+                },
+            );
+        let ticket = PendingResponseTicket {
+            state: self.rpc_state.clone(),
+            attempt_id,
+        };
+        self.transport
+            .try_send_rpc(
+                target,
+                RpcFrame {
+                    msg_type,
+                    raft_group_id: route.raft_group_id,
+                    payload,
+                },
+            )
+            .map_err(|error| Error::ProposalUnavailable {
+                reason: format!("tablet RPC could not be queued: {error}"),
+            })?;
+        Ok(Box::new(ticket))
     }
 
     pub(super) fn scan_page_to(
@@ -257,7 +331,13 @@ impl TabletRpcClient {
                         reason: "tablet RPC pending-response lock is poisoned".to_string(),
                     })?;
             if pending
-                .insert(attempt_id, PendingResponse { target, sender })
+                .insert(
+                    attempt_id,
+                    PendingResponse {
+                        target,
+                        sender: sender.into(),
+                    },
+                )
                 .is_some()
             {
                 return Err(Error::ProposalUnavailable {
@@ -307,6 +387,44 @@ impl TabletRpcClient {
                     })
                 }
             }
+        }
+    }
+}
+
+fn point_inspection_response(response: TabletCommandResponse) -> Result<TabletPointReadInspection> {
+    if !response.success {
+        return Err(response_error(response));
+    }
+    if !response.found {
+        return Err(Error::CorruptData(
+            "point inspection response omitted its typed result".to_string(),
+        ));
+    }
+    let proto =
+        rpc::TabletPointInspection::decode(response.result_data.as_slice()).map_err(|error| {
+            Error::CorruptData(format!("invalid point inspection response: {error}"))
+        })?;
+    TabletPointReadInspection::from_proto(proto)
+        .map_err(|error| Error::CorruptData(error.to_string()))
+}
+
+pub(super) struct PointReadSink(Mutex<Option<PointReadCallback>>);
+
+impl PointReadSink {
+    pub(super) fn new(done: PointReadCallback) -> Self {
+        Self(Mutex::new(Some(done)))
+    }
+}
+
+impl TabletRpcCompletionSink for PointReadSink {
+    fn publish(&self, _token: u64, completion: TabletRpcCompletion) {
+        let done = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let (Some(done), TabletRpcCompletion::PointInspection(result)) = (done, completion) {
+            done(result);
         }
     }
 }

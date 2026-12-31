@@ -8,7 +8,44 @@ pub(super) enum PendingResponseMessage {
 
 pub(super) struct PendingResponse {
     pub(super) target: NodeId,
-    pub(super) sender: mpsc::Sender<PendingResponseMessage>,
+    pub(super) sender: PendingResponseSender,
+}
+
+pub(super) enum PendingResponseSender {
+    Channel(mpsc::Sender<PendingResponseMessage>),
+    Callback(Box<dyn FnOnce(PendingResponseMessage) + Send>),
+}
+
+impl From<mpsc::Sender<PendingResponseMessage>> for PendingResponseSender {
+    fn from(sender: mpsc::Sender<PendingResponseMessage>) -> Self {
+        Self::Channel(sender)
+    }
+}
+
+impl PendingResponseSender {
+    pub(super) fn send(self, message: PendingResponseMessage) {
+        match self {
+            Self::Channel(sender) => {
+                let _ = sender.send(message);
+            }
+            Self::Callback(callback) => callback(message),
+        }
+    }
+}
+
+pub(super) struct PendingResponseTicket {
+    pub(super) state: RpcState,
+    pub(super) attempt_id: u64,
+}
+
+impl Drop for PendingResponseTicket {
+    fn drop(&mut self) {
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.attempt_id);
+    }
 }
 
 const RPC_DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(25);

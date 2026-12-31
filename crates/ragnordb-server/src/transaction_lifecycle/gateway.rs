@@ -163,6 +163,16 @@ impl TabletGateway for LifecycleTabletGateway {
         TabletGateway::lookup_tablet_route(&self.inner, table_id, key)
     }
 
+    fn start_latest_point_read(
+        &self,
+        row_key: RowKey,
+        client_id: u128,
+        timeout: Duration,
+        done: ragnordb_exec::PointReadCallback,
+    ) -> Result<ragnordb_exec::PointReadTicket> {
+        TabletGateway::start_latest_point_read(&self.inner, row_key, client_id, timeout, done)
+    }
+
     fn inspect_point(
         &self,
         route: &TabletRoute,

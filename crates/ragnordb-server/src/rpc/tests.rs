@@ -74,7 +74,7 @@ fn delayed_attempt_cannot_complete_a_new_waiter() {
         41,
         PendingResponse {
             target,
-            sender: old_sender,
+            sender: old_sender.into(),
         },
     );
     state.pending.lock().unwrap().remove(&41);
@@ -82,7 +82,7 @@ fn delayed_attempt_cannot_complete_a_new_waiter() {
         42,
         PendingResponse {
             target,
-            sender: new_sender,
+            sender: new_sender.into(),
         },
     );
 

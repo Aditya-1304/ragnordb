@@ -31,7 +31,7 @@ use ragnordb_common::{
     rpc_codec::{MessageType, RpcFrame},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream},
     runtime::Builder,
     sync::{Notify, Semaphore, watch},
@@ -49,6 +49,8 @@ const MAX_HEARTBEAT_BATCH_ITEMS: usize = 64;
 const HEARTBEAT_BATCH_COUNT_BYTES: usize = 4;
 const HEARTBEAT_BATCH_ITEM_LENGTH_BYTES: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const OUTBOUND_BATCH_BYTES: usize = 64 * 1024;
+const INBOUND_BUFFER_BYTES: usize = 64 * 1024;
 const OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const HANDSHAKE_MAGIC: &[u8; 8] = b"RAGNOMR1";
@@ -2260,6 +2262,7 @@ async fn handle_connection(
     // next read can reuse the same allocation without retaining decoded
     // application objects in the transport layer.
     let mut read_buffer = Vec::new();
+    let mut stream = BufReader::with_capacity(INBOUND_BUFFER_BYTES, stream);
 
     loop {
         let payload = tokio::select! {
@@ -2516,16 +2519,28 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
             continue;
         };
         let Some(message) = message else { break };
-        for member in &message.metric_members {
-            record_outbound_queue_wait(member);
-        }
 
-        // Queue admission owns the encoded payload until the message is
-        // released. Copying into this worker-local buffer keeps the socket
-        // write allocation reusable across frames while the queue's ownership
-        // and byte accounting remain unchanged.
+        // Queue admission owns the encoded payloads until the messages are
+        // released. Copying every queued frame into this worker-local buffer
+        // lets one socket write carry all of them.
         write_buffer.clear();
-        write_buffer.extend_from_slice(&message.payload);
+        let mut messages = vec![(message, 0)];
+        loop {
+            let (message, end) = messages.last_mut().expect("batch is never empty");
+            for member in &message.metric_members {
+                record_outbound_queue_wait(member);
+            }
+            write_buffer.extend_from_slice(&message.payload);
+            *end = write_buffer.len();
+            if write_buffer.len() >= OUTBOUND_BATCH_BYTES {
+                break;
+            }
+            match peer.pop_next() {
+                Some(next) => messages.push((next, 0)),
+                None => break,
+            }
+        }
+        let mut written = 0;
         let mut socket_write_elapsed = None;
         let result = async {
             if stream.is_none() {
@@ -2554,7 +2569,7 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
             let write_started_at = Instant::now();
             let write_result = timeout(
                 OUTBOUND_WRITE_TIMEOUT,
-                write_frame(connected, &write_buffer, peer.max_frame_bytes),
+                write_frames(connected, &write_buffer, &mut written),
             )
             .await
             .map_err(|_| {
@@ -2569,27 +2584,28 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
         }
         .await;
 
-        write_buffer.clear();
-        if let Some(write_elapsed) = socket_write_elapsed {
-            let completed_at = Instant::now();
-            for member in &message.metric_members {
-                record_outbound_write_complete(member, write_elapsed, completed_at);
+        let completed_at = Instant::now();
+        for (message, end) in &messages {
+            if let Some(write_elapsed) = socket_write_elapsed {
+                for member in &message.metric_members {
+                    record_outbound_write_complete(member, write_elapsed, completed_at);
+                }
             }
-        }
-        peer.finish(&message);
-        if let Some(delivery) = &message.delivery {
-            let sent_on = match result {
-                Ok(()) => peer.connection.load(Ordering::Acquire),
-                Err(_) => RPC_DROPPED,
-            };
-            delivery.store(sent_on, Ordering::Release);
+            peer.finish(message);
+            if let Some(delivery) = &message.delivery {
+                let sent_on = if written >= *end {
+                    peer.connection.load(Ordering::Acquire)
+                } else {
+                    RPC_DROPPED
+                };
+                delivery.store(sent_on, Ordering::Release);
+            }
         }
 
         if let Err(error) = result {
             tracing::debug!(
                 target_node_id = peer.target_node_id.0,
-                raft_group_id = message.raft_group_id.0,
-                class = ?message.class,
+                dropped_messages = messages.iter().filter(|(_, end)| written < *end).count(),
                 error = %error,
                 "MultiRaft outbound connection failed; Raft will retry",
             );
@@ -2600,27 +2616,22 @@ async fn outbound_worker(peer: Arc<OutboundPeer>) {
     }
 }
 
-async fn write_frame(
+async fn write_frames(
     stream: &mut TokioTcpStream,
-    payload: &[u8],
-    max_frame_bytes: usize,
+    frames: &[u8],
+    written: &mut usize,
 ) -> io::Result<()> {
-    if payload.len() < MULTIRAFT_FRAME_HEADER_BYTES
-        || payload.len() - MULTIRAFT_FRAME_HEADER_BYTES > max_frame_bytes
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "MultiRaft frame exceeds maximum size",
-        ));
+    while *written < frames.len() {
+        match stream.write(&frames[*written..]).await? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            count => *written += count,
+        }
     }
-
-    stream.write_all(payload).await?;
-
     Ok(())
 }
 
 async fn read_frame(
-    stream: &mut TokioTcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     max_frame_bytes: usize,
     buffer: &mut Vec<u8>,
 ) -> io::Result<Option<Vec<u8>>> {

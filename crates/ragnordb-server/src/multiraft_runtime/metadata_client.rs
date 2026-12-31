@@ -816,43 +816,6 @@ impl MetadataTableCreator for MetadataProposalClient {
         }
     }
 
-    fn renew_client(
-        &self,
-        request_id: RequestId,
-        client_id: u128,
-        session_epoch: u64,
-        acknowledged_through: u64,
-        timeout: Duration,
-    ) -> Result<()> {
-        let request_sequence = acknowledged_through.max(1);
-        let logical_client_id = request_id.client_id;
-        let outcome = self.propose_metadata_command(
-            MetadataCommand::RenewClient {
-                client_id,
-                session_epoch,
-                acknowledged_through,
-            },
-            request_id,
-            Some(ClientRequestId {
-                client_id: logical_client_id,
-                session_epoch,
-                request_sequence,
-            }),
-            timeout,
-        )?;
-        match outcome {
-            MetadataApplyOutcome::Applied
-            | MetadataApplyOutcome::AlreadyApplied
-            | MetadataApplyOutcome::ClientRenewed => Ok(()),
-            MetadataApplyOutcome::Rejected(rejection) => {
-                Err(Error::ConstraintViolation(rejection.to_string()))
-            }
-            other => Err(Error::CorruptData(format!(
-                "metadata client renewal returned unexpected outcome {other:?}"
-            ))),
-        }
-    }
-
     fn active_client_session_epoch(&self, client_id: u128) -> Result<Option<u64>> {
         Ok(self
             .metadata

@@ -1251,19 +1251,6 @@ where
                         reply,
                         deadline,
                     ),
-                    HostRequest::PointInspection {
-                        request,
-                        reply,
-                        deadline,
-                    } => admit_point_inspection_request(
-                        request,
-                        &tablet,
-                        serving_leader,
-                        ready_loop.raft().leader_id().map(|id| id.get()),
-                        &identity,
-                        reply,
-                        deadline,
-                    ),
                     HostRequest::Scan {
                         request,
                         reply,
@@ -1303,15 +1290,10 @@ where
                             deadline,
                         },
                         deadline,
-                        &mut ready_loop,
+                        &ready_loop,
                         &tablet,
-                        &mut registry,
-                        &mut clients,
                         serving_leader,
-                        &mut internal_barrier_allocator,
-                        &identity,
                         &mut pending_read_barriers,
-                        &mut next_read_index_context,
                     ),
                     HostRequest::RpcTransactionStatus {
                         request,
@@ -1326,15 +1308,10 @@ where
                             deadline,
                         },
                         deadline,
-                        &mut ready_loop,
+                        &ready_loop,
                         &tablet,
-                        &mut registry,
-                        &mut clients,
                         serving_leader,
-                        &mut internal_barrier_allocator,
-                        &identity,
                         &mut pending_read_barriers,
-                        &mut next_read_index_context,
                     ),
                     HostRequest::RpcPointInspection {
                         request,
@@ -1349,15 +1326,10 @@ where
                             deadline,
                         },
                         deadline,
-                        &mut ready_loop,
+                        &ready_loop,
                         &tablet,
-                        &mut registry,
-                        &mut clients,
                         serving_leader,
-                        &mut internal_barrier_allocator,
-                        &identity,
                         &mut pending_read_barriers,
-                        &mut next_read_index_context,
                     ),
                     HostRequest::RpcScan {
                         request,
@@ -1372,15 +1344,10 @@ where
                             deadline,
                         },
                         deadline,
-                        &mut ready_loop,
+                        &ready_loop,
                         &tablet,
-                        &mut registry,
-                        &mut clients,
                         serving_leader,
-                        &mut internal_barrier_allocator,
-                        &identity,
                         &mut pending_read_barriers,
-                        &mut next_read_index_context,
                     ),
                     HostRequest::RpcOutcomeQuery {
                         request,
@@ -1400,15 +1367,10 @@ where
                     HostRequest::Barrier { reply, deadline } => admit_read_barrier(
                         reply,
                         deadline,
-                        &mut ready_loop,
+                        &ready_loop,
                         &tablet,
-                        &mut registry,
-                        &mut clients,
                         serving_leader,
-                        &mut internal_barrier_allocator,
-                        &identity,
                         &mut pending_read_barriers,
-                        &mut next_read_index_context,
                     ),
                     request => admit_request(
                         request,
@@ -1444,6 +1406,37 @@ where
                     );
                     break;
                 }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+
+        if send_read_barrier(
+            &mut ready_loop,
+            &tablet,
+            &mut registry,
+            &mut clients,
+            serving_leader,
+            &mut internal_barrier_allocator,
+            &identity,
+            &mut pending_read_barriers,
+            &mut next_read_index_context,
+        ) {
+            match drain_ready(
+                &mut ready_loop,
+                &mut tablet,
+                &mut registry,
+                &database,
+                &transport,
+                &snapshot_endpoint,
+                &latest_snapshot,
+                catalog_cache.as_ref(),
+                &snapshot_policy,
+                &identity,
+                &mut pending_read_states,
+            ) {
+                Ok(_)
+                | Err(HostedGroupError::Retryable(_))
+                | Err(HostedGroupError::Rejected(_)) => {}
                 Err(error) => return Err(error.to_string()),
             }
         }

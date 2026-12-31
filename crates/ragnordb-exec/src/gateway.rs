@@ -36,21 +36,6 @@ pub trait MetadataTableCreator: Send + Sync {
         ))
     }
 
-    /// Renew a registered retry session and advance its durable acknowledgement
-    /// floor without allowing that floor to regress.
-    fn renew_client(
-        &self,
-        _request_id: ragnordb_common::ids::RequestId,
-        _client_id: u128,
-        _session_epoch: u64,
-        _acknowledged_through: u64,
-        _timeout: Duration,
-    ) -> Result<()> {
-        Err(Error::NotImplemented(
-            "metadata-backed client renewal is unavailable",
-        ))
-    }
-
     /// Read the committed session epoch used to fence stale connections. A
     /// missing session is distinct from an expired epoch so a caller can
     /// choose registration or fail closed explicitly.
@@ -114,6 +99,10 @@ pub trait MetadataTableCreator: Send + Sync {
 /// Shared metadata CREATE TABLE client installed by the server runtime.
 pub type SharedMetadataTableCreator = Arc<dyn MetadataTableCreator>;
 
+pub type PointReadCallback = Box<dyn FnOnce(Result<TabletPointReadInspection>) + Send>;
+
+pub type PointReadTicket = Box<dyn std::any::Any + Send>;
+
 /// Gateway operations required by SQL execution for a metadata-routed tablet.
 ///
 /// The executor owns SQL semantics but must not depend on the server crate. The
@@ -123,6 +112,18 @@ pub type SharedMetadataTableCreator = Arc<dyn MetadataTableCreator>;
 /// a second logical mutation at the tablet.
 pub trait TabletGateway: Send + Sync {
     fn lookup_tablet_route(&self, table_id: TableId, key: &[u8]) -> Result<TabletRoute>;
+
+    fn start_latest_point_read(
+        &self,
+        _row_key: RowKey,
+        _client_id: u128,
+        _timeout: Duration,
+        _done: PointReadCallback,
+    ) -> Result<PointReadTicket> {
+        Err(Error::NotImplemented(
+            "asynchronous point reads are unavailable",
+        ))
+    }
 
     /// Inspect the visible MVCC value and any read-conflicting intent from one
     /// participant apply frontier. Production implementations execute this

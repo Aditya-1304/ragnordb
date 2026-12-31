@@ -484,9 +484,6 @@ pub(super) fn reply_error(request: HostRequest, error: Error) {
         HostRequest::TransactionStatus { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        HostRequest::PointInspection { reply, .. } => {
-            let _ = reply.send(Err(error));
-        }
         HostRequest::Scan { reply, .. } => {
             let _ = reply.send(Err(error));
         }

@@ -22,11 +22,6 @@ use ragnordb_exec::SqlSession;
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static PROCESS_CLIENT_ID: OnceLock<u128> = OnceLock::new();
 
-/// Metadata client-session renewals are deliberately coarse-grained. Tablet
-/// commands carry the current acknowledgement floor on the data path; the
-/// metadata Raft group only needs periodic durable control-plane checkpoints.
-pub const CLIENT_SESSION_RENEWAL_BATCH: u64 = 64;
-
 fn process_client_id() -> u128 {
     *PROCESS_CLIENT_ID.get_or_init(|| {
         let clock_nanos = SystemTime::now()
@@ -69,7 +64,6 @@ pub struct Session {
     /// gateway must not silently switch epochs on an existing connection.
     v2_identity: Option<(u128, u64)>,
     acknowledged_through: Option<u64>,
-    metadata_acknowledged_through: u64,
     v2_metadata_registered: bool,
 }
 
@@ -97,7 +91,6 @@ impl Session {
             next_metadata_sequence: 1,
             v2_identity: None,
             acknowledged_through: None,
-            metadata_acknowledged_through: 0,
             v2_metadata_registered: false,
         }
     }
@@ -161,21 +154,6 @@ impl Session {
         })
     }
 
-    pub fn metadata_renewal_request_id(
-        &self,
-        client_id: u128,
-        session_epoch: u64,
-        acknowledged_through: u64,
-    ) -> Result<RequestId> {
-        let mut request_id = self.metadata_registration_request_id(
-            client_id,
-            session_epoch,
-            acknowledged_through.max(1),
-        )?;
-        request_id.client_id ^= 0x2;
-        Ok(request_id)
-    }
-
     pub fn mark_v2_metadata_registered(&mut self) {
         self.v2_metadata_registered = true;
     }
@@ -190,17 +168,6 @@ impl Session {
 
     pub fn acknowledged_through(&self) -> Option<u64> {
         self.acknowledged_through
-    }
-
-    pub fn should_renew_metadata_ack(&self, acknowledged_through: u64) -> bool {
-        acknowledged_through > self.metadata_acknowledged_through
-            && acknowledged_through.saturating_sub(self.metadata_acknowledged_through)
-                >= CLIENT_SESSION_RENEWAL_BATCH
-    }
-
-    pub fn mark_metadata_acknowledged(&mut self, acknowledged_through: u64) {
-        self.metadata_acknowledged_through =
-            self.metadata_acknowledged_through.max(acknowledged_through);
     }
 
     pub fn accept_v2_request(
@@ -275,18 +242,5 @@ mod tests {
         let second = Session::new();
 
         assert_ne!(first.session_id, second.session_id);
-    }
-
-    #[test]
-    fn metadata_acknowledgements_are_renewed_in_bounded_batches() {
-        let mut session = Session::new();
-
-        assert!(!session.should_renew_metadata_ack(1));
-        assert!(!session.should_renew_metadata_ack(CLIENT_SESSION_RENEWAL_BATCH - 1));
-        assert!(session.should_renew_metadata_ack(CLIENT_SESSION_RENEWAL_BATCH));
-
-        session.mark_metadata_acknowledged(CLIENT_SESSION_RENEWAL_BATCH);
-        assert!(!session.should_renew_metadata_ack(CLIENT_SESSION_RENEWAL_BATCH + 1));
-        assert!(session.should_renew_metadata_ack(CLIENT_SESSION_RENEWAL_BATCH * 2));
     }
 }

@@ -142,6 +142,8 @@ const REACTOR_TURN_GROUP_BUDGET: usize = 32;
 const INTERNAL_BARRIER_CLIENT_NAMESPACE: u64 = 0x5241_474e_4f52_4442;
 const READ_INDEX_CONTEXT_NAMESPACE: u64 = 0x5241_474e_4944_5801;
 const READ_INDEX_FALLBACK_GRACE: Duration = Duration::from_millis(5);
+const MAX_READ_INDEX_IN_FLIGHT: usize = 4;
+const READ_INDEX_RESEND_INTERVAL: Duration = Duration::from_millis(50);
 /// Do not spend an additional wait interval on a command whose deadline is
 /// already close. Batches are formed from work already queued in this owner
 /// turn, so the normal path remains immediate at low load.

@@ -1121,7 +1121,7 @@ fn dispatch_message(
                 .then(|| pending_guard.remove(&attempt_id))
                 .flatten();
             if let Some(pending_response) = pending_response {
-                let _ = pending_response
+                pending_response
                     .sender
                     .send(PendingResponseMessage::Tablet(response));
             }
@@ -1349,7 +1349,7 @@ fn dispatch_message(
                 .then(|| pending_guard.remove(&attempt_id))
                 .flatten();
             if let Some(pending_response) = pending_response {
-                let _ = pending_response
+                pending_response
                     .sender
                     .send(PendingResponseMessage::Metadata(response));
             }
@@ -1371,7 +1371,7 @@ fn dispatch_message(
                 .then(|| pending_guard.remove(&attempt_id))
                 .flatten();
             if let Some(pending_response) = pending_response {
-                let _ = pending_response
+                pending_response
                     .sender
                     .send(PendingResponseMessage::ReplicaJoin(response));
             }

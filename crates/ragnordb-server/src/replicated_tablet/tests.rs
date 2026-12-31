@@ -1630,6 +1630,7 @@ fn coalesced_latest_read_waiters_have_a_hard_admission_bound() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut pending = vec![PendingReadBarrier {
         context: b"coalesced".to_vec(),
+        sent_at: Some(Instant::now()),
         term: 7,
         required_index: 0,
         fallback_at: deadline,

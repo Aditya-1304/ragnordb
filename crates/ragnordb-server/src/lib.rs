@@ -1186,34 +1186,46 @@ async fn handle_connection_with_policy(
             continue;
         }
 
+        let point_read = match &database_services {
+            Some(services) if !session.sql.has_active_transaction() => {
+                services
+                    .point_read(&trimmed, session.client_id(), statement_deadline)
+                    .await
+            }
+            _ => None,
+        };
+
         // Latest reads are served only after an exact no-op has committed and
         // applied on the current leader. This check happens before database
         // admission so the Ready owner never waits on the SQL state mutex.
-        let read_barrier_error = if metadata_creator.is_none() && is_latest_read(&trimmed) {
-            if let Some(replicated) = replicated_tablet.clone() {
-                let remaining = statement_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    Some(Error::StatementTimeout {
-                        timeout_ms: statement_timeout_ms,
-                    })
+        let read_barrier_error =
+            if point_read.is_none() && metadata_creator.is_none() && is_latest_read(&trimmed) {
+                if let Some(replicated) = replicated_tablet.clone() {
+                    let remaining = statement_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        Some(Error::StatementTimeout {
+                            timeout_ms: statement_timeout_ms,
+                        })
+                    } else {
+                        tokio::task::spawn_blocking(move || replicated.read_barrier(remaining))
+                            .await?
+                            .err()
+                    }
                 } else {
-                    tokio::task::spawn_blocking(move || replicated.read_barrier(remaining))
-                        .await?
-                        .err()
+                    None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         // One root deadline covers admission and all foreground SQL work. If a
         // mutation may already have crossed its durability boundary, executor
         // paths preserve an unknown outcome when the remaining budget expires.
         // Synchronous SQL and fsync execute on the blocking pool so Tokio
         // workers remain available to network tasks.
-        let execution = if let Some(error) = read_barrier_error {
+        let execution = if let Some(result) = point_read {
+            Ok(result)
+        } else if let Some(error) = read_barrier_error {
             Err(error)
         } else if let Some(services) = database_services.clone() {
             let remaining = statement_deadline.saturating_duration_since(Instant::now());
@@ -1266,29 +1278,31 @@ async fn handle_connection_with_policy(
                         is_latest_read(&trimmed),
                     )
                     .await?;
-                    let status = database.lock().await.status();
                     session.sql = returned_session;
                     metrics::histogram_record(
                         "ragnordb_statement_execution_seconds",
                         started.elapsed().as_secs_f64(),
                     );
-                    metrics::gauge_set("ragnordb_wal_durable_lsn", status.durable_lsn as f64);
-                    metrics::gauge_set(
-                        "ragnordb_wal_retained_bytes",
-                        status.wal_retained_bytes as f64,
-                    );
-                    metrics::histogram_record(
-                        "ragnordb_wal_append_latency_seconds",
-                        status.wal_last_append_nanos as f64 / 1_000_000_000.0,
-                    );
-                    metrics::histogram_record(
-                        "ragnordb_wal_sync_latency_seconds",
-                        status.wal_last_sync_nanos as f64 / 1_000_000_000.0,
-                    );
-                    metrics::gauge_set(
-                        "ragnordb_wal_oldest_retention_pin",
-                        status.oldest_retention_pin_lsn.unwrap_or(0) as f64,
-                    );
+                    if metrics::wal_status_due() {
+                        let status = database.lock().await.status();
+                        metrics::gauge_set("ragnordb_wal_durable_lsn", status.durable_lsn as f64);
+                        metrics::gauge_set(
+                            "ragnordb_wal_retained_bytes",
+                            status.wal_retained_bytes as f64,
+                        );
+                        metrics::histogram_record(
+                            "ragnordb_wal_append_latency_seconds",
+                            status.wal_last_append_nanos as f64 / 1_000_000_000.0,
+                        );
+                        metrics::histogram_record(
+                            "ragnordb_wal_sync_latency_seconds",
+                            status.wal_last_sync_nanos as f64 / 1_000_000_000.0,
+                        );
+                        metrics::gauge_set(
+                            "ragnordb_wal_oldest_retention_pin",
+                            status.oldest_retention_pin_lsn.unwrap_or(0) as f64,
+                        );
+                    }
                     result
                 }
                 Ok(_) => Err(Error::Configuration(
@@ -1473,24 +1487,6 @@ fn prepare_v2_request(
             });
         }
         session.mark_v2_metadata_registered();
-    }
-    if let Some(creator) = metadata_creator
-        && let Some(acknowledged_through) = request.acknowledged_through
-        && acknowledged_through > 0
-        && session.should_renew_metadata_ack(acknowledged_through)
-    {
-        creator.renew_client(
-            session.metadata_renewal_request_id(
-                request.client_id,
-                request.client_session_epoch,
-                acknowledged_through,
-            )?,
-            request.client_id,
-            request.client_session_epoch,
-            acknowledged_through,
-            Duration::from_millis(request.statement_timeout_ms),
-        )?;
-        session.mark_metadata_acknowledged(acknowledged_through);
     }
     session.accept_v2_request(
         request.client_id,

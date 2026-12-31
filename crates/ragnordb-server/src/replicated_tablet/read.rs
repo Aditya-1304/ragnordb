@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const LATEST_READ_TIMESTAMP: Timestamp = Timestamp(u64::MAX);
+
 #[derive(Clone)]
 pub(crate) struct ReadSpan {
     pub(super) key: Option<Vec<u8>>,
@@ -32,6 +34,7 @@ pub(super) struct PendingReadBarrierWaiter {
 
 pub(super) struct PendingReadBarrier {
     pub(super) context: Vec<u8>,
+    pub(super) sent_at: Option<Instant>,
     pub(super) term: u64,
     pub(super) required_index: u64,
     pub(super) fallback_at: Instant,
@@ -139,19 +142,13 @@ fn read_index_context(group_id: RaftGroupId, term: u64, sequence: u64) -> Vec<u8
     context
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn admit_read_barrier<W, LS, SS>(
     reply: ClientReply,
     deadline: Instant,
-    ready_loop: &mut RaftReadyLoop<W, LS, SS>,
+    ready_loop: &RaftReadyLoop<W, LS, SS>,
     tablet: &TabletCommandApplier<impl MvccStorage>,
-    registry: &mut ProposalRegistry<TabletCommandApplyOutcome, TabletCommandApplyError>,
-    clients: &mut Vec<PendingClient>,
     serving_leader: bool,
-    internal_barrier_allocator: &mut InternalBarrierAllocator,
-    identity: &TabletRuntimeIdentity,
     pending_read_barriers: &mut Vec<PendingReadBarrier>,
-    next_read_index_context: &mut u64,
 ) where
     W: RaftWal,
     LS: LogStore<Vec<u8>>,
@@ -185,6 +182,7 @@ pub(super) fn admit_read_barrier<W, LS, SS>(
         _ => Ok(None),
     };
     let required_index = match span {
+        Ok(Some(span)) if span.timestamp == LATEST_READ_TIMESTAMP => 0,
         Ok(span) => span.map_or(0, |span| {
             tablet.fence_read(span.key.as_deref(), span.timestamp)
         }),
@@ -210,86 +208,124 @@ pub(super) fn admit_read_barrier<W, LS, SS>(
         return;
     }
 
-    if let Some(pending) = pending_read_barriers
-        .iter_mut()
-        .find(|pending| pending.term == term)
-    {
-        pending.fallback_at = pending.fallback_at.min(fallback_at);
-        pending.required_index = pending.required_index.max(required_index);
-        pending
-            .waiters
-            .push(PendingReadBarrierWaiter { reply, deadline });
-        return;
-    }
-
-    let sequence = *next_read_index_context;
-    *next_read_index_context = match sequence.checked_add(1) {
-        Some(next) => next,
-        None => {
-            send_client_error(
-                reply,
-                Error::RecoveryRequired {
-                    reason: "ReadIndex context sequence exhausted".to_string(),
-                },
-            );
-            return;
+    let waiter = PendingReadBarrierWaiter { reply, deadline };
+    match pending_read_barriers.last_mut() {
+        Some(pending) if pending.sent_at.is_none() && pending.term == term => {
+            pending.fallback_at = pending.fallback_at.min(fallback_at);
+            pending.required_index = pending.required_index.max(required_index);
+            pending.waiters.push(waiter);
         }
-    };
-    let context = read_index_context(identity.target.raft_group_id, term, sequence);
-
-    match ready_loop.read_index(context.clone()) {
-        Ok(()) => pending_read_barriers.push(PendingReadBarrier {
-            context,
+        _ => pending_read_barriers.push(PendingReadBarrier {
+            context: Vec::new(),
+            sent_at: None,
             term,
             required_index,
             fallback_at,
-            waiters: vec![PendingReadBarrierWaiter { reply, deadline }],
+            waiters: vec![waiter],
         }),
-        Err(ReadyLoopError::ReadIndex(ReadIndexError::NotLeader)) => {
-            send_client_error(reply, Error::NotLeader { leader_id });
-        }
-        Err(ReadyLoopError::ReadIndex(ReadIndexError::RecoveryRequired)) => {
-            send_client_error(
-                reply,
-                Error::RecoveryRequired {
-                    reason: "Raft ReadIndex requires recovery".to_string(),
-                },
-            );
-        }
-        Err(ReadyLoopError::ReadIndex(
-            ReadIndexError::NotActivated { .. }
-            | ReadIndexError::CurrentTermNotCommitted { .. }
-            | ReadIndexError::CurrentTermNotApplied { .. }
-            | ReadIndexError::ActivationTermMismatch { .. },
-        ))
-        | Err(ReadyLoopError::ReadIndex(ReadIndexError::RequestIdExhausted))
-        | Err(ReadyLoopError::ReadIndex(
-            ReadIndexError::PendingReadIndexLimitReached { .. }
-            | ReadIndexError::PendingReadIndexBytesLimitReached { .. },
-        ))
-        | Err(ReadyLoopError::PendingReady) => {
-            // ReadIndex is an optimization. If its activation boundary is not
-            // available, preserve the proven Milestone-4 log-barrier path.
-            admit_request(
-                HostRequest::Barrier { reply, deadline },
-                ready_loop,
-                tablet,
-                registry,
-                clients,
-                serving_leader,
-                internal_barrier_allocator,
-                identity,
-            );
-        }
-        Err(error) => {
-            send_client_error(
-                reply,
-                Error::ProposalUnavailable {
-                    reason: error.to_string(),
-                },
-            );
-        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn send_read_barrier<W, LS, SS>(
+    ready_loop: &mut RaftReadyLoop<W, LS, SS>,
+    tablet: &TabletCommandApplier<impl MvccStorage>,
+    registry: &mut ProposalRegistry<TabletCommandApplyOutcome, TabletCommandApplyError>,
+    clients: &mut Vec<PendingClient>,
+    serving_leader: bool,
+    internal_barrier_allocator: &mut InternalBarrierAllocator,
+    identity: &TabletRuntimeIdentity,
+    pending_read_barriers: &mut Vec<PendingReadBarrier>,
+    next_read_index_context: &mut u64,
+) -> bool
+where
+    W: RaftWal,
+    LS: LogStore<Vec<u8>>,
+    SS: StableStore,
+{
+    let Some((unsent, sent)) = pending_read_barriers.split_last_mut() else {
+        return false;
+    };
+    if unsent.sent_at.is_some()
+        || (sent.len() >= MAX_READ_INDEX_IN_FLIGHT
+            && sent
+                .last()
+                .and_then(|pending| pending.sent_at)
+                .is_some_and(|sent_at| sent_at.elapsed() < READ_INDEX_RESEND_INTERVAL))
+    {
+        return false;
+    }
+
+    let sequence = *next_read_index_context;
+    let context = read_index_context(identity.target.raft_group_id, unsent.term, sequence);
+    let leader_id = ready_loop.raft().leader_id().map(|id| id.get());
+    let error: Box<dyn Fn() -> Error> = match sequence.checked_add(1) {
+        None => Box::new(|| Error::RecoveryRequired {
+            reason: "ReadIndex context sequence exhausted".to_string(),
+        }),
+        Some(next) => {
+            *next_read_index_context = next;
+            match ready_loop.read_index(context.clone()) {
+                Ok(()) => {
+                    unsent.context = context;
+                    unsent.sent_at = Some(Instant::now());
+                    return true;
+                }
+                Err(ReadyLoopError::ReadIndex(ReadIndexError::NotLeader)) => {
+                    Box::new(move || Error::NotLeader { leader_id })
+                }
+                Err(ReadyLoopError::ReadIndex(ReadIndexError::RecoveryRequired)) => {
+                    Box::new(|| Error::RecoveryRequired {
+                        reason: "Raft ReadIndex requires recovery".to_string(),
+                    })
+                }
+                Err(ReadyLoopError::ReadIndex(
+                    ReadIndexError::NotActivated { .. }
+                    | ReadIndexError::CurrentTermNotCommitted { .. }
+                    | ReadIndexError::CurrentTermNotApplied { .. }
+                    | ReadIndexError::ActivationTermMismatch { .. }
+                    | ReadIndexError::RequestIdExhausted
+                    | ReadIndexError::PendingReadIndexLimitReached { .. }
+                    | ReadIndexError::PendingReadIndexBytesLimitReached { .. },
+                ))
+                | Err(ReadyLoopError::PendingReady) => {
+                    // ReadIndex is an optimization. If its activation boundary is not
+                    // available, preserve the proven Milestone-4 log-barrier path.
+                    for waiter in pending_read_barriers
+                        .pop()
+                        .into_iter()
+                        .flat_map(|p| p.waiters)
+                    {
+                        admit_request(
+                            HostRequest::Barrier {
+                                reply: waiter.reply,
+                                deadline: waiter.deadline,
+                            },
+                            ready_loop,
+                            tablet,
+                            registry,
+                            clients,
+                            serving_leader,
+                            internal_barrier_allocator,
+                            identity,
+                        );
+                    }
+                    return true;
+                }
+                Err(error) => Box::new(move || Error::ProposalUnavailable {
+                    reason: error.to_string(),
+                }),
+            }
+        }
+    };
+    for waiter in pending_read_barriers
+        .pop()
+        .into_iter()
+        .flat_map(|p| p.waiters)
+    {
+        send_client_error(waiter.reply, error());
+    }
+    false
 }
 
 pub(super) fn pending_read_barrier_waiter_count(
@@ -1097,26 +1133,6 @@ pub(super) fn admit_transaction_status_request<S: MvccStorage>(
     deadline: Instant,
 ) {
     let result = evaluate_transaction_status_request(
-        request,
-        tablet,
-        serving_leader,
-        leader_replica_id,
-        identity,
-        deadline,
-    );
-    let _ = reply.send(result);
-}
-
-pub(super) fn admit_point_inspection_request<S: MvccStorage>(
-    request: TabletPointInspectionRequest,
-    tablet: &TabletCommandApplier<S>,
-    serving_leader: bool,
-    leader_replica_id: Option<u64>,
-    identity: &TabletRuntimeIdentity,
-    reply: mpsc::SyncSender<Result<TabletPointReadInspection>>,
-    deadline: Instant,
-) {
-    let result = evaluate_point_inspection_request(
         request,
         tablet,
         serving_leader,

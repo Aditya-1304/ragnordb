@@ -410,44 +410,6 @@ impl ReplicatedTabletHandle {
             })?
     }
 
-    /// Inspect one participant key after the caller has established the
-    /// current-term read barrier. Visible row and read-conflicting lock are
-    /// captured together on the owner thread.
-    pub(crate) fn point_inspection_until(
-        &self,
-        request: TabletPointInspectionRequest,
-        deadline: Instant,
-    ) -> Result<TabletPointReadInspection> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::ProposalUnavailable {
-                reason: "point inspection deadline elapsed before execution".to_string(),
-            });
-        }
-        let (reply, response) = mpsc::sync_channel(1);
-        self.requests
-            .try_send(HostRequest::PointInspection {
-                request,
-                reply,
-                deadline,
-            })
-            .map_err(|error| Error::ProposalUnavailable {
-                reason: match error {
-                    mpsc::TrySendError::Full(_) => {
-                        "tablet read admission queue is full before deadline".to_string()
-                    }
-                    mpsc::TrySendError::Disconnected(_) => {
-                        "replicated tablet runtime has stopped".to_string()
-                    }
-                },
-            })?;
-        response
-            .recv_timeout(remaining)
-            .map_err(|_| Error::ProposalUnavailable {
-                reason: "point inspection deadline elapsed before execution".to_string(),
-            })?
-    }
-
     /// Read one bounded, ordered page at a caller-supplied MVCC timestamp.
     ///
     /// Like point reads, the Ready owner executes this on the state-machine

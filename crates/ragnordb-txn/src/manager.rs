@@ -12,7 +12,7 @@ use ragnordb_common::{
 };
 use std::{
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -1128,19 +1128,42 @@ pub trait TimestampAllocator: Send + Sync {
     fn allocate_timestamps(&self, after: Timestamp, count: u64) -> Result<Timestamp>;
 }
 
-type TimestampBatch = Arc<OnceLock<std::result::Result<Timestamp, String>>>;
+#[derive(Default)]
+struct TimestampBatch {
+    result: OnceLock<std::result::Result<Timestamp, String>>,
+    ready: Condvar,
+}
 
 #[derive(Default)]
 struct OpenTimestampBatch {
-    result: TimestampBatch,
+    batch: Arc<TimestampBatch>,
     after: Timestamp,
     count: u64,
+    in_flight: bool,
+}
+
+struct TimestampFlight<'a> {
+    open: &'a Mutex<OpenTimestampBatch>,
+    batch: Arc<TimestampBatch>,
+}
+
+impl Drop for TimestampFlight<'_> {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .batch
+            .result
+            .set(Err("timestamp allocation was interrupted".into()));
+        open.in_flight = false;
+        open.batch.ready.notify_one();
+        drop(open);
+        self.batch.ready.notify_all();
+    }
 }
 
 pub struct ClusterTimestampTransactionManager<P> {
     allocator: P,
     open: Mutex<OpenTimestampBatch>,
-    flight: Mutex<()>,
     last_allocated: AtomicU64,
     allocations: AtomicU64,
     allocation_nanos: AtomicU64,
@@ -1153,7 +1176,6 @@ impl<P: TimestampAllocator> ClusterTimestampTransactionManager<P> {
         Self {
             allocator,
             open: Mutex::default(),
-            flight: Mutex::default(),
             last_allocated: AtomicU64::new(durable_frontier.0),
             allocations: AtomicU64::new(0),
             allocation_nanos: AtomicU64::new(0),
@@ -1164,36 +1186,26 @@ impl<P: TimestampAllocator> ClusterTimestampTransactionManager<P> {
 
     fn allocate(&self, after: Timestamp) -> Result<Timestamp> {
         let started = Instant::now();
-        let (result, offset) = {
-            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-            open.after = open.after.max(after);
-            open.count += 1;
-            (open.result.clone(), open.count - 1)
-        };
-        {
-            let _flight = self.flight.lock().unwrap_or_else(|e| e.into_inner());
-            if result.get().is_none() {
-                let batch =
-                    std::mem::take(&mut *self.open.lock().unwrap_or_else(|e| e.into_inner()));
-                let sent = Instant::now();
-                let first = self
-                    .allocator
-                    .allocate_timestamps(
-                        batch.after.max(self.last_allocated_timestamp_shared()),
-                        batch.count,
-                    )
-                    .map_err(|error| error.to_string());
-                if let Ok(first) = first {
-                    self.last_allocated
-                        .fetch_max(first.0 + batch.count - 1, Ordering::AcqRel);
-                }
-                self.batches.fetch_add(1, Ordering::Relaxed);
-                self.batch_nanos
-                    .fetch_add(sent.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                let _ = batch.result.set(first);
-            }
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.after = open.after.max(after);
+        let offset = open.count;
+        open.count += 1;
+        let batch = open.batch.clone();
+        while open.in_flight && batch.result.get().is_none() {
+            open = batch.ready.wait(open).unwrap_or_else(|e| e.into_inner());
         }
-        match result.get() {
+        if batch.result.get().is_none() {
+            let (after, count) = (open.after, open.count);
+            *open = OpenTimestampBatch {
+                in_flight: true,
+                ..Default::default()
+            };
+            drop(open);
+            self.send_batch(batch.clone(), after, count);
+        } else {
+            drop(open);
+        }
+        match batch.result.get() {
             Some(Ok(first)) => {
                 self.allocations.fetch_add(1, Ordering::Relaxed);
                 self.allocation_nanos
@@ -1203,9 +1215,29 @@ impl<P: TimestampAllocator> ClusterTimestampTransactionManager<P> {
             failed => Err(Error::ProposalUnavailable {
                 reason: failed
                     .and_then(|result| result.as_ref().err().cloned())
-                    .unwrap_or_else(|| "timestamp allocation was interrupted".into()),
+                    .unwrap_or_default(),
             }),
         }
+    }
+
+    fn send_batch(&self, batch: Arc<TimestampBatch>, after: Timestamp, count: u64) {
+        let flight = TimestampFlight {
+            open: &self.open,
+            batch,
+        };
+        let sent = Instant::now();
+        let first = self
+            .allocator
+            .allocate_timestamps(after.max(self.last_allocated_timestamp_shared()), count)
+            .map_err(|error| error.to_string());
+        if let Ok(first) = first {
+            self.last_allocated
+                .fetch_max(first.0 + count - 1, Ordering::AcqRel);
+        }
+        self.batches.fetch_add(1, Ordering::Relaxed);
+        self.batch_nanos
+            .fetch_add(sent.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let _ = flight.batch.result.set(first);
     }
 }
 
