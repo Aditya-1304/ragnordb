@@ -104,9 +104,9 @@ impl TabletLifecycleManager {
                 tablet_id.0
             ))
         })?;
-        if descriptor.raft_group_id != group_id || descriptor.tablet_epoch != request.tablet_epoch {
+        if descriptor.raft_group_id != group_id || INITIAL_TABLET_EPOCH != request.tablet_epoch {
             return Err(Error::StaleTabletEpoch {
-                current_epoch: descriptor.tablet_epoch,
+                current_epoch: INITIAL_TABLET_EPOCH,
                 expected_epoch: request.tablet_epoch,
             });
         }
@@ -219,7 +219,7 @@ impl TabletLifecycleManager {
                     cluster_id: cluster_id.to_string(),
                     raft_group_id: group_id,
                     tablet_id,
-                    tablet_epoch: descriptor.tablet_epoch,
+                    tablet_epoch: INITIAL_TABLET_EPOCH,
                     replica_id,
                     physical_node_id: node_id,
                     expected_current_conf_state_version: request
@@ -231,7 +231,7 @@ impl TabletLifecycleManager {
                 record
             }
         };
-        if record.tablet_epoch != descriptor.tablet_epoch || record.physical_node_id != node_id {
+        if record.tablet_epoch != INITIAL_TABLET_EPOCH || record.physical_node_id != node_id {
             return Err(Error::InvalidArgument(format!(
                 "joining replica {} of group {} conflicts with its existing lifetime",
                 replica_id.0, group_id.0
@@ -244,7 +244,7 @@ impl TabletLifecycleManager {
             replica_id,
             tablet_id,
             descriptor.table_id,
-            descriptor.tablet_epoch,
+            INITIAL_TABLET_EPOCH,
             ReplicaLifecycle::Creating,
         );
         self.registry.ensure_replica(local_record)?;
@@ -317,7 +317,7 @@ impl TabletLifecycleManager {
             replica_id,
             tablet_id,
             table_id: descriptor.table_id,
-            tablet_epoch: descriptor.tablet_epoch,
+            tablet_epoch: INITIAL_TABLET_EPOCH,
         };
         let runtime = ReplicatedTabletRuntime::start_hosted_joining_tablet_from_shared_recovery(
             &self.config,

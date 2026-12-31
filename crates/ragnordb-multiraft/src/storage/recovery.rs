@@ -24,7 +24,7 @@ use super::{
         SnapshotTransitionError, validate_hard_state_successor, validate_snapshot_successor,
     },
     frontier::RaftProgress,
-    persistence::RaftWalRecordType,
+    persistence::{RaftWal, RaftWalRecordType, RaftWalStorage},
     view::{RaftLogViewError, RaftReplicaLogView},
 };
 
@@ -69,6 +69,23 @@ impl RecoveredRaftReplica {
             snapshot: None,
             snapshot_pointer_lsn: None,
         }
+    }
+
+    pub(crate) fn from_storage<W: RaftWal>(storage: &RaftWalStorage<W>) -> Self {
+        let mut replica = Self::new(storage.log_view().identity(), false);
+        replica.log_view = storage.log_view().clone();
+        replica.conf_state = storage.conf_state().cloned();
+        replica.hard_state = storage.hard_state().cloned();
+        (replica.hard_state_lsn, replica.snapshot_pointer_lsn) = storage.stable_lsns();
+        if let Some(snapshot) = storage.snapshot() {
+            replica.progress = RaftProgress {
+                truncated_through_index: snapshot.last_included_index,
+                truncated_through_term: snapshot.last_included_term,
+                applied_index: snapshot.applied_index,
+            };
+            replica.snapshot = Some(snapshot.clone());
+        }
+        replica
     }
 
     pub(crate) fn committed_through(&self, index: u64) -> Option<Cow<'_, Self>> {

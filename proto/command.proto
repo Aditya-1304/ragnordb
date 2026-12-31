@@ -46,6 +46,7 @@ message TabletCommand {
         HeartbeatTransactionStatus heartbeat_transaction_status = 9;
         ExpirePendingTransactionStatus expire_pending_transaction_status = 10;
         PruneTransactionStatuses prune_transaction_statuses = 11;
+        SplitTablet split_tablet = 12;
     }
 }
 
@@ -91,6 +92,12 @@ message HeartbeatTransactionStatus {
 message ExpirePendingTransactionStatus {
     ragnordb.mvcc.TxnStatusRecord expected_status = 1;
     uint64 now_ms = 2;
+}
+
+message SplitTablet {
+    uint64 child_tablet_id = 1;
+    uint64 child_raft_group_id = 2;
+    repeated uint64 voters = 3;
 }
 
 message PruneTransactionStatuses {

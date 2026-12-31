@@ -1,5 +1,7 @@
 use super::*;
 
+const FULL_FLUSH_WAIT: Duration = Duration::from_secs(60);
+
 /// Lazy active and immutable memtable implementation of the MVCC families.
 ///
 /// The shared [`MvccEngine`] owns transaction semantics; this backend owns the
@@ -1717,6 +1719,28 @@ impl MvccBackend for MemtableMvccBackend {
 
     fn poll_flushed(&mut self) -> Result<()> {
         MemtableMvccBackend::poll_flushed(self)
+    }
+
+    fn flush_tables(&mut self) -> Result<()> {
+        let give_up = Instant::now() + FULL_FLUSH_WAIT;
+        loop {
+            let error = MemtableMvccBackend::poll_flushed(self).err();
+            if self.immutable_memtables.is_empty() {
+                self.freeze_active_memtable()?;
+                if self.immutable_memtables.is_empty() {
+                    return Ok(());
+                }
+                continue;
+            }
+            if Instant::now() >= give_up {
+                return Err(error.unwrap_or_else(|| Error::TabletUnavailable {
+                    reason: "memtable flush did not finish in time".to_string(),
+                }));
+            }
+            if let Some(files) = &self.files {
+                files.wait_past(self.files_version, Duration::from_millis(100));
+            }
+        }
     }
 
     fn table_bytes(&self) -> u64 {

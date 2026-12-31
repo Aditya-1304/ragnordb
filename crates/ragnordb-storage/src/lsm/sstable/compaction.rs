@@ -273,12 +273,25 @@ impl TabletFiles {
     pub(super) fn compact(&self) -> Result<()> {
         let _compaction = lock(&self.compaction);
         loop {
+            let (tables, published) = {
+                let state = lock(&self.state);
+                (state.tables.clone(), state.published)
+            };
+            let bounds = self.trim_bounds(&tables)?;
+            let trim = published
+                && bounds
+                    .as_ref()
+                    .is_some_and(|bounds| bounds.worth_trimming(&tables));
+            drop(tables);
             let (start, inputs) = {
                 let state = lock(&self.state);
                 let mut newer = 0;
-                let mut start = None;
+                let mut start = (trim && !state.tables.is_empty()).then_some(0);
                 for (index, table) in state.tables.iter().enumerate().rev() {
-                    if state.tables.len() - index >= COMPACTION_TABLES && table.bytes <= newer {
+                    if !trim
+                        && state.tables.len() - index >= COMPACTION_TABLES
+                        && table.bytes <= newer
+                    {
                         start = Some(index);
                     }
                     newer += table.bytes;
@@ -303,7 +316,9 @@ impl TabletFiles {
                     .transpose()?;
                 for record in Merge::new(&inputs, &[])? {
                     let (key, value) = record?;
-                    if value.is_none() && start == 0 {
+                    if value.is_none() && start == 0
+                        || bounds.as_ref().is_some_and(|bounds| bounds.excludes(&key))
+                    {
                         continue;
                     }
                     let drops = match &mut gc {

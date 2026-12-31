@@ -33,6 +33,34 @@ impl ReplicatedTabletHandle {
         self.status.clone()
     }
 
+    pub(crate) fn campaign(&self) {
+        let _ = self.requests.try_send(HostRequest::Campaign);
+    }
+
+    pub(crate) fn split(
+        &self,
+        split: ragnordb_common::command_codec::SplitTablet,
+        tablet_epoch: u64,
+        timeout: Duration,
+    ) -> Result<()> {
+        let unavailable = |reason: &str| Error::ProposalUnavailable {
+            reason: reason.to_string(),
+        };
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .try_send(HostRequest::Split {
+                split,
+                tablet_epoch,
+                reply,
+                deadline: Instant::now() + timeout,
+            })
+            .map_err(|_| unavailable("tablet did not admit the split"))?;
+        response
+            .recv_timeout(timeout)
+            .map_err(|_| unavailable("tablet split deadline elapsed"))?
+            .map(|_| ())
+    }
+
     /// Establish an applied current-term ordering point before a latest read.
     pub fn read_barrier(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now()

@@ -223,15 +223,6 @@ fn clean_one_intent(
         report.uncertain_intents = report.uncertain_intents.saturating_add(1);
         return Ok(());
     };
-    if status
-        .primary_tablet_id()
-        .map_err(|reason| Error::CorruptData(reason.to_string()))?
-        != status_route.tablet_id
-    {
-        return Err(Error::CorruptData(
-            "cleaner status response came from a non-authoritative tablet".to_string(),
-        ));
-    }
 
     match status.status {
         TxnStatus::Pending => {

@@ -346,15 +346,6 @@ pub(super) fn response_error(response: TabletCommandResponse) -> Error {
     Error::InvalidArgument(response.error_message)
 }
 
-pub(super) fn error_leader(error: &Error) -> Option<ReplicaId> {
-    match error {
-        Error::NotLeader {
-            leader_id: Some(leader_id),
-        } => Some(ReplicaId(*leader_id)),
-        _ => None,
-    }
-}
-
 pub(super) fn encode_command_outcome(outcome: TabletCommandApplyOutcome) -> Vec<u8> {
     let mut bytes = vec![
         command_result_code(outcome.result),

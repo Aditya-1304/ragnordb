@@ -1,17 +1,19 @@
 mod compaction;
 mod flush;
 mod manifest;
+mod range;
 mod store;
 mod table;
 
 pub(crate) use compaction::*;
 pub(crate) use flush::*;
 use manifest::*;
+pub use range::TabletRange;
 pub use store::*;
 pub use table::*;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt,
     fs::{self, File},
     io::{self, BufWriter, Write},
@@ -20,7 +22,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },

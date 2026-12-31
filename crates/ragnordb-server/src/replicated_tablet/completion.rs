@@ -4,6 +4,7 @@ pub(super) fn envelope_from_commit_for_identity(
     local_id: u64,
     commit: SingleNodeTxnCommit,
     identity: &TabletRuntimeIdentity,
+    tablet_epoch: u64,
 ) -> Result<TabletCommandEnvelope> {
     if commit.table_id != identity.target.table_id {
         return Err(Error::InvalidArgument(format!(
@@ -35,7 +36,7 @@ pub(super) fn envelope_from_commit_for_identity(
             raft_group_id: identity.target.raft_group_id,
         },
         identity.target.tablet_id,
-        identity.target.tablet_epoch,
+        tablet_epoch,
         TabletCommand::SingleShardCommit(SingleShardCommitCommand {
             txn_id: commit.txn_id,
             start_timestamp: commit.start_timestamp,
@@ -57,15 +58,16 @@ pub(super) fn envelope_from_catalog(
         replica_id: ReplicaId(1),
         tablet_id: TABLET_ID,
         table_id: TABLE_ID,
-        tablet_epoch: TABLET_EPOCH,
+        tablet_epoch: INITIAL_TABLET_EPOCH,
     });
-    envelope_from_catalog_for_identity(local_id, update, &identity)
+    envelope_from_catalog_for_identity(local_id, update, &identity, INITIAL_TABLET_EPOCH)
 }
 
 pub(super) fn envelope_from_catalog_for_identity(
     local_id: u64,
     update: &CatalogLogRecord,
     identity: &TabletRuntimeIdentity,
+    tablet_epoch: u64,
 ) -> Result<TabletCommandEnvelope> {
     let namespace = local_id.rotate_left(17) ^ update.table_id.0;
     let client_id = (u128::from(update.update_timestamp.0) << 64) | u128::from(namespace);
@@ -76,7 +78,7 @@ pub(super) fn envelope_from_catalog_for_identity(
             raft_group_id: identity.target.raft_group_id,
         },
         identity.target.tablet_id,
-        identity.target.tablet_epoch,
+        tablet_epoch,
         TabletCommand::Catalog(update.command.clone()),
     )
     .map_err(|source| Error::InvalidArgument(source.to_string()))
@@ -469,13 +471,14 @@ pub(super) fn reply_error(request: HostRequest, error: Error) {
         HostRequest::Commit { reply, .. } => {
             let _ = reply.send(Err(error));
         }
+        HostRequest::Campaign => {}
         HostRequest::Barrier { reply, .. } => {
             send_client_error(reply, error);
         }
         HostRequest::Catalog { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        HostRequest::Command { reply, .. } => {
+        HostRequest::Command { reply, .. } | HostRequest::Split { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         HostRequest::ReadPoint { reply, .. } => {

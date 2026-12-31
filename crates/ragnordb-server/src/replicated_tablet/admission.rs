@@ -120,7 +120,12 @@ pub(super) fn prepare_pending_request(
             deadline,
         } => {
             let reply = ClientReply::Commit(reply);
-            let envelope = envelope_from_commit_for_identity(local_id, commit, identity);
+            let envelope = envelope_from_commit_for_identity(
+                local_id,
+                commit,
+                identity,
+                tablet.state_machine().epoch(),
+            );
             prepare_mutation_envelope(envelope, reply, deadline, tablet, serving_leader, leader_id)
                 .map(|prepared| PendingTabletRequest::Prepared(Box::new(prepared)))
         }
@@ -214,6 +219,10 @@ fn prepare_mutation_envelope(
             return None;
         }
     };
+    if let Some(error) = drain_error(tablet, &envelope.command) {
+        send_client_error(reply, error);
+        return None;
+    }
     if let Err(source) = tablet.state_machine().validate_proposal(&envelope) {
         send_client_error(reply, map_tablet_rejection(source));
         return None;
@@ -235,6 +244,89 @@ fn prepare_mutation_envelope(
     })
 }
 
+fn drain_error(
+    tablet: &TabletCommandApplier<impl MvccStorage>,
+    command: &TabletCommand,
+) -> Option<Error> {
+    let TabletCommand::Prewrite(prewrite) = command else {
+        return None;
+    };
+    (tablet.draining()
+        && tablet
+            .state_machine()
+            .transaction_status(prewrite.txn_id)
+            .is_ok_and(|status| status.is_none()))
+    .then(|| Error::StaleTabletEpoch {
+        current_epoch: tablet.state_machine().epoch(),
+        expected_epoch: tablet.state_machine().epoch(),
+    })
+}
+
+const SPLIT_DRAIN: Duration = Duration::from_millis(100);
+
+fn split_envelope<W, LS, SS>(
+    split: ragnordb_common::command_codec::SplitTablet,
+    tablet_epoch: u64,
+    ready_loop: &RaftReadyLoop<W, LS, SS>,
+    tablet: &TabletCommandApplier<impl MvccStorage>,
+    internal_barrier_allocator: &mut InternalBarrierAllocator,
+    identity: &TabletRuntimeIdentity,
+) -> Result<Option<TabletCommandEnvelope>>
+where
+    W: RaftWal,
+    LS: LogStore<Vec<u8>>,
+    SS: StableStore,
+{
+    let unavailable = |reason: &str| Error::ProposalUnavailable {
+        reason: reason.to_string(),
+    };
+    let epoch = tablet.state_machine().epoch();
+    if epoch == tablet_epoch + 1 {
+        return Ok(None);
+    }
+    if epoch != tablet_epoch {
+        return Err(Error::StaleTabletEpoch {
+            current_epoch: epoch,
+            expected_epoch: tablet_epoch,
+        });
+    }
+    let conf_state = ready_loop.raft().conf_state();
+    let voters = conf_state
+        .voters
+        .iter()
+        .map(|voter| voter.get())
+        .collect::<BTreeSet<_>>();
+    if !conf_state.learners.is_empty()
+        || !conf_state.outgoing_voters.is_empty()
+        || voters != split.voters.iter().copied().collect()
+    {
+        return Err(unavailable("tablet membership has not settled"));
+    }
+    if tablet
+        .state_machine()
+        .has_open_transactions()
+        .map_err(map_tablet_rejection)?
+    {
+        tablet.drain_transactions(Instant::now() + SPLIT_DRAIN);
+        return Err(unavailable("tablet has open transactions"));
+    }
+    let request_id = internal_barrier_allocator
+        .candidate(
+            ready_loop.raft().hard_state().current_term,
+            tablet,
+            identity.target.raft_group_id,
+        )
+        .map_err(map_tablet_rejection)?;
+    TabletCommandEnvelope::new(
+        request_id,
+        identity.target.tablet_id,
+        epoch,
+        TabletCommand::Split(split),
+    )
+    .map(Some)
+    .map_err(|source| Error::InvalidArgument(source.to_string()))
+}
+
 /// Classify replicated command work before Raft admission. User mutations use
 /// ordinary capacity; operations that release or maintain an existing
 /// transaction use reserved progress capacity.
@@ -252,6 +344,7 @@ pub(super) fn command_memory_class(
         | TabletCommand::HeartbeatTransactionStatus(_)
         | TabletCommand::ExpirePendingTransactionStatus(_)
         | TabletCommand::PruneTransactionStatuses(_)
+        | TabletCommand::Split(_)
         | TabletCommand::Catalog(_) => Some(MemoryClass::Progress),
         TabletCommand::SingleShardCommit(_) | TabletCommand::Prewrite(_) => Some(MemoryClass::User),
     }
@@ -830,7 +923,12 @@ pub(super) fn admit_request<W, LS, SS>(
             commit,
             reply,
             deadline,
-        } => match envelope_from_commit_for_identity(local_id.get(), commit, identity) {
+        } => match envelope_from_commit_for_identity(
+            local_id.get(),
+            commit,
+            identity,
+            tablet.state_machine().epoch(),
+        ) {
             Ok(envelope) => (envelope, deadline, ClientReply::Commit(reply), None),
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -841,7 +939,12 @@ pub(super) fn admit_request<W, LS, SS>(
             update,
             reply,
             deadline,
-        } => match envelope_from_catalog_for_identity(local_id.get(), &update, identity) {
+        } => match envelope_from_catalog_for_identity(
+            local_id.get(),
+            &update,
+            identity,
+            tablet.state_machine().epoch(),
+        ) {
             Ok(envelope) => (envelope, deadline, ClientReply::Catalog(reply), None),
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -868,7 +971,7 @@ pub(super) fn admit_request<W, LS, SS>(
             let envelope = TabletCommandEnvelope::new(
                 request_id.clone(),
                 identity.target.tablet_id,
-                identity.target.tablet_epoch,
+                tablet.state_machine().epoch(),
                 TabletCommand::Noop(NoopCommand),
             )
             .map_err(|source| Error::InvalidArgument(source.to_string()));
@@ -880,6 +983,42 @@ pub(super) fn admit_request<W, LS, SS>(
                 }
             }
         }
+        HostRequest::Campaign => return,
+        HostRequest::Split {
+            split,
+            tablet_epoch,
+            reply,
+            deadline,
+        } => match split_envelope(
+            split,
+            tablet_epoch,
+            ready_loop,
+            tablet,
+            internal_barrier_allocator,
+            identity,
+        ) {
+            Ok(Some(envelope)) => {
+                let sequence = envelope.request_id.sequence;
+                (
+                    envelope,
+                    deadline,
+                    ClientReply::Command(reply),
+                    Some(sequence),
+                )
+            }
+            Ok(None) => {
+                let _ = reply.send(Ok(TabletCommandApplyOutcome {
+                    result: ragnordb_tablet::command::TabletCommandApplyResult::Noop,
+                    deduplicated: true,
+                    read_floor: Timestamp(0),
+                }));
+                return;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        },
         HostRequest::Command {
             request,
             reply,
@@ -1002,6 +1141,10 @@ pub(super) fn admit_request<W, LS, SS>(
         return;
     }
 
+    if let Some(error) = drain_error(tablet, &envelope.command) {
+        send_client_error(reply, error);
+        return;
+    }
     if let Err(source) = tablet.state_machine().validate_proposal(&envelope) {
         // Routing/generation failures are checked before proposal admission
         // and before deduplication. Preserve their typed meaning so a gateway
@@ -1029,11 +1172,7 @@ pub(super) fn admit_request<W, LS, SS>(
             return;
         }
     };
-    let memory_class = if internal_barrier_sequence.is_some() {
-        None
-    } else {
-        command_memory_class(&envelope.command)
-    };
+    let memory_class = command_memory_class(&envelope.command);
     let admission = match reserve_memtable_admission(
         tablet,
         if memory_class.is_some() {

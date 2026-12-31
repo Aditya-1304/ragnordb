@@ -14,11 +14,13 @@ mod join;
 mod lifecycle;
 mod metadata_client;
 mod retire;
+mod split;
 mod timestamp;
 
 pub(crate) use host::*;
 use lifecycle::*;
 pub use metadata_client::*;
+pub use split::TabletSplitter;
 pub use timestamp::*;
 
 use std::{
@@ -95,8 +97,8 @@ use crate::{
         LocalReplicaRegistry, ReplicaLifecycle,
     },
     replicated_tablet::{
-        FixedReactorSet, ReplicatedTabletHandle, ReplicatedTabletRuntime, TABLET_RAFT_GROUP_ID,
-        run_fence_floor_worker,
+        FixedReactorSet, INITIAL_TABLET_EPOCH, ReplicatedTabletHandle, ReplicatedTabletRuntime,
+        TABLET_RAFT_GROUP_ID, run_fence_floor_worker,
     },
     rpc::{
         MetadataRpcClient, ReplicaJoinAdmission, ReplicaJoinAdmissionResult, ReplicaJoinRpcClient,
@@ -240,6 +242,7 @@ pub struct MultiRaftRuntime {
     metadata_creator: SharedMetadataTableCreator,
 
     metadata_control: MetadataProposalClient,
+    splitter: TabletSplitter,
 
     host_status: SharedMultiRaftHostStatus,
 
@@ -416,6 +419,7 @@ impl MultiRaftRuntime {
             config.data_dir.join("tablet-tables"),
             disk.clone(),
         )?)?;
+        let split_tables = memtable_budget.table_store().cloned();
 
         let registry =
             LocalReplicaRegistry::open(config.data_dir.join("replica-registry.json"), &cluster_id)?;
@@ -734,6 +738,14 @@ impl MultiRaftRuntime {
             host_wake.clone(),
         );
         tablet_lifecycle.install_metadata_control(metadata_proposal.clone());
+        let splitter = TabletSplitter {
+            metadata: metadata_handle.clone(),
+            control: metadata_proposal.clone(),
+            handles: tablet_handles.clone(),
+            tables: split_tables,
+            node_id: config.node_id,
+            split_bytes: config.tablet_split_bytes,
+        };
         let fence_floor_allocator = metadata_proposal.clone();
         thread::Builder::new()
             .name("ragnordb-fence-floor".to_string())
@@ -858,6 +870,8 @@ impl MultiRaftRuntime {
 
             metadata_control: metadata_proposal,
 
+            splitter,
+
             host_status,
 
             _snapshot_transport: snapshot_transport,
@@ -903,6 +917,10 @@ impl MultiRaftRuntime {
     /// publications; the host thread remains the sole Raft owner.
     pub fn metadata_control(&self) -> MetadataProposalClient {
         self.metadata_control.clone()
+    }
+
+    pub fn tablet_splitter(&self) -> TabletSplitter {
+        self.splitter.clone()
     }
 
     /// Return the last published point-in-time status for every local Raft

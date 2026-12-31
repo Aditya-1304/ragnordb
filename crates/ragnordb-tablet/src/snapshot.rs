@@ -33,6 +33,7 @@ use std::{
 use prost::Message;
 
 use ragnordb_common::{
+    command_codec::SplitTablet,
     command_codec::TabletStateMachineSnapshot,
     ids::{RaftGroupId, ReplicaId, TableId, TabletId},
     proto::{ids as id_proto, snapshot as snapshot_proto},
@@ -164,7 +165,7 @@ pub fn generate_local_snapshot_with_removal_proof<S: MvccStorage>(
     let tablet_state_machine = generation
         .encode_snapshot_state(
             state_machine.tablet().id(),
-            state_machine.epoch(),
+            state_machine.initial_epoch(),
             state_machine.raft_group_id(),
         )
         .map_err(|error| TabletSnapshotGenerationError::StateMachineSnapshot(error.to_string()))?;
@@ -191,7 +192,7 @@ pub fn generate_local_snapshot_with_removal_proof<S: MvccStorage>(
             raft_group_id: state_machine.raft_group_id(),
             replica_id,
             tablet_id: state_machine.tablet().id(),
-            tablet_epoch: state_machine.epoch(),
+            tablet_epoch: state_machine.initial_epoch(),
             snapshot_id,
             applied_frontier,
             conf_state,
@@ -214,28 +215,14 @@ pub fn generate_table_snapshot<S: MvccStorage>(
     checkpoint: &TableCheckpoint,
     last_removed_replica: Option<(ReplicaId, u64, u64, u64)>,
 ) -> Result<TabletSnapshotImage, TabletSnapshotGenerationError> {
-    let payload = snapshot_proto::TabletSnapshotPayload {
-        format_version: TABLE_SNAPSHOT_PAYLOAD_VERSION,
-        table_id: Some(state_machine.tablet().table_id().to_proto()),
-        tables: checkpoint
-            .tables
-            .iter()
-            .map(|table| snapshot_proto::TableFile {
-                id: table.id,
-                bytes: table.bytes,
-                checksum: table.checksum,
-            })
-            .collect(),
-        ..Default::default()
-    }
-    .encode_to_vec();
+    let payload = table_payload(state_machine.tablet().table_id(), checkpoint);
     let mut metadata = TabletSnapshotMetadata::for_payload(
         TabletSnapshotMetadataInput {
             cluster_id: cluster_id.into(),
             raft_group_id: state_machine.raft_group_id(),
             replica_id,
             tablet_id: state_machine.tablet().id(),
-            tablet_epoch: state_machine.epoch(),
+            tablet_epoch: state_machine.initial_epoch(),
             snapshot_id,
             applied_frontier: AppliedTabletFrontier::new(
                 checkpoint.applied_index,
@@ -248,6 +235,75 @@ pub fn generate_table_snapshot<S: MvccStorage>(
     metadata.last_removed_replica = last_removed_replica;
     metadata.validate()?;
     TabletSnapshotImage::new(metadata, payload).map_err(TabletSnapshotGenerationError::Metadata)
+}
+
+pub fn publish_split_seed<S: MvccStorage>(
+    store: &FileTabletSnapshotStore,
+    state_machine: &mut TabletStateMachine<S>,
+    cluster_id: &str,
+    split: &SplitTablet,
+    frontier: AppliedTabletFrontier,
+) -> Result<(), TabletSnapshotGenerationError> {
+    let replica_id = state_machine.replica_id();
+    if !split.voters.contains(&replica_id.0) {
+        return Ok(());
+    }
+    let failed = |error: String| TabletSnapshotGenerationError::StateMachineSnapshot(error);
+    let conf_state =
+        TabletSnapshotConfState::new(1, split.voters.iter().copied().map(ReplicaId), [], [])?;
+    state_machine
+        .flush_tables()
+        .map_err(|error| failed(error.to_string()))?;
+    let staged = store.stage_tables();
+    let checkpoint = state_machine
+        .checkpoint_tables(staged.path(), 0)
+        .map_err(|error| failed(error.to_string()))?
+        .filter(|checkpoint| !checkpoint.tables.is_empty())
+        .ok_or_else(|| failed("a split tablet has no table files".to_string()))?;
+    let payload = table_payload(state_machine.tablet().table_id(), &checkpoint);
+    let metadata = TabletSnapshotMetadata::for_payload(
+        TabletSnapshotMetadataInput {
+            cluster_id: cluster_id.to_string(),
+            raft_group_id: split.child_raft_group_id,
+            replica_id,
+            tablet_id: split.child_tablet_id,
+            tablet_epoch: state_machine.initial_epoch(),
+            snapshot_id: frontier.index << 16 | replica_id.0 & 0xffff,
+            applied_frontier: frontier,
+            conf_state,
+        },
+        &payload,
+    )?;
+    let path = store.tables_path(&metadata);
+    if path.with_extension("snapshot").exists() {
+        return Ok(());
+    }
+    if path.exists() {
+        fs::remove_dir_all(&path).map_err(|error| failed(error.to_string()))?;
+    }
+    store
+        .publish_tables(staged, &metadata)
+        .map_err(|error| failed(error.to_string()))?;
+    store.publish(&TabletSnapshotImage::new(metadata, payload)?)?;
+    Ok(())
+}
+
+fn table_payload(table_id: TableId, checkpoint: &TableCheckpoint) -> Vec<u8> {
+    snapshot_proto::TabletSnapshotPayload {
+        format_version: TABLE_SNAPSHOT_PAYLOAD_VERSION,
+        table_id: Some(table_id.to_proto()),
+        tables: checkpoint
+            .tables
+            .iter()
+            .map(|table| snapshot_proto::TableFile {
+                id: table.id,
+                bytes: table.bytes,
+                checksum: table.checksum,
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .encode_to_vec()
 }
 
 /// generate and durably publish a local tablet snapshot
@@ -741,6 +797,7 @@ pub struct TabletSnapshotPointer {
 }
 
 /// Filesystem-backed immutable tablet snapshot publisher.
+#[derive(Debug)]
 pub struct FileTabletSnapshotStore {
     root: PathBuf,
     max_file_bytes: u64,
@@ -901,6 +958,30 @@ impl FileTabletSnapshotStore {
         }
         result?;
         Ok(next_id)
+    }
+
+    pub fn latest_snapshot(
+        &self,
+        raft_group_id: RaftGroupId,
+        replica_id: ReplicaId,
+        tablet_id: TabletId,
+    ) -> Result<Option<TabletSnapshotPointer>, TabletSnapshotStoreError> {
+        let next = self.next_id_after_published_snapshots(raft_group_id, replica_id, tablet_id)?;
+        if next == 1 {
+            return Ok(None);
+        }
+        let file_name = format!(
+            "tablet-{}-{}-{}-{}.snapshot",
+            raft_group_id.0,
+            replica_id.0,
+            tablet_id.0,
+            next - 1
+        );
+        let metadata = self.load_verified_by_name(&file_name)?.metadata;
+        Ok(Some(TabletSnapshotPointer {
+            metadata,
+            file_name,
+        }))
     }
 
     fn next_id_after_published_snapshots(

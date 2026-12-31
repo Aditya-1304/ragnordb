@@ -11,7 +11,7 @@ pub(super) struct GatewayTransactionDispatcher {
     pub(super) request_context: TabletRequestContext,
     pub(super) primary_prewrite_applied: bool,
     pub(super) primary_commit_applied: bool,
-    pub(super) owner_change_after_pending: AtomicBool,
+    participant_tablets: Arc<Vec<u64>>,
     pub(super) read_floor: Timestamp,
 }
 
@@ -86,7 +86,7 @@ impl GatewayTransactionDispatcher {
             request_context: request_context.clone(),
             primary_prewrite_applied,
             primary_commit_applied: false,
-            owner_change_after_pending: AtomicBool::new(false),
+            participant_tablets: Arc::default(),
             read_floor: Timestamp(0),
         }
     }
@@ -121,21 +121,10 @@ impl GatewayTransactionDispatcher {
             })?;
         if !route_matches_participant(&route, plan.route) {
             if self.primary_prewrite_applied
-                && (route.tablet_id != plan.route.tablet_id
-                    || route.raft_group_id != plan.route.raft_group_id)
+                && plan.command_id.phase() == ParticipantCommandPhase::Prewrite
+                && route.tablet_id != plan.route.tablet_id
             {
-                self.owner_change_after_pending
-                    .store(true, Ordering::Release);
-                return Err(ParticipantDispatchError::Unavailable {
-                    reason: format!(
-                        "transaction {} participant ownership moved from tablet {} group {} to tablet {} group {} after Pending was durable; participant migration is required before continuing",
-                        plan.command_id.txn_id().0,
-                        plan.route.tablet_id.0,
-                        plan.route.raft_group_id.0,
-                        route.tablet_id.0,
-                        route.raft_group_id.0,
-                    ),
-                });
+                return Err(moved_after_pending(plan.command_id.txn_id()));
             }
             return Err(ParticipantDispatchError::RouteRefreshRequired {
                 reason: format!(
@@ -170,9 +159,18 @@ impl GatewayTransactionDispatcher {
         command: TabletCommand,
     ) -> std::result::Result<TabletCommandApplyOutcome, ParticipantDispatchError> {
         let logical_command_id = batch_command_id(participants)?;
-        let mut route = None;
+        let mut route: Option<TabletRoute> = None;
         for participant in participants {
-            route = Some(self.tablet_route_for_plan(participant)?);
+            let next = self.tablet_route_for_plan(participant)?;
+            if route
+                .as_ref()
+                .is_some_and(|route| route.tablet_id != next.tablet_id)
+            {
+                return Err(ParticipantDispatchError::RouteRefreshRequired {
+                    reason: "participant batch spans several tablets".to_string(),
+                });
+            }
+            route = Some(next);
         }
         let route = route.expect("batch_command_id rejects empty batches");
         let request_id = request_id_for_logical_command(logical_command_id, route.raft_group_id)
@@ -298,6 +296,19 @@ fn dispatch_prewrite_batch(
         .iter()
         .zip(&plan.participant_plans)
         .collect::<Vec<_>>();
+    if dispatcher.primary_prewrite_applied {
+        let moved =
+            plan.participant_plans.iter().any(|participant| {
+                !dispatcher
+                    .participant_tablets
+                    .contains(&participant.route.tablet_id.0)
+            }) || plan.command.pending_status.as_ref().is_some_and(|status| {
+                status.participant_tablet_ids != *dispatcher.participant_tablets
+            });
+        if moved {
+            return Err(moved_after_pending(plan.command.txn_id));
+        }
+    }
     writes.sort_by_key(|(write, _)| write.key.as_slice() != plan.command.primary_key.as_slice());
 
     let mut outcomes = Vec::new();
@@ -319,8 +330,10 @@ fn dispatch_prewrite_batch(
             },
         });
         let outcome = dispatcher.dispatch_participants(&participants, command)?;
-        dispatcher.primary_prewrite_applied |=
-            includes_primary && plan.command.pending_status.is_some();
+        if includes_primary && let Some(status) = &plan.command.pending_status {
+            dispatcher.primary_prewrite_applied = true;
+            dispatcher.participant_tablets = Arc::new(status.participant_tablet_ids.clone());
+        }
         dispatcher.read_floor = dispatcher.read_floor.max(outcome.read_floor);
         outcomes.push(outcome);
     }
@@ -409,8 +422,9 @@ impl GatewayTransactionDispatcher {
         for chunk in plans.chunks(MAX_PARALLEL_PARTICIPANTS) {
             let mut workers = chunk
                 .iter()
-                .map(|_| {
-                    Self::new(
+                .map(|_| Self {
+                    participant_tablets: Arc::clone(&self.participant_tablets),
+                    ..Self::new(
                         Arc::clone(&self.gateway),
                         &self.request_context,
                         self.primary_prewrite_applied,
@@ -436,10 +450,6 @@ impl GatewayTransactionDispatcher {
             });
             for worker in workers {
                 self.read_floor = self.read_floor.max(worker.read_floor);
-                self.owner_change_after_pending.fetch_or(
-                    worker.owner_change_after_pending.into_inner(),
-                    Ordering::AcqRel,
-                );
             }
         }
         results
@@ -553,23 +563,6 @@ impl RollbackPhaseDispatcher for GatewayTransactionDispatcher {
             .lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)
             .map_err(dispatch_error)?;
         if !route_matches_participant(&route, plan.status_route) {
-            if self.primary_prewrite_applied
-                && (route.tablet_id != plan.status_route.tablet_id
-                    || route.raft_group_id != plan.status_route.raft_group_id)
-            {
-                self.owner_change_after_pending
-                    .store(true, Ordering::Release);
-                return Err(ParticipantDispatchError::Unavailable {
-                    reason: format!(
-                        "transaction {} status authority moved from tablet {} group {} to tablet {} group {} after Pending was durable",
-                        plan.status_record.txn_id.0,
-                        plan.status_route.tablet_id.0,
-                        plan.status_route.raft_group_id.0,
-                        route.tablet_id.0,
-                        route.raft_group_id.0,
-                    ),
-                });
-            }
             return Err(ParticipantDispatchError::RouteRefreshRequired {
                 reason: "transaction status route changed before abort publication".to_string(),
             });
@@ -600,6 +593,15 @@ impl RollbackPhaseDispatcher for GatewayTransactionDispatcher {
                 status_record: plan.status_record.clone(),
             }),
         )
+    }
+}
+
+fn moved_after_pending(txn_id: TxnId) -> ParticipantDispatchError {
+    ParticipantDispatchError::WriteConflict {
+        reason: format!(
+            "a tablet written by transaction {} was split; retry the transaction",
+            txn_id.0
+        ),
     }
 }
 
@@ -790,23 +792,29 @@ pub(super) fn resolve_foreground_intent(
             lock.txn_id.0
         ))
     })?;
-    let status_route = gateway.lookup_tablet_route(
-        status_primary_key.table_id,
-        &status_primary_key.primary_key_bytes,
-    )?;
-    status_route
-        .validate()
-        .map_err(|error| Error::CorruptData(error.to_string()))?;
     let give_up = Instant::now() + PENDING_INTENT_WAIT;
     let mut pause = Duration::from_millis(1);
     let plan = loop {
+        let status_route = gateway.lookup_tablet_route(
+            status_primary_key.table_id,
+            &status_primary_key.primary_key_bytes,
+        )?;
+        status_route
+            .validate()
+            .map_err(|error| Error::CorruptData(error.to_string()))?;
         let status_request_id = request_context.next_read_request_id(status_route.raft_group_id)?;
-        let status = gateway.transaction_status(
+        let status = match gateway.transaction_status(
             &status_route,
             status_request_id,
             lock.txn_id,
             request_context.remaining_timeout()?,
-        )?;
+        ) {
+            Err(Error::StaleTabletEpoch { .. }) => {
+                std::thread::sleep(UNCHANGED_ROUTE_RETRY);
+                continue;
+            }
+            status => status?,
+        };
         request_context.check_active()?;
         let status = status.ok_or_else(|| Error::TabletUnavailable {
             reason: format!(
@@ -814,18 +822,6 @@ pub(super) fn resolve_foreground_intent(
                 lock.txn_id.0
             ),
         })?;
-        if status.primary_tablet_id().map_err(|reason| {
-            Error::CorruptData(format!(
-                "transaction status has invalid authority: {reason}"
-            ))
-        })? != status_route.tablet_id
-        {
-            return Err(Error::CorruptData(format!(
-                "transaction status authority route for transaction {} does not match its participant list",
-                lock.txn_id.0
-            )));
-        }
-
         match ragnordb_txn::plan_intent_resolution(encoded_key, lock, &status)? {
             IntentResolutionDecision::Resolve(plan) => break plan,
             IntentResolutionDecision::Pending { .. } if Instant::now() < give_up => {

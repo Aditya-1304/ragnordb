@@ -7,6 +7,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use raft::types::LogIndex;
@@ -19,8 +20,9 @@ use ragnordb_common::{
 };
 use ragnordb_storage::lsm::MemoryReservation;
 use ragnordb_storage::mvcc::{InMemoryMvcc, MvccStorage};
-use ragnordb_tablet::command::{
-    TabletCommandApplyError, TabletCommandApplyOutcome, TabletStateMachine,
+use ragnordb_tablet::{
+    command::{TabletCommandApplyError, TabletCommandApplyOutcome, TabletStateMachine},
+    snapshot::{AppliedTabletFrontier, FileTabletSnapshotStore, publish_split_seed},
 };
 
 use crate::{
@@ -129,6 +131,8 @@ pub struct TabletCommandApplier<S = InMemoryMvcc> {
     state_machine: TabletStateMachine<S>,
     pending_memtable_reservations: Arc<Mutex<HashMap<(u64, u64), MemoryReservation>>>,
     read_fence: Mutex<ReadFence>,
+    split_seeds: Option<(Arc<FileTabletSnapshotStore>, String)>,
+    draining_until: Mutex<Option<Instant>>,
 }
 
 impl<S: MvccStorage> TabletCommandApplier<S> {
@@ -138,7 +142,64 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
             state_machine,
             pending_memtable_reservations: Arc::new(Mutex::new(HashMap::new())),
             read_fence: Mutex::default(),
+            split_seeds: None,
+            draining_until: Mutex::default(),
         }
+    }
+
+    pub fn drain_transactions(&self, until: Instant) {
+        *self
+            .draining_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(until);
+    }
+
+    pub fn draining(&self) -> bool {
+        self.draining_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn with_split_seeds(
+        mut self,
+        store: Arc<FileTabletSnapshotStore>,
+        cluster_id: String,
+    ) -> Self {
+        self.split_seeds = Some((store, cluster_id));
+        self
+    }
+
+    fn seed_split(
+        &mut self,
+        position: ProposalPosition,
+        envelope: &TabletCommandEnvelope,
+    ) -> Result<(), TabletApplyError> {
+        let TabletCommand::Split(split) = &envelope.command else {
+            return Ok(());
+        };
+        if !self
+            .state_machine
+            .split_would_apply(envelope)
+            .map_err(TabletApplyError::FatalApply)?
+        {
+            return Ok(());
+        }
+        let failed = |reason: String| {
+            TabletApplyError::FatalApply(TabletCommandApplyError::StorageFailure { reason })
+        };
+        let (store, cluster_id) = self
+            .split_seeds
+            .as_ref()
+            .ok_or_else(|| failed("this replica cannot store a split child".to_string()))?;
+        publish_split_seed(
+            store,
+            &mut self.state_machine,
+            cluster_id,
+            split,
+            AppliedTabletFrontier::new(position.index, position.term),
+        )
+        .map_err(|error| failed(error.to_string()))
     }
 
     fn read_fence(&self) -> std::sync::MutexGuard<'_, ReadFence> {
@@ -215,6 +276,7 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
     /// snapshot installation so accepted proposals keep their capacity claim.
     pub fn inherit_memtable_admissions(&mut self, previous: &Self) {
         self.pending_memtable_reservations = Arc::clone(&previous.pending_memtable_reservations);
+        self.split_seeds.clone_from(&previous.split_seeds);
     }
 
     /// borrow the underlying tablet state machine for diagnostics and reads
@@ -373,6 +435,8 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
         self.state_machine
             .command_delta_upper_bound(&envelope)
             .map_err(TabletApplyError::FatalApply)?;
+        self.seed_split(position, &envelope)?;
+        let is_split = matches!(envelope.command, TabletCommand::Split(_));
         let prewrite_keys = match &envelope.command {
             TabletCommand::Prewrite(command) => command
                 .writes
@@ -388,6 +452,9 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
             reservation,
         ) {
             Ok(mut outcome) => {
+                if is_split && let Err(error) = self.state_machine.flush_tables() {
+                    tracing::warn!(%error, "a split tablet will flush its new epoch later");
+                }
                 if !prewrite_keys.is_empty() {
                     outcome.read_floor = self.commit_floor(prewrite_keys.iter().map(Vec::as_slice));
                 }

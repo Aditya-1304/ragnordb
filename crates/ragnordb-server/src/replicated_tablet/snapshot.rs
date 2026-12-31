@@ -375,7 +375,9 @@ where
         classified_messages.persistence_safe,
     );
 
-    *tablet = TabletCommandApplier::new(durable.installed.state_machine);
+    let mut replacement = TabletCommandApplier::new(durable.installed.state_machine);
+    replacement.inherit_memtable_admissions(tablet);
+    *tablet = replacement;
     if identity.sql_mirror_enabled {
         database
             .blocking_lock()

@@ -26,7 +26,7 @@ impl DatabaseServices {
         );
     }
 
-    fn refresh_schema(&self) -> Result<()> {
+    pub(super) fn refresh_schema(&self) -> Result<()> {
         let mut executor = self.write_executor()?;
         executor.refresh_metadata_catalog_changed()?;
         self.publish(&executor);

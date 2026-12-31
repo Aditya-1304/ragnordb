@@ -8,6 +8,8 @@ pub struct TableStore {
     pub(super) disk: Arc<NodeDisk>,
     pub(super) flushes: mpsc::Sender<FlushTask>,
     pub(super) compactions: mpsc::Sender<Arc<TabletFiles>>,
+    pub(super) tablets: Mutex<HashMap<(RaftGroupId, ReplicaId), Weak<TabletFiles>>>,
+    pub(super) ranges: Mutex<HashMap<(RaftGroupId, ReplicaId), TabletRange>>,
 }
 
 impl fmt::Debug for TableStore {
@@ -73,6 +75,8 @@ impl TableStore {
             disk,
             flushes,
             compactions,
+            tablets: Mutex::default(),
+            ranges: Mutex::default(),
         }))
     }
 
@@ -101,7 +105,7 @@ impl TableStore {
         identity: TabletStorageIdentity,
         state: FilesState,
     ) -> TabletFilesOwner {
-        TabletFilesOwner(Arc::new(TabletFiles {
+        let files = Arc::new(TabletFiles {
             directory: self.directory(identity.raft_group_id, identity.replica_id),
             store: self.clone(),
             identity,
@@ -110,7 +114,12 @@ impl TableStore {
             publication: Mutex::new(()),
             compaction: Mutex::new(()),
             pending: Mutex::default(),
-        }))
+        });
+        lock(&self.tablets).insert(
+            (identity.raft_group_id, identity.replica_id),
+            Arc::downgrade(&files),
+        );
+        TabletFilesOwner(files)
     }
 
     pub(crate) fn recover(

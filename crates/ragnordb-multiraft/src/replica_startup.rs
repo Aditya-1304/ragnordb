@@ -5,12 +5,12 @@
 //! shared-WAL recovery result, restore any referenced tablet snapshot, and
 //! replay only the committed suffix not represented by the snapshot
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use raft::{
     core::{node::RaftNode, ready::Ready},
     storage::mem::MemStorage,
-    types::Snapshot,
+    types::{HardState, Snapshot},
 };
 use ragnordb_common::{
     ids::ReplicaId,
@@ -40,7 +40,7 @@ use crate::{
     storage::{
         adapter::{RaftLogStoreAdapter, RaftStableStoreAdapter, RaftStorageAdapters},
         codec::{DurableRaftEntryPayload, RaftReplicaIdentity, RaftSnapshotPointerRecord},
-        persistence::{RaftPersistenceError, RaftWal, RaftWalStorage},
+        persistence::{RaftPersistenceBatch, RaftPersistenceError, RaftWal, RaftWalStorage},
         recovery::RecoveredRaftReplica,
     },
     tablet_apply::{TabletApplyError, TabletCommandApplier},
@@ -228,6 +228,29 @@ where
     })
 }
 
+pub fn persist_split_seed<W: RaftWal>(
+    wal: W,
+    local_replica_id: ReplicaId,
+    pointer: &TabletSnapshotPointer,
+) -> Result<(RecoveredRaftReplica, Lsn), TabletReplicaStartupError> {
+    let identity = RaftReplicaIdentity::new(pointer.metadata.raft_group_id, local_replica_id)
+        .map_err(|error| TabletReplicaStartupError::Identity(error.to_string()))?;
+    let mut storage = RaftWalStorage::new(wal, identity);
+    storage.persist(RaftPersistenceBatch {
+        snapshot: Some(raft_pointer_for_tablet(identity, pointer)?),
+        entries: Vec::new(),
+        hard_state: Some(HardState {
+            current_term: pointer.metadata.last_included_term,
+            voted_for: None,
+            commit: pointer.metadata.last_included_index,
+        }),
+    })?;
+    Ok((
+        RecoveredRaftReplica::from_storage(&storage),
+        storage.durable_end_lsn().unwrap_or(Lsn::ZERO),
+    ))
+}
+
 type RestoredLocalState<'a> = (
     TabletCommandApplier<MemtableMvcc>,
     Option<AppliedRaftFrontier>,
@@ -237,7 +260,7 @@ type RestoredLocalState<'a> = (
 fn restore_local_state<'a>(
     identity: RaftReplicaIdentity,
     recovered: &'a RecoveredRaftReplica,
-    snapshot_store: &FileTabletSnapshotStore,
+    snapshot_store: &Arc<FileTabletSnapshotStore>,
     target: &TabletSnapshotInstallTarget,
     local_replica_id: ReplicaId,
     memtable_budget: &NodeMemtableBudget,
@@ -355,7 +378,7 @@ pub fn recover_tablet_replica<W: RaftWal>(
     wal: W,
     durable_end_lsn: Lsn,
     recovered: &RecoveredRaftReplica,
-    snapshot_store: &FileTabletSnapshotStore,
+    snapshot_store: &Arc<FileTabletSnapshotStore>,
     target: &TabletSnapshotInstallTarget,
     election_timeout: u64,
     heartbeat_interval: u64,
@@ -375,6 +398,7 @@ pub fn recover_tablet_replica<W: RaftWal>(
         local_replica_id,
         &memtable_budget,
     )?;
+    tablet = tablet.with_split_seeds(Arc::clone(snapshot_store), target.cluster_id.clone());
     let recovered = committed_through_tables(recovered, applied_frontier)?;
     let recovered = recovered.as_ref();
 
@@ -475,7 +499,7 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
     wal: W,
     durable_end_lsn: Lsn,
     recovered: &RecoveredRaftReplica,
-    snapshot_store: &FileTabletSnapshotStore,
+    snapshot_store: &Arc<FileTabletSnapshotStore>,
     target: &TabletSnapshotInstallTarget,
     election_timeout: u64,
     heartbeat_interval: u64,
@@ -506,6 +530,7 @@ pub fn recover_joining_tablet_replica<W: RaftWal>(
         local_replica_id,
         &memtable_budget,
     )?;
+    tablet = tablet.with_split_seeds(Arc::clone(snapshot_store), target.cluster_id.clone());
     let recovered = committed_through_tables(recovered, applied_frontier)?;
     let recovered = recovered.as_ref();
 

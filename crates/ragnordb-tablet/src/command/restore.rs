@@ -82,6 +82,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             .checkpoint_tables(target, minimum_index)
     }
 
+    pub fn flush_tables(&mut self) -> ragnordb_common::Result<()> {
+        self.backend.tablet.storage.flush_tables()
+    }
+
     pub fn poll_flushed(&mut self) -> ragnordb_common::Result<()> {
         self.backend.tablet.storage.poll_flushed()
     }

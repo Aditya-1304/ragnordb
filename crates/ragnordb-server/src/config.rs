@@ -19,6 +19,7 @@ const DEFAULT_MAX_CONNECTIONS: u32 = 100;
 const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SHUTDOWN_GRACE_PERIOD_MS: u64 = 5_000;
 const DEFAULT_SNAPSHOT_INTERVAL_ENTRIES: u64 = 100_000;
+pub const DEFAULT_TABLET_SPLIT_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_SNAPSHOT_INTERVAL_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_SNAPSHOT_MIN_ELAPSED_MS: u64 = 300_000;
 const DEFAULT_MAX_SNAPSHOT_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -58,6 +59,9 @@ const fn default_snapshot_interval_entries() -> u64 {
 }
 const fn default_snapshot_interval_bytes() -> u64 {
     DEFAULT_SNAPSHOT_INTERVAL_BYTES
+}
+const fn default_tablet_split_bytes() -> u64 {
+    DEFAULT_TABLET_SPLIT_BYTES
 }
 const fn default_snapshot_min_elapsed_ms() -> u64 {
     DEFAULT_SNAPSHOT_MIN_ELAPSED_MS
@@ -153,6 +157,8 @@ pub struct NodeConfig {
     /// Approximate applied command bytes that make snapshot generation due.
     pub snapshot_interval_bytes: u64,
 
+    pub tablet_split_bytes: u64,
+
     /// Minimum wall-clock delay between two locally generated snapshots.
     pub snapshot_min_elapsed_ms: u64,
 
@@ -207,6 +213,8 @@ struct NodeConfigFile {
     snapshot_interval_entries: u64,
     #[serde(default = "default_snapshot_interval_bytes")]
     snapshot_interval_bytes: u64,
+    #[serde(default = "default_tablet_split_bytes")]
+    tablet_split_bytes: u64,
     #[serde(default = "default_snapshot_min_elapsed_ms")]
     snapshot_min_elapsed_ms: u64,
     #[serde(default = "default_max_snapshot_file_bytes")]
@@ -250,6 +258,7 @@ impl NodeConfig {
             seed_nodes: Vec::new(),
             snapshot_interval_entries: DEFAULT_SNAPSHOT_INTERVAL_ENTRIES,
             snapshot_interval_bytes: DEFAULT_SNAPSHOT_INTERVAL_BYTES,
+            tablet_split_bytes: DEFAULT_TABLET_SPLIT_BYTES,
             snapshot_min_elapsed_ms: DEFAULT_SNAPSHOT_MIN_ELAPSED_MS,
             max_snapshot_file_bytes: DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
@@ -301,6 +310,7 @@ impl NodeConfig {
             seed_nodes: file.seed_nodes,
             snapshot_interval_entries: file.snapshot_interval_entries,
             snapshot_interval_bytes: file.snapshot_interval_bytes,
+            tablet_split_bytes: file.tablet_split_bytes,
             snapshot_min_elapsed_ms: file.snapshot_min_elapsed_ms,
             max_snapshot_file_bytes: file.max_snapshot_file_bytes,
             snapshot_chunk_bytes: file.snapshot_chunk_bytes,

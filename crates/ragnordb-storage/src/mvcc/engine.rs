@@ -1052,6 +1052,10 @@ impl<B: MvccBackend> MvccStorage for MvccEngine<B> {
         self.backend.poll_flushed()
     }
 
+    fn flush_tables(&mut self) -> Result<()> {
+        self.backend.flush_tables()
+    }
+
     fn table_bytes(&self) -> u64 {
         self.backend.table_bytes()
     }

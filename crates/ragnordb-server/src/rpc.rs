@@ -169,6 +169,7 @@ impl TabletRpcClient {
             .ok_or_else(|| Error::InvalidArgument("tablet retry deadline overflowed".into()))?;
         let mut current_route = route.clone();
         let mut last_error = None;
+        let mut maybe_applied = false;
         let mut attempted_replicas = BTreeSet::new();
 
         let mut attempt = 0_u32;
@@ -219,14 +220,24 @@ impl TabletRpcClient {
                 }
                 Err(error) if is_retryable_tablet_error(&error) => {
                     attempt = attempt.saturating_add(1);
-                    let route_refreshed = self.adjust_route_after_error(
-                        &mut current_route,
-                        target_replica,
-                        &command,
-                        logical_command_id.is_some(),
-                        &error,
-                    );
-                    if route_refreshed {
+                    self.update_route_after_error(&mut current_route, target_replica, &error);
+                    if matches!(error, Error::StaleTabletEpoch { .. }) {
+                        let Some(refreshed) = self.route_for_command(
+                            &current_route,
+                            &command,
+                            logical_command_id.is_some(),
+                        ) else {
+                            return Err(
+                                if maybe_applied && !matches!(command, TabletCommand::Prewrite(_)) {
+                                    Error::RequestOutcomeUnknown {
+                                        identity: format!("{:?}: {error}", request.request_id),
+                                    }
+                                } else {
+                                    error
+                                },
+                            );
+                        };
+                        current_route = refreshed;
                         // The rejecting leader may still be the correct leader
                         // after metadata returns the current epoch. Clear only
                         // attempts for the refreshed group so that leader can
@@ -235,6 +246,10 @@ impl TabletRpcClient {
                         attempted_replicas
                             .retain(|(group_id, _)| *group_id != current_route.raft_group_id);
                     }
+                    maybe_applied |= matches!(
+                        error,
+                        Error::ProposalUnavailable { .. } | Error::TabletUnavailable { .. }
+                    );
                     last_error = Some(error);
                     let backoff = retry_backoff(
                         attempt,
@@ -479,7 +494,6 @@ impl TabletRpcClient {
                                 current_route = refreshed;
                                 true
                             } else {
-                                current_route.tablet_epoch = *current_epoch;
                                 false
                             }
                         } else {
@@ -704,7 +718,6 @@ impl TabletRpcClient {
                                 current_route = refreshed;
                                 true
                             } else {
-                                current_route.tablet_epoch = *current_epoch;
                                 false
                             }
                         } else {

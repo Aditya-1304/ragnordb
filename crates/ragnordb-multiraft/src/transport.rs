@@ -2293,20 +2293,24 @@ async fn handle_connection(
                     // them. A malformed later item must not leave an earlier
                     // group partially interpreted as belonging to another route.
                     let messages = decode_heartbeat_batch(&codec, &payload, max_frame_bytes)?;
-                    for item in &messages {
-                        validate_authenticated_raft_message(
+                    let mut known = Vec::with_capacity(messages.len());
+                    for item in messages {
+                        match validate_authenticated_raft_message(
                             &routes,
                             remote_node_id,
                             &item.message,
-                        )?;
+                        ) {
+                            Ok(()) => known.push(item),
+                            Err(error) => drop_undeliverable(Err(error))?,
+                        }
                     }
-                    for item in messages {
+                    for item in known {
                         let mut message = item.message;
                         if crate::diagnostics::enabled() {
                             message.diagnostics.transport_received_at = Some(Instant::now());
                             record_cross_node_receive(&message);
                         }
-                        drop_when_full(queue_raft_message(&inbound, message, item.wire_bytes))?;
+                        drop_undeliverable(queue_raft_message(&inbound, message, item.wire_bytes))?;
                     }
                     Ok(())
                 }
@@ -2327,7 +2331,7 @@ async fn handle_connection(
             }
         })();
 
-        if let Err(error) = drop_when_full(result) {
+        if let Err(error) = drop_undeliverable(result) {
             tracing::debug!(error = %error, "MultiRaft evented connection rejected a frame");
             return;
         }
@@ -2340,9 +2344,14 @@ async fn handle_connection(
     }
 }
 
-fn drop_when_full(result: io::Result<()>) -> io::Result<()> {
+fn drop_undeliverable(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+            ) =>
+        {
             metrics::counter!("ragnordb_multiraft_inbound_dropped_total").increment(1);
             Ok(())
         }
@@ -2363,7 +2372,7 @@ fn validate_authenticated_raft_message(
         .copied()
         .ok_or_else(|| {
             io::Error::new(
-                io::ErrorKind::PermissionDenied,
+                io::ErrorKind::NotFound,
                 format!(
                     "unknown source replica {} for Raft group {}",
                     source_replica_id.0, message.raft_group_id.0

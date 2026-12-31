@@ -38,7 +38,7 @@ pub struct TabletCommandBatchEnvelope {
 pub struct TabletCommand {
     #[prost(
         oneof = "tablet_command::Command",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
     )]
     pub command: ::core::option::Option<tablet_command::Command>,
 }
@@ -68,6 +68,8 @@ pub mod tablet_command {
         ExpirePendingTransactionStatus(super::ExpirePendingTransactionStatus),
         #[prost(message, tag = "11")]
         PruneTransactionStatuses(super::PruneTransactionStatuses),
+        #[prost(message, tag = "12")]
+        SplitTablet(super::SplitTablet),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -128,6 +130,15 @@ pub struct ExpirePendingTransactionStatus {
     pub expected_status: ::core::option::Option<super::mvcc::TxnStatusRecord>,
     #[prost(uint64, tag = "2")]
     pub now_ms: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SplitTablet {
+    #[prost(uint64, tag = "1")]
+    pub child_tablet_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub child_raft_group_id: u64,
+    #[prost(uint64, repeated, tag = "3")]
+    pub voters: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PruneTransactionStatuses {

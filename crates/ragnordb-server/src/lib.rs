@@ -296,6 +296,12 @@ impl Server {
                 }
             });
 
+            background_tasks.spawn(
+                replicated_runtime
+                    .tablet_splitter()
+                    .run(background_shutdown.clone()),
+            );
+
             background_tasks.spawn(run_status_pruner_loop(
                 transaction_runtime.clone(),
                 replicated_runtime.tablet_rpc_client(),

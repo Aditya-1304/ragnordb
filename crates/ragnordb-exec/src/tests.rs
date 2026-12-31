@@ -520,13 +520,8 @@ fn participant_owner_move_after_pending_fails_closed_before_dispatch() {
 
     assert!(matches!(
         error,
-        ParticipantDispatchError::Unavailable { .. }
+        ParticipantDispatchError::WriteConflict { .. }
     ));
-    assert!(
-        dispatcher
-            .owner_change_after_pending
-            .load(Ordering::Acquire)
-    );
 }
 
 fn remote_executor() -> (LocalExecutor, Arc<RecordingGateway>, RowKey) {

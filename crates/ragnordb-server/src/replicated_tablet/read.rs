@@ -637,9 +637,9 @@ pub(super) fn evaluate_point_read(
             "tablet read request targets a different tablet".to_string(),
         ));
     }
-    if request.tablet_epoch != identity.target.tablet_epoch {
+    if request.tablet_epoch != tablet.state_machine().epoch() {
         return Err(Error::StaleTabletEpoch {
-            current_epoch: identity.target.tablet_epoch,
+            current_epoch: tablet.state_machine().epoch(),
             expected_epoch: request.tablet_epoch,
         });
     }
@@ -696,9 +696,9 @@ pub(super) fn evaluate_transaction_status_request<S: MvccStorage>(
             "transaction status request targets a different tablet".to_string(),
         ));
     }
-    if request.tablet_epoch != identity.target.tablet_epoch {
+    if request.tablet_epoch != tablet.state_machine().epoch() {
         return Err(Error::StaleTabletEpoch {
-            current_epoch: identity.target.tablet_epoch,
+            current_epoch: tablet.state_machine().epoch(),
             expected_epoch: request.tablet_epoch,
         });
     }
@@ -746,9 +746,9 @@ pub(super) fn evaluate_point_inspection_request<S: MvccStorage>(
             "point inspection request targets a different tablet".to_string(),
         ));
     }
-    if request.tablet_epoch != identity.target.tablet_epoch {
+    if request.tablet_epoch != tablet.state_machine().epoch() {
         return Err(Error::StaleTabletEpoch {
-            current_epoch: identity.target.tablet_epoch,
+            current_epoch: tablet.state_machine().epoch(),
             expected_epoch: request.tablet_epoch,
         });
     }
@@ -961,9 +961,9 @@ pub(super) fn evaluate_scan_request(
             "tablet scan request targets a different tablet".to_string(),
         ));
     }
-    if request.tablet_epoch != identity.target.tablet_epoch {
+    if request.tablet_epoch != tablet.state_machine().epoch() {
         return Err(Error::StaleTabletEpoch {
-            current_epoch: identity.target.tablet_epoch,
+            current_epoch: tablet.state_machine().epoch(),
             expected_epoch: request.tablet_epoch,
         });
     }
@@ -1094,9 +1094,9 @@ pub(super) fn admit_read_request(
         )));
         return;
     }
-    if request.tablet_epoch != identity.target.tablet_epoch {
+    if request.tablet_epoch != tablet.state_machine().epoch() {
         let _ = reply.send(Err(Error::StaleTabletEpoch {
-            current_epoch: identity.target.tablet_epoch,
+            current_epoch: tablet.state_machine().epoch(),
             expected_epoch: request.tablet_epoch,
         }));
         return;

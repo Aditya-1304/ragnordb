@@ -359,12 +359,6 @@ impl CommandDelta {
                     status.validate().map_err(|reason| {
                         invalid(format!("invalid transaction status: {reason}"))
                     })?;
-                    let primary_tablet = status.primary_tablet_id().map_err(|reason| {
-                        invalid(format!("invalid primary authority: {reason}"))
-                    })?;
-                    if primary_tablet != identity.tablet_id {
-                        return Err(invalid("transaction status belongs to another tablet"));
-                    }
                     validate_owned_row_key(&status.primary_key, identity.table_id)?;
                 }
             }

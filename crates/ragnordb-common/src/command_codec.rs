@@ -804,16 +804,6 @@ impl TabletStateMachineSnapshot {
                     status: status.txn_id,
                 });
             }
-            let primary_tablet_id = status
-                .primary_tablet_id()
-                .map_err(TabletStateMachineSnapshotError::InvalidTxnStatus)?;
-            if primary_tablet_id != self.tablet_id {
-                return Err(TabletStateMachineSnapshotError::TxnStatusTabletMismatch {
-                    txn_id: *txn_id,
-                    snapshot_tablet_id: self.tablet_id,
-                    status_tablet_id: primary_tablet_id,
-                });
-            }
         }
 
         Ok(())
@@ -1600,6 +1590,25 @@ impl PruneTransactionStatuses {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitTablet {
+    pub child_tablet_id: TabletId,
+    pub child_raft_group_id: RaftGroupId,
+    pub voters: Vec<u64>,
+}
+
+impl SplitTablet {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.child_tablet_id.0 == 0 || self.child_raft_group_id.0 == 0 {
+            return Err("split child identity must be non-zero");
+        }
+        if self.voters.is_empty() {
+            return Err("split child has no voters");
+        }
+        Ok(())
+    }
+}
+
 fn same_transaction_status_identity(left: &TxnStatusRecord, right: &TxnStatusRecord) -> bool {
     left.txn_id == right.txn_id
         && left.start_timestamp == right.start_timestamp
@@ -1971,6 +1980,7 @@ pub enum TabletCommand {
     HeartbeatTransactionStatus(HeartbeatTransactionStatus),
     ExpirePendingTransactionStatus(ExpirePendingTransactionStatus),
     PruneTransactionStatuses(PruneTransactionStatuses),
+    Split(SplitTablet),
 }
 
 impl TabletCommand {
@@ -2003,6 +2013,7 @@ impl TabletCommand {
             TabletCommand::HeartbeatTransactionStatus(_) => "heartbeat-transaction-status",
             TabletCommand::ExpirePendingTransactionStatus(_) => "expire-pending-transaction-status",
             TabletCommand::PruneTransactionStatuses(_) => "prune-transaction-statuses",
+            TabletCommand::Split(_) => "split",
         }
     }
 
@@ -2046,6 +2057,16 @@ impl TabletCommand {
             TabletCommand::PruneTransactionStatuses(command) => Some(
                 command::tablet_command::Command::PruneTransactionStatuses(command.to_proto()?),
             ),
+            TabletCommand::Split(command) => {
+                command.validate()?;
+                Some(command::tablet_command::Command::SplitTablet(
+                    command::SplitTablet {
+                        child_tablet_id: command.child_tablet_id.0,
+                        child_raft_group_id: command.child_raft_group_id.0,
+                        voters: command.voters.clone(),
+                    },
+                ))
+            }
         };
 
         Ok(command::TabletCommand { command })
@@ -2092,6 +2113,15 @@ impl TabletCommand {
             Some(command::tablet_command::Command::PruneTransactionStatuses(c)) => Ok(
                 TabletCommand::PruneTransactionStatuses(PruneTransactionStatuses::from_proto(c)?),
             ),
+            Some(command::tablet_command::Command::SplitTablet(c)) => {
+                let split = SplitTablet {
+                    child_tablet_id: TabletId(c.child_tablet_id),
+                    child_raft_group_id: RaftGroupId(c.child_raft_group_id),
+                    voters: c.voters,
+                };
+                split.validate()?;
+                Ok(TabletCommand::Split(split))
+            }
             None => Err("missing tablet command"),
         }
     }

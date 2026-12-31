@@ -133,7 +133,7 @@ impl ReactorGroup for MemtablePressureReactorProbe {
                     raft_group_id: TABLET_RAFT_GROUP_ID,
                 },
                 TABLET_ID,
-                TABLET_EPOCH,
+                INITIAL_TABLET_EPOCH,
                 TabletCommand::Noop(NoopCommand),
             )
             .map_err(|error| error.to_string())?;
@@ -323,7 +323,7 @@ fn reactor_turn_services_control_and_committed_progress_with_full_flush_queue() 
     let tablet = ragnordb_tablet::Tablet::with_storage(TABLET_ID, TABLE_ID, storage).unwrap();
     let state_machine = ragnordb_tablet::command::TabletStateMachine::new_local_reference(
         tablet,
-        TABLET_EPOCH,
+        INITIAL_TABLET_EPOCH,
         TABLET_RAFT_GROUP_ID,
     )
     .unwrap();
@@ -1272,7 +1272,7 @@ fn catalog_cache_failure_keeps_the_client_proposal_unresolved() {
             replica_id: ReplicaId(1),
             tablet_id: TABLET_ID,
             table_id: TABLE_ID,
-            tablet_epoch: TABLET_EPOCH,
+            tablet_epoch: INITIAL_TABLET_EPOCH,
         }),
     )
     .expect_err("uncertain catalog persistence must stop Ready publication");
@@ -1294,7 +1294,7 @@ fn command_result_waiter_resolves_only_after_frontier_gate() {
             raft_group_id: TABLET_RAFT_GROUP_ID,
         },
         TABLET_ID,
-        TABLET_EPOCH,
+        INITIAL_TABLET_EPOCH,
         TabletCommand::Noop(NoopCommand),
     )
     .unwrap();
@@ -1324,7 +1324,7 @@ fn command_result_waiter_resolves_only_after_frontier_gate() {
         replica_id: ReplicaId(1),
         tablet_id: TABLET_ID,
         table_id: TABLE_ID,
-        tablet_epoch: TABLET_EPOCH,
+        tablet_epoch: INITIAL_TABLET_EPOCH,
     });
 
     publish_committed_command(
@@ -1413,7 +1413,7 @@ fn metadata_tablet_proposal_uses_its_declared_identity() {
         },
     };
 
-    let envelope = envelope_from_catalog_for_identity(1, &record, &identity)
+    let envelope = envelope_from_catalog_for_identity(1, &record, &identity, 3)
         .expect("metadata tablet catalog envelope must encode");
     assert_eq!(
         envelope.request_id.raft_group_id,

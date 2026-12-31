@@ -1,4 +1,7 @@
 use super::*;
+use ragnordb_common::metadata_codec::PartitionSpec;
+use ragnordb_storage::lsm::TabletRange;
+use ragnordb_tablet::command::TABLET_EPOCH_SESSION;
 
 /// Owns metadata-driven tablet reactor registrations for the lifetime of the node host.
 ///
@@ -302,6 +305,24 @@ impl TabletLifecycleManager {
                     }
                 }
             }
+            if let (Some(store), PartitionSpec::Range { start_key, end_key }) =
+                (self.memtable_budget.table_store(), &descriptor.partition)
+                && let Some(local) = placement
+                    .replicas
+                    .iter()
+                    .find(|replica| replica.node_id == self.config.node_id)
+            {
+                store.set_range(
+                    descriptor.raft_group_id,
+                    local.replica_id,
+                    TabletRange {
+                        start_key: start_key.clone(),
+                        end_key: end_key.clone(),
+                        epoch: descriptor.tablet_epoch,
+                        epoch_session: TABLET_EPOCH_SESSION,
+                    },
+                );
+            }
             let requested_bootstrap = metadata_tablet_bootstrap(
                 self.config.cluster_id.as_deref().unwrap_or_default(),
                 &descriptor,
@@ -343,6 +364,40 @@ impl TabletLifecycleManager {
                     .record(descriptor.raft_group_id, desired_local.replica_id)?;
                 if durable_local_replica != Some(desired_local.replica_id) {
                     if let Some(record) = dynamic_join {
+                        self.recover_replica_join(host, metadata, &record, active)?;
+                        continue;
+                    }
+                    if durable_local_replica.is_none()
+                        && placement.configuration_epoch != 1
+                        && let Some(seed) = self
+                            .snapshot_store
+                            .latest_snapshot(
+                                descriptor.raft_group_id,
+                                desired_local.replica_id,
+                                descriptor.tablet_id,
+                            )
+                            .map_err(|error| Error::RecoveryFailed {
+                                reason: error.to_string(),
+                            })?
+                    {
+                        let conf_state = seed.metadata.conf_state;
+                        let record = JoiningReplicaRecord {
+                            cluster_id: self.config.cluster_id.clone().unwrap_or_default(),
+                            raft_group_id: descriptor.raft_group_id,
+                            tablet_id: descriptor.tablet_id,
+                            tablet_epoch: INITIAL_TABLET_EPOCH,
+                            replica_id: desired_local.replica_id,
+                            physical_node_id: self.config.node_id,
+                            expected_current_conf_state_version: conf_state.configuration_version,
+                            committed_membership_witness: JoiningMembershipWitness {
+                                version: conf_state.configuration_version,
+                                voters: conf_state.voters.into_iter().collect(),
+                                learners: conf_state.learners.into_iter().collect(),
+                                outgoing_voters: conf_state.outgoing_voters.into_iter().collect(),
+                            },
+                            lifecycle: JoiningReplicaLifecycle::Creating,
+                        };
+                        self.joins.ensure(record.clone())?;
                         self.recover_replica_join(host, metadata, &record, active)?;
                         continue;
                     }
@@ -426,7 +481,7 @@ impl TabletLifecycleManager {
                 local_replica_id,
                 descriptor.tablet_id,
                 descriptor.table_id,
-                descriptor.tablet_epoch,
+                INITIAL_TABLET_EPOCH,
                 ReplicaLifecycle::Creating,
             );
             self.registry.ensure_replica(record)?;
@@ -460,7 +515,7 @@ impl TabletLifecycleManager {
                 replica_id: local_replica_id,
                 tablet_id: descriptor.tablet_id,
                 table_id: descriptor.table_id,
-                tablet_epoch: descriptor.tablet_epoch,
+                tablet_epoch: INITIAL_TABLET_EPOCH,
             };
             // Materialize the replicated tablet state machine without
             // reacquiring the SQL owner lock while CREATE TABLE completes.
@@ -845,7 +900,7 @@ fn join_request_from_status(
         cluster_id: cluster_id.to_string(),
         raft_group_id: Some(status.identity.raft_group_id.to_proto()),
         tablet_id: Some(descriptor.tablet_id.to_proto()),
-        tablet_epoch: descriptor.tablet_epoch,
+        tablet_epoch: INITIAL_TABLET_EPOCH,
         replica_id: Some(target_replica_id.to_proto()),
         physical_node_id: Some(target_node_id.to_proto()),
         expected_current_conf_state_version: status.conf_state_version.unwrap_or_default(),

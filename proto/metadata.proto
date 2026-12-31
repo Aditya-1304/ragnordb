@@ -66,7 +66,21 @@ message MetadataCommand {
         ReleaseGcProtection release_gc_protection = 19;
         AdvanceGcSafePoint advance_gc_safe_point = 20;
         UpdateGcProtection update_gc_protection = 21;
+        TabletSplit begin_tablet_split = 22;
+        FinishTabletSplit finish_tablet_split = 23;
     }
+}
+
+message TabletSplit {
+    ragnordb.ids.TabletId tablet_id = 1;
+    bytes split_key = 2;
+    ragnordb.ids.TabletId child_tablet_id = 3;
+    ragnordb.ids.RaftGroupId child_raft_group_id = 4;
+}
+
+message FinishTabletSplit {
+    ragnordb.ids.TabletId tablet_id = 1;
+    ragnordb.ids.TabletId child_tablet_id = 2;
 }
 
 message ReserveTimestamps {
@@ -336,6 +350,7 @@ message MetadataSnapshot {
     // These fields are absent in snapshots before format version 3.
     uint64 gc_safe_point = 13;
     repeated GcProtection gc_protections = 14;
+    repeated TabletSplit tablet_splits = 15;
 }
 
 message GcProtection {

@@ -162,6 +162,57 @@ pub enum MetadataCommand {
         expected_schema_version: u64,
         table: TableDefinition,
     },
+
+    BeginTabletSplit {
+        tablet_id: TabletId,
+        split_key: Vec<u8>,
+    },
+
+    FinishTabletSplit {
+        tablet_id: TabletId,
+        child_tablet_id: TabletId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabletSplit {
+    pub tablet_id: TabletId,
+    pub split_key: Vec<u8>,
+    pub child_tablet_id: TabletId,
+    pub child_raft_group_id: RaftGroupId,
+}
+
+impl TabletSplit {
+    fn validate(&self) -> Result<(), MetadataCommandCodecError> {
+        if self.tablet_id.0 == 0
+            || self.child_tablet_id.0 == 0
+            || self.child_raft_group_id.0 == 0
+            || self.split_key.is_empty()
+        {
+            return Err(MetadataCommandCodecError::MissingField("tablet_split"));
+        }
+        Ok(())
+    }
+
+    fn to_proto(&self) -> metadata::TabletSplit {
+        metadata::TabletSplit {
+            tablet_id: Some(self.tablet_id.to_proto()),
+            split_key: self.split_key.clone(),
+            child_tablet_id: Some(self.child_tablet_id.to_proto()),
+            child_raft_group_id: Some(self.child_raft_group_id.to_proto()),
+        }
+    }
+
+    fn from_proto(proto: metadata::TabletSplit) -> Self {
+        Self {
+            tablet_id: TabletId::from_proto(proto.tablet_id.unwrap_or_default()),
+            split_key: proto.split_key,
+            child_tablet_id: TabletId::from_proto(proto.child_tablet_id.unwrap_or_default()),
+            child_raft_group_id: RaftGroupId::from_proto(
+                proto.child_raft_group_id.unwrap_or_default(),
+            ),
+        }
+    }
 }
 
 /// Unallocated schema semantics submitted to the metadata state machine.
@@ -574,6 +625,8 @@ pub struct MetadataSnapshot {
     /// Durable leases which were live at the last metadata safe-point sweep.
     pub gc_protections: Vec<MetadataGcProtection>,
 
+    pub tablet_splits: Vec<TabletSplit>,
+
     pub request_deduplication: Vec<MetadataRequestDeduplication>,
     pub client_sessions: Vec<MetadataClientSession>,
 }
@@ -795,6 +848,30 @@ impl MetadataCommand {
 
                 validate_table(table)
             }
+
+            Self::BeginTabletSplit {
+                tablet_id,
+                split_key,
+            } => {
+                if tablet_id.0 == 0 || split_key.is_empty() {
+                    return Err(MetadataCommandCodecError::MissingField(
+                        "begin_tablet_split",
+                    ));
+                }
+                Ok(())
+            }
+
+            Self::FinishTabletSplit {
+                tablet_id,
+                child_tablet_id,
+            } => {
+                if tablet_id.0 == 0 || child_tablet_id.0 == 0 {
+                    return Err(MetadataCommandCodecError::MissingField(
+                        "finish_tablet_split",
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -940,6 +1017,24 @@ impl MetadataCommand {
             } => Command::UpdateTableSchema(metadata::UpdateTableSchema {
                 expected_schema_version: *expected_schema_version,
                 table: Some(table.to_proto()),
+            }),
+
+            Self::BeginTabletSplit {
+                tablet_id,
+                split_key,
+            } => Command::BeginTabletSplit(metadata::TabletSplit {
+                tablet_id: Some(tablet_id.to_proto()),
+                split_key: split_key.clone(),
+                child_tablet_id: None,
+                child_raft_group_id: None,
+            }),
+
+            Self::FinishTabletSplit {
+                tablet_id,
+                child_tablet_id,
+            } => Command::FinishTabletSplit(metadata::FinishTabletSplit {
+                tablet_id: Some(tablet_id.to_proto()),
+                child_tablet_id: Some(child_tablet_id.to_proto()),
             }),
         };
 
@@ -1091,6 +1186,16 @@ impl MetadataCommand {
                     MetadataCommandCodecError::MissingField("update_table_schema.table"),
                 )?)
                 .map_err(MetadataCommandCodecError::InvalidTable)?,
+            },
+
+            Some(Command::BeginTabletSplit(command)) => Self::BeginTabletSplit {
+                tablet_id: TabletId::from_proto(command.tablet_id.unwrap_or_default()),
+                split_key: command.split_key,
+            },
+
+            Some(Command::FinishTabletSplit(command)) => Self::FinishTabletSplit {
+                tablet_id: TabletId::from_proto(command.tablet_id.unwrap_or_default()),
+                child_tablet_id: TabletId::from_proto(command.child_tablet_id.unwrap_or_default()),
             },
 
             None => {
@@ -1817,6 +1922,7 @@ impl MetadataSnapshot {
                     || self.timestamp_reserved_until.0 != 0
                     || self.gc_safe_point.0 != 0
                     || !self.gc_protections.is_empty()
+                    || !self.tablet_splits.is_empty()
                 {
                     return Err(MetadataCommandCodecError::UninitializedSnapshotHasState);
                 }
@@ -1855,6 +1961,10 @@ impl MetadataSnapshot {
             protection.validate(self.gc_safe_point)?;
         }
 
+        for split in &self.tablet_splits {
+            split.validate()?;
+        }
+
         self.allocator.validate()?;
 
         let visible_max_table_id = self
@@ -1876,6 +1986,11 @@ impl MetadataSnapshot {
             .tablets
             .iter()
             .map(|tablet| tablet.tablet_id.0)
+            .chain(
+                self.tablet_splits
+                    .iter()
+                    .map(|split| split.child_tablet_id.0),
+            )
             .max()
             .unwrap_or(INITIAL_METADATA_TABLET_HIGH_WATER);
 
@@ -1895,6 +2010,11 @@ impl MetadataSnapshot {
                 self.retired_replicas
                     .iter()
                     .map(|retired| retired.raft_group_id.0),
+            )
+            .chain(
+                self.tablet_splits
+                    .iter()
+                    .map(|split| split.child_raft_group_id.0),
             )
             .max()
             .unwrap_or(INITIAL_METADATA_RAFT_GROUP_HIGH_WATER);
@@ -1980,6 +2100,12 @@ impl MetadataSnapshot {
             ));
         }
 
+        if !strictly_ascending(&self.tablet_splits, |split| split.tablet_id) {
+            return Err(MetadataCommandCodecError::NonCanonicalSnapshot(
+                "tablet_splits",
+            ));
+        }
+
         Ok(())
     }
 
@@ -2026,6 +2152,12 @@ impl MetadataSnapshot {
                 .map(MetadataGcProtection::as_proto)
                 .collect(),
 
+            tablet_splits: self
+                .tablet_splits
+                .iter()
+                .map(TabletSplit::to_proto)
+                .collect(),
+
             request_deduplication: self
                 .request_deduplication
                 .iter()
@@ -2064,6 +2196,7 @@ impl MetadataSnapshot {
             timestamp_reserved_until,
             gc_safe_point,
             gc_protections,
+            tablet_splits,
             request_deduplication,
             client_sessions,
             ..
@@ -2208,6 +2341,10 @@ impl MetadataSnapshot {
             timestamp_reserved_until: Timestamp(timestamp_reserved_until),
             gc_safe_point: Timestamp(gc_safe_point),
             gc_protections,
+            tablet_splits: tablet_splits
+                .into_iter()
+                .map(TabletSplit::from_proto)
+                .collect(),
             request_deduplication,
             client_sessions,
         };

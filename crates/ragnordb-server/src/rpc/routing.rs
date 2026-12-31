@@ -1,4 +1,5 @@
 use super::*;
+use ragnordb_common::command_codec::{CommitCommand, ResolveIntentCommand, RollbackCommand};
 
 #[derive(Debug, Clone)]
 pub(super) struct RoutingSnapshot {
@@ -302,65 +303,51 @@ impl TabletRpcClient {
         }
     }
 
-    pub(super) fn adjust_route_after_error(
-        &self,
-        route: &mut TabletRoute,
-        rejected_leader: ReplicaId,
-        command: &TabletCommand,
-        allow_topology_move: bool,
-        error: &Error,
-    ) -> bool {
-        if let Error::StaleTabletEpoch { current_epoch, .. } = error
-            && *current_epoch != 0
-        {
-            route.tablet_epoch = *current_epoch;
-        }
-        self.update_route_after_error(route, rejected_leader, error);
-        if error_leader(error).is_some() {
-            return false;
-        }
-
-        if matches!(error, Error::StaleTabletEpoch { .. })
-            && let Some(refreshed) =
-                self.refresh_route_for_command(route, command, allow_topology_move)
-        {
-            *route = refreshed;
-            return true;
-        }
-        false
-    }
-
-    fn refresh_route_for_command(
+    pub(super) fn route_for_command(
         &self,
         route: &TabletRoute,
         command: &TabletCommand,
         allow_topology_move: bool,
     ) -> Option<TabletRoute> {
-        let key = match command {
-            TabletCommand::SingleShardCommit(command) => command.writes.first()?.key.as_slice(),
-            TabletCommand::Prewrite(command) => command.primary_key.as_slice(),
-            TabletCommand::Commit(command) => command.keys.first()?.as_slice(),
-            TabletCommand::Rollback(command) => command.keys.first()?.as_slice(),
-            TabletCommand::ResolveIntent(command) => command.keys.first()?.as_slice(),
+        let keys: Vec<&[u8]> = match command {
+            TabletCommand::SingleShardCommit(command) => {
+                command.writes.iter().map(|w| w.key.as_slice()).collect()
+            }
+            TabletCommand::Commit(CommitCommand { keys, .. })
+            | TabletCommand::Rollback(RollbackCommand { keys, .. })
+            | TabletCommand::ResolveIntent(ResolveIntentCommand { keys, .. }) => {
+                keys.iter().map(Vec::as_slice).collect()
+            }
             TabletCommand::PublishAbortedTransactionStatus(command) => {
-                command.status_record.primary_key.as_slice()
+                vec![&command.status_record.primary_key]
             }
             TabletCommand::HeartbeatTransactionStatus(command) => {
-                command.expected_status.primary_key.as_slice()
+                vec![&command.expected_status.primary_key]
             }
             TabletCommand::ExpirePendingTransactionStatus(command) => {
-                command.expected_status.primary_key.as_slice()
+                vec![&command.expected_status.primary_key]
             }
-            TabletCommand::PruneTransactionStatuses(_)
+            TabletCommand::Prewrite(_)
+            | TabletCommand::PruneTransactionStatuses(_)
+            | TabletCommand::Split(_)
             | TabletCommand::Catalog(_)
             | TabletCommand::Noop(_) => return None,
         };
-        let row_key = ragnordb_storage::key::decode_row_key(key).ok()?;
-        self.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)
-            .ok()
-            .filter(|refreshed| {
-                allow_topology_move || refreshed.raft_group_id == route.raft_group_id
-            })
+        let mut current: Option<TabletRoute> = None;
+        for key in keys {
+            let row_key = ragnordb_storage::key::decode_row_key(key).ok()?;
+            let next = self
+                .lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)
+                .ok()?;
+            if current
+                .as_ref()
+                .is_some_and(|current| current.tablet_id != next.tablet_id)
+            {
+                return None;
+            }
+            current.get_or_insert(next);
+        }
+        current.filter(|next| allow_topology_move || next.raft_group_id == route.raft_group_id)
     }
 }
 

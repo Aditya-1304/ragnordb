@@ -130,6 +130,8 @@ impl fmt::Debug for DatabaseServices {
     }
 }
 
+const MOVED_TABLET_RETRY: Duration = Duration::from_millis(5);
+
 impl DatabaseServices {
     pub(crate) fn gc_protection_runtime(&self) -> Option<Arc<TransactionRuntime>> {
         self.transaction_runtime.clone()
@@ -864,86 +866,97 @@ impl DatabaseServices {
         }
 
         let schema_generation = transaction.schema_generation();
-        let (local_target, distributed_target) = {
-            let executor = self.read_executor()?;
-            (
-                executor.transaction_targets_local_table(&transaction)?,
-                executor.transaction_requires_distributed_coordination(&transaction)?,
-            )
-        };
-        if local_target {
-            request_context.check_active()?;
-            let mut executor = self.write_executor()?;
-            let commit_timestamp =
-                self.allocate_commit_timestamp(transaction.start_ts(), schema_generation)?;
-            // Once the local commit method is entered, it owns the authoritative
-            // durability outcome and must not be interrupted by later fencing.
-            request_context.check_active()?;
-            executor.commit_transaction_outcome(transaction, commit_timestamp)
-        } else {
-            let executor = {
+        loop {
+            let (local_target, distributed_target) = {
                 let executor = self.read_executor()?;
-                executor.detached_remote_execution_view()
+                (
+                    executor.transaction_targets_local_table(&transaction)?,
+                    executor.transaction_requires_distributed_coordination(&transaction)?,
+                )
             };
-            if distributed_target {
-                let prewrite_started = Instant::now();
-                let coordinator =
-                    executor.prepare_distributed_transaction(transaction, request_context);
-                crate::metrics::histogram_record(
-                    "ragnordb_txn_prewrite_seconds",
-                    prewrite_started.elapsed().as_secs_f64(),
-                );
-                let coordinator = coordinator?;
-                crate::metrics::counter_add(
-                    "ragnordb_txn_participant_batches_total",
-                    coordinator.participant_tablets().len() as u64,
-                );
-
+            return if local_target {
+                request_context.check_active()?;
+                let mut executor = self.write_executor()?;
                 let commit_timestamp =
-                    self.allocate_commit_timestamp(coordinator.commit_floor(), schema_generation);
-                let commit_started = Instant::now();
-                let result = match commit_timestamp {
-                    Ok(commit_timestamp) => executor.commit_prepared_distributed_transaction(
-                        coordinator,
-                        commit_timestamp,
-                        request_context,
-                    ),
-                    Err(error) => {
-                        let rollback_started = Instant::now();
-                        let rollback_result = executor.rollback_prepared_distributed_transaction(
-                            coordinator,
-                            request_context,
-                        );
-                        crate::metrics::histogram_record(
-                            "ragnordb_txn_rollback_seconds",
-                            rollback_started.elapsed().as_secs_f64(),
-                        );
-                        rollback_result?;
-                        Err(error)
-                    }
-                };
-                crate::metrics::histogram_record(
-                    "ragnordb_txn_commit_seconds",
-                    commit_started.elapsed().as_secs_f64(),
-                );
-                result
+                    self.allocate_commit_timestamp(transaction.start_ts(), schema_generation)?;
+                // Once the local commit method is entered, it owns the authoritative
+                // durability outcome and must not be interrupted by later fencing.
+                request_context.check_active()?;
+                executor.commit_transaction_outcome(transaction, commit_timestamp)
             } else {
-                let mut floor = transaction.start_ts();
-                loop {
-                    let commit_timestamp =
-                        self.allocate_commit_timestamp(floor, schema_generation)?;
-                    match executor.commit_remote_transaction_outcome_with_timestamp(
-                        &transaction,
-                        commit_timestamp,
-                        request_context,
-                    ) {
-                        Err(Error::CommitTimestampTooOld { floor: required }) => {
-                            floor = floor.max(required);
+                let executor = {
+                    let executor = self.read_executor()?;
+                    executor.detached_remote_execution_view()
+                };
+                if distributed_target {
+                    let prewrite_started = Instant::now();
+                    let coordinator =
+                        executor.prepare_distributed_transaction(transaction, request_context);
+                    crate::metrics::histogram_record(
+                        "ragnordb_txn_prewrite_seconds",
+                        prewrite_started.elapsed().as_secs_f64(),
+                    );
+                    let coordinator = coordinator?;
+                    crate::metrics::counter_add(
+                        "ragnordb_txn_participant_batches_total",
+                        coordinator.participant_tablets().len() as u64,
+                    );
+
+                    let commit_timestamp = self
+                        .allocate_commit_timestamp(coordinator.commit_floor(), schema_generation);
+                    let commit_started = Instant::now();
+                    let result = match commit_timestamp {
+                        Ok(commit_timestamp) => executor.commit_prepared_distributed_transaction(
+                            coordinator,
+                            commit_timestamp,
+                            request_context,
+                        ),
+                        Err(error) => {
+                            let rollback_started = Instant::now();
+                            let rollback_result = executor
+                                .rollback_prepared_distributed_transaction(
+                                    coordinator,
+                                    request_context,
+                                );
+                            crate::metrics::histogram_record(
+                                "ragnordb_txn_rollback_seconds",
+                                rollback_started.elapsed().as_secs_f64(),
+                            );
+                            rollback_result?;
+                            Err(error)
                         }
-                        result => break result,
+                    };
+                    crate::metrics::histogram_record(
+                        "ragnordb_txn_commit_seconds",
+                        commit_started.elapsed().as_secs_f64(),
+                    );
+                    result
+                } else {
+                    let mut floor = transaction.start_ts();
+                    let result = loop {
+                        let commit_timestamp =
+                            self.allocate_commit_timestamp(floor, schema_generation)?;
+                        match executor.commit_remote_transaction_outcome_with_timestamp(
+                            &transaction,
+                            commit_timestamp,
+                            request_context,
+                        ) {
+                            Err(Error::CommitTimestampTooOld { floor: required }) => {
+                                floor = floor.max(required);
+                            }
+                            result => break result,
+                        }
+                    };
+                    if matches!(result, Err(Error::StaleTabletEpoch { .. }))
+                        && request_context.check_active().is_ok()
+                    {
+                        std::thread::sleep(MOVED_TABLET_RETRY);
+                        self.refresh_schema()?;
+                        continue;
                     }
+                    result
                 }
-            }
+            };
         }
     }
 

@@ -7,6 +7,8 @@ pub(super) const MATERIALIZED_ROW_COPIES: usize = 3;
 const TABLET_SCAN_PAGE_BYTES: u32 = 256 * 1_024;
 
 const MAX_SCAN_TOPOLOGY_REFRESHES: u32 = 3;
+const SCAN_ROUTE_WAIT: Duration = Duration::from_secs(2);
+const SCAN_ROUTE_RETRY: Duration = Duration::from_millis(2);
 
 #[derive(Debug, Clone)]
 pub(super) struct PendingScanFragment {
@@ -371,8 +373,7 @@ impl LocalExecutor {
                     if pending.topology_refreshes < MAX_SCAN_TOPOLOGY_REFRESHES =>
                 {
                     context.check_active()?;
-                    let refreshed = gateway
-                        .lookup_scan_routes(table_id, &pending.route.span)
+                    let refreshed = changed_scan_routes(gateway.as_ref(), table_id, &pending.route)
                         .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
                     context.check_active()?;
                     validate_scan_route_cover(&pending.route.span, &refreshed)
@@ -618,8 +619,7 @@ impl LocalExecutor {
                     if pending.topology_refreshes < MAX_SCAN_TOPOLOGY_REFRESHES =>
                 {
                     request_context.check_active()?;
-                    let refreshed = gateway
-                        .lookup_scan_routes(table_id, &pending.route.span)
+                    let refreshed = changed_scan_routes(gateway.as_ref(), table_id, &pending.route)
                         .map_err(|error| scan_failure(pending.route.route.tablet_id, error))?;
                     request_context.check_active()?;
                     validate_scan_route_cover(&pending.route.span, &refreshed)
@@ -891,17 +891,6 @@ impl LocalExecutor {
                 tablet_id.0, row_key.table_id.0
             ))
         })?;
-        let route = gateway.lookup_tablet_route(row_key.table_id, &row_key.primary_key_bytes)?;
-        route
-            .validate()
-            .map_err(|error| Error::CorruptData(error.to_string()))?;
-        if route.tablet_id != tablet_id {
-            return Err(Error::CorruptData(format!(
-                "gateway route selected tablet {}, but SQL plan selected tablet {}",
-                route.tablet_id.0, tablet_id.0
-            )));
-        }
-
         let request_context = match request_context {
             Some(context) => &mut **context,
             None => {
@@ -1006,6 +995,25 @@ fn validate_scan_route_cover(span: &ScanSpan, routes: &[TabletScanRoute]) -> Res
         ));
     }
     Ok(())
+}
+
+fn changed_scan_routes(
+    gateway: &dyn TabletGateway,
+    table_id: TableId,
+    stale: &TabletScanRoute,
+) -> Result<Vec<TabletScanRoute>> {
+    let deadline = Instant::now() + SCAN_ROUTE_WAIT;
+    loop {
+        let routes = gateway.lookup_scan_routes(table_id, &stale.span)?;
+        let unchanged = routes.iter().any(|next| {
+            next.route.tablet_id == stale.route.tablet_id
+                && next.route.tablet_epoch == stale.route.tablet_epoch
+        });
+        if !unchanged || Instant::now() >= deadline {
+            return Ok(routes);
+        }
+        std::thread::sleep(SCAN_ROUTE_RETRY);
+    }
 }
 
 fn resume_scan_routes(

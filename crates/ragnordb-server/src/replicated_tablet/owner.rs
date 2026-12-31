@@ -1364,6 +1364,11 @@ where
                         token,
                         deadline,
                     ),
+                    HostRequest::Campaign => {
+                        if ready_loop.raft().leader_id().is_none() {
+                            let _ = ready_loop.tick(2 * ELECTION_TIMEOUT_TICKS);
+                        }
+                    }
                     HostRequest::Barrier { reply, deadline } => admit_read_barrier(
                         reply,
                         deadline,
@@ -1559,6 +1564,7 @@ where
 #[derive(Debug, Default)]
 pub(super) struct InternalBarrierAllocator {
     pub(super) term: Option<u64>,
+    epoch: u64,
     next_sequence: Option<u64>,
 }
 
@@ -1569,9 +1575,11 @@ impl InternalBarrierAllocator {
         tablet: &TabletCommandApplier<impl MvccStorage>,
         raft_group_id: RaftGroupId,
     ) -> std::result::Result<RequestId, TabletCommandApplyError> {
-        if self.term != Some(term) {
+        let epoch = tablet.state_machine().epoch();
+        if self.term != Some(term) || self.epoch != epoch {
             let client_id = internal_barrier_client_id(term);
             self.term = Some(term);
+            self.epoch = epoch;
             self.next_sequence = Some(tablet.state_machine().next_sequence_for_client(client_id)?);
         }
 
@@ -1707,7 +1715,7 @@ where
     let envelope = TabletCommandEnvelope::new(
         request_id.clone(),
         identity.target.tablet_id,
-        identity.target.tablet_epoch,
+        tablet.state_machine().epoch(),
         TabletCommand::Noop(NoopCommand),
     )
     .map_err(|error| HostedGroupError::Group(error.to_string()))?;

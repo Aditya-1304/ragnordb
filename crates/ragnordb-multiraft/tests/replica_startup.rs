@@ -278,7 +278,8 @@ fn restart_restores_snapshot_then_replays_committed_suffix() {
         .unwrap();
 
     let snapshot_root = unique_directory("replica-snapshot-startup");
-    let snapshot_store = FileTabletSnapshotStore::new(&snapshot_root, 1024 * 1024).unwrap();
+    let snapshot_store =
+        std::sync::Arc::new(FileTabletSnapshotStore::new(&snapshot_root, 1024 * 1024).unwrap());
     let snapshot_conf = TabletSnapshotConfState::new(
         conf_state.version,
         conf_state
@@ -470,7 +471,9 @@ fn restart_accepts_flushed_tables_ahead_of_the_durable_commit() {
         wal.clone(),
         wal.durable_end_lsn(),
         recovered.replica(identity).unwrap(),
-        &FileTabletSnapshotStore::new(root.join("snapshots"), 1024 * 1024).unwrap(),
+        &std::sync::Arc::new(
+            FileTabletSnapshotStore::new(root.join("snapshots"), 1024 * 1024).unwrap(),
+        ),
         &target(),
         5,
         2,

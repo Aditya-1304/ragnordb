@@ -78,8 +78,8 @@ use ragnordb_multiraft::{
     },
     proposal::{ProposalCompletion, ProposalRegistry, ProposalTicket},
     replica_startup::{
-        bootstrap_joining_tablet_replica, bootstrap_tablet_replica, recover_joining_tablet_replica,
-        recover_tablet_replica,
+        bootstrap_joining_tablet_replica, bootstrap_tablet_replica, persist_split_seed,
+        recover_joining_tablet_replica, recover_tablet_replica,
     },
     runtime::{AppliedRaftFrontier, RaftReadyLoop, ReadyLoopError, classify_ready_messages},
     snapshot::{
@@ -131,7 +131,7 @@ const DISK_WRITES_PER_BYTE: u64 = 3;
 const TABLE_SNAPSHOT_MIN_BYTES: u64 = 16 * 1024 * 1024;
 const TABLET_ID: TabletId = TabletId(1);
 const TABLE_ID: TableId = TableId(1);
-const TABLET_EPOCH: u64 = 1;
+pub(crate) const INITIAL_TABLET_EPOCH: u64 = 1;
 const ELECTION_TIMEOUT_TICKS: u64 = 10;
 const HEARTBEAT_INTERVAL_TICKS: u64 = 3;
 const CHANNEL_CAPACITY: usize = 1_024;
@@ -445,7 +445,7 @@ impl ReplicatedTabletRuntime {
             replica_id: ReplicaId(1),
             tablet_id: TABLET_ID,
             table_id: TABLE_ID,
-            tablet_epoch: TABLET_EPOCH,
+            tablet_epoch: INITIAL_TABLET_EPOCH,
         };
         Self::start_hosted_tablet_from_shared_recovery(
             config,
@@ -685,7 +685,9 @@ impl ReplicatedTabletRuntime {
 
             Box::new(ReadyOwner::new(
                 bootstrapped.ready_loop,
-                bootstrapped.tablet,
+                bootstrapped
+                    .tablet
+                    .with_split_seeds(snapshot_store.clone(), cluster_id.clone()),
                 bootstrapped.initial_ready,
                 transport,
                 host_control_rx,
@@ -803,12 +805,33 @@ impl ReplicatedTabletRuntime {
             false,
             reactors.fence_floor_source(&assignment.wake, identity),
         );
+        let recovery_failed = |reason: String| Error::RecoveryFailed { reason };
+        let seed = if recovered.replica(identity).is_some() {
+            None
+        } else {
+            snapshot_store
+                .latest_snapshot(
+                    identity.raft_group_id,
+                    local_replica_id,
+                    runtime_identity.target.tablet_id,
+                )
+                .map_err(|error| recovery_failed(error.to_string()))?
+                .map(|pointer| persist_split_seed(group_wal.clone(), local_replica_id, &pointer))
+                .transpose()
+                .map_err(|error| recovery_failed(error.to_string()))?
+        };
+        let durable_replica = match &seed {
+            Some((replica, end)) => Some((replica, *end)),
+            None => recovered
+                .replica(identity)
+                .map(|replica| (replica, wal.durable_lsn())),
+        };
         let owner: Box<dyn ReactorGroup> =
-            if let Some(recovered_replica) = recovered.replica(identity) {
+            if let Some((recovered_replica, durable_lsn)) = durable_replica {
                 let recovered = recover_joining_tablet_replica(
                     local_replica_id,
                     group_wal,
-                    wal.durable_lsn(),
+                    durable_lsn,
                     recovered_replica,
                     &snapshot_store,
                     &runtime_identity.target,
@@ -854,7 +877,9 @@ impl ReplicatedTabletRuntime {
                 })?;
                 Box::new(ReadyOwner::new(
                     bootstrapped.ready_loop,
-                    bootstrapped.tablet,
+                    bootstrapped
+                        .tablet
+                        .with_split_seeds(snapshot_store.clone(), cluster_id.clone()),
                     bootstrapped.initial_ready,
                     transport,
                     host_control_rx,

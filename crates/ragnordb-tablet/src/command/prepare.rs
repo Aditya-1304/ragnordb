@@ -87,6 +87,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             TabletCommand::PruneTransactionStatuses(command) => {
                 Ok(self.prepare_prune_transaction_statuses(command))
             }
+            TabletCommand::Split(_) => self.prepare_split(),
             TabletCommand::Rollback(command) => self.prepare_rollback(command),
             TabletCommand::ResolveIntent(command) => self.prepare_resolve_intent(command),
             // Catalog publication is materialized by the server catalog owner.
@@ -332,7 +333,12 @@ impl<S: MvccStorage> TabletStateMachine<S> {
         &self,
         command: PublishAbortedTransactionStatus,
     ) -> Result<PreparedTabletCommand, TabletCommandApplyError> {
-        let status = command.status_record;
+        let mut status = command.status_record;
+        if let Some(existing) = self.transaction_status_current(status.txn_id) {
+            status
+                .participant_tablet_ids
+                .clone_from(&existing.participant_tablet_ids);
+        }
         self.validate_status_authority(&status)?;
         let should_replace = self.validate_abort_status_transition(&status)?;
         let transaction_status_edits = if should_replace {
@@ -417,6 +423,53 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 staged == id
             })
         })
+    }
+
+    pub fn split_would_apply(
+        &self,
+        envelope: &TabletCommandEnvelope,
+    ) -> Result<bool, TabletCommandApplyError> {
+        if envelope.logical_command_id.is_some()
+            || self.validate_proposal(envelope).is_err()
+            || envelope.request_id.sequence
+                != self.next_sequence_for_client(envelope.request_id.client_id)?
+        {
+            return Ok(false);
+        }
+        match self.prepare_split() {
+            Ok(_) => Ok(true),
+            Err(error) if is_deterministic_apply_rejection(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn has_open_transactions(&self) -> Result<bool, TabletCommandApplyError> {
+        let intents = self
+            .tablet
+            .storage
+            .scan_intent_page(None, None, None, 1)
+            .map_err(map_database_error)?;
+        Ok(!intents.locks.is_empty()
+            || self
+                .transaction_statuses
+                .values()
+                .any(|status| status.status == TxnStatus::Pending))
+    }
+
+    fn prepare_split(&self) -> Result<PreparedTabletCommand, TabletCommandApplyError> {
+        if self.has_open_transactions()? {
+            return Err(TabletCommandApplyError::WriteConflict {
+                reason: "tablet has open transactions and cannot split yet".to_string(),
+            });
+        }
+        let (client_id, session_epoch) = TABLET_EPOCH_SESSION;
+        let mut prepared = PreparedTabletCommand::without_edits(TabletCommandApplyResult::Noop);
+        prepared.retry_floor_edits.push(RetryFloorEdit::Advance {
+            client_id,
+            session_epoch,
+            acknowledged_through: self.epoch() + 1,
+        });
+        Ok(prepared)
     }
 
     fn prepare_prune_transaction_statuses(

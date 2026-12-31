@@ -26,7 +26,7 @@ pub struct MetadataCommand {
     pub logical_command_id: ::core::option::Option<super::ids::LogicalCommandId>,
     #[prost(
         oneof = "metadata_command::Command",
-        tags = "2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21"
+        tags = "2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
     )]
     pub command: ::core::option::Option<metadata_command::Command>,
 }
@@ -81,7 +81,29 @@ pub mod metadata_command {
         AdvanceGcSafePoint(super::AdvanceGcSafePoint),
         #[prost(message, tag = "21")]
         UpdateGcProtection(super::UpdateGcProtection),
+        #[prost(message, tag = "22")]
+        BeginTabletSplit(super::TabletSplit),
+        #[prost(message, tag = "23")]
+        FinishTabletSplit(super::FinishTabletSplit),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TabletSplit {
+    #[prost(message, optional, tag = "1")]
+    pub tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub split_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub child_tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(message, optional, tag = "4")]
+    pub child_raft_group_id: ::core::option::Option<super::ids::RaftGroupId>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct FinishTabletSplit {
+    #[prost(message, optional, tag = "1")]
+    pub tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(message, optional, tag = "2")]
+    pub child_tablet_id: ::core::option::Option<super::ids::TabletId>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReserveTimestamps {
@@ -426,6 +448,8 @@ pub struct MetadataSnapshot {
     pub gc_safe_point: u64,
     #[prost(message, repeated, tag = "14")]
     pub gc_protections: ::prost::alloc::vec::Vec<GcProtection>,
+    #[prost(message, repeated, tag = "15")]
+    pub tablet_splits: ::prost::alloc::vec::Vec<TabletSplit>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GcProtection {

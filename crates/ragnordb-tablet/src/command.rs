@@ -114,6 +114,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
 
     /// return the tablet descriptor epoch represented by this state machine
     pub fn epoch(&self) -> u64 {
+        self.retry_floor(TABLET_EPOCH_SESSION).unwrap_or(self.epoch)
+    }
+
+    pub fn initial_epoch(&self) -> u64 {
         self.epoch
     }
 
@@ -162,15 +166,9 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 ),
             });
         }
-        let primary_tablet_id =
-            status
-                .primary_tablet_id()
-                .map_err(|reason| TabletCommandApplyError::CorruptState {
-                    reason: format!("stored transaction status authority is invalid: {reason}"),
-                })?;
         let primary_key_matches_table = decode_row_key(&status.primary_key)
             .is_ok_and(|key| key.table_id == self.tablet.table_id());
-        if primary_tablet_id != self.tablet.id() || !primary_key_matches_table {
+        if !primary_key_matches_table {
             return Err(TabletCommandApplyError::CorruptState {
                 reason: format!(
                     "stored transaction status {txn_id:?} is not owned by tablet {}",
@@ -199,9 +197,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 requested_tablet_id: envelope.tablet_id,
             });
         }
-        if envelope.expected_epoch != self.epoch {
+        let current_epoch = self.epoch();
+        if envelope.expected_epoch != current_epoch {
             return Err(TabletCommandApplyError::TabletEpochMismatch {
-                current_epoch: self.epoch,
+                current_epoch,
                 expected_epoch: envelope.expected_epoch,
             });
         }
@@ -256,7 +255,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                         reason: reason.to_string(),
                     })?
             }
-            TabletCommand::Catalog(_) | TabletCommand::Noop(_) => {}
+            TabletCommand::Split(_) | TabletCommand::Catalog(_) | TabletCommand::Noop(_) => {}
         }
 
         Ok(())
@@ -301,6 +300,7 @@ struct PreparedTabletCommand {
 const STATUS_PRUNE_BATCH: usize = 4096;
 
 const TRANSACTION_FLOOR_SESSION: (u128, u64) = (STATUS_PRUNER_CLIENT_ID, 1);
+pub const TABLET_EPOCH_SESSION: (u128, u64) = (STATUS_PRUNER_CLIENT_ID, 3);
 
 impl PreparedTabletCommand {
     fn without_edits(result: TabletCommandApplyResult) -> Self {

@@ -879,6 +879,10 @@ impl<W: RaftWal> RaftWalStorage<W> {
         self.snapshot.as_ref()
     }
 
+    pub(crate) fn stable_lsns(&self) -> (Option<Lsn>, Option<Lsn>) {
+        (self.hard_state_lsn, self.snapshot_pointer_lsn)
+    }
+
     pub fn durable_end_lsn(&self) -> Option<Lsn> {
         self.durable_end_lsn
     }

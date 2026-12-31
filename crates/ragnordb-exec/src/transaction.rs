@@ -110,13 +110,6 @@ impl LocalExecutor {
             route
                 .validate()
                 .map_err(|error| Error::CorruptData(error.to_string()))?;
-            if route.tablet_id != self.route_row_key(&row_key)? {
-                return Err(Error::CorruptData(format!(
-                    "gateway route selected tablet {}, but SQL plan selected tablet {}",
-                    route.tablet_id.0,
-                    self.route_row_key(&row_key)?.0
-                )));
-            }
             coordinator.set_participant_route(encoded_key.clone(), participant_route(&route)?)?;
             if encoded_key == primary_key {
                 coordinator.set_status_route(participant_route(&route)?)?;
@@ -134,17 +127,6 @@ impl LocalExecutor {
             &mut dispatcher,
             3,
         ) {
-            if dispatcher
-                .owner_change_after_pending
-                .load(Ordering::Acquire)
-            {
-                return Err(Error::RecoveryRequired {
-                    reason: format!(
-                        "transaction {} cannot be safely rolled back after participant ownership changed following Pending: {prewrite_error}",
-                        coordinator.transaction_id().0
-                    ),
-                });
-            }
             let outcome_unknown = matches!(prewrite_error, Error::RequestOutcomeUnknown { .. });
             if dispatcher.primary_prewrite_applied || outcome_unknown {
                 let mut cleanup_context = request_context.clone();
@@ -220,18 +202,6 @@ impl LocalExecutor {
                 committed_writes,
                 wal_extent: None,
             }),
-            Err(error)
-                if dispatcher
-                    .owner_change_after_pending
-                    .load(Ordering::Acquire) =>
-            {
-                Err(Error::RecoveryRequired {
-                    reason: format!(
-                        "transaction {} cannot continue because a participant moved after Pending became durable: {error}",
-                        transaction_id.0
-                    ),
-                })
-            }
             Err(error) if matches!(error, Error::RequestOutcomeUnknown { .. }) => Err(error),
             Err(commit_error) => {
                 coordinator.execute_rollback_with_retry(&mut refresher, &mut dispatcher, 3)?;
@@ -255,22 +225,9 @@ impl LocalExecutor {
         let mut dispatcher =
             GatewayTransactionDispatcher::new(Arc::clone(&gateway), request_context, true);
         let mut refresher = GatewayParticipantRouteRefresher::new(gateway, request_context);
-        match coordinator.execute_rollback_with_retry(&mut refresher, &mut dispatcher, 3) {
-            Ok(_) => Ok(()),
-            Err(error)
-                if dispatcher
-                    .owner_change_after_pending
-                    .load(Ordering::Acquire) =>
-            {
-                Err(Error::RecoveryRequired {
-                    reason: format!(
-                        "transaction {} cannot be rolled back because a participant moved after Pending became durable: {error}",
-                        coordinator.transaction_id().0
-                    ),
-                })
-            }
-            Err(error) => Err(error),
-        }
+        coordinator
+            .execute_rollback_with_retry(&mut refresher, &mut dispatcher, 3)
+            .map(|_| ())
     }
 
     /// Commit a SQL transaction through the local one-tablet path or the
@@ -387,10 +344,10 @@ impl LocalExecutor {
             .validate()
             .map_err(|error| Error::CorruptData(error.to_string()))?;
         if route.tablet_id != tablet_id {
-            return Err(Error::CorruptData(format!(
-                "gateway route selected tablet {}, but SQL plan selected tablet {}",
-                route.tablet_id.0, tablet_id.0
-            )));
+            return Err(Error::StaleTabletEpoch {
+                current_epoch: route.tablet_epoch,
+                expected_epoch: route.tablet_epoch,
+            });
         }
 
         let command_construction_started = Instant::now();

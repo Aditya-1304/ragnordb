@@ -26,6 +26,7 @@ use ragnordb_common::{
         MetadataAllocatorState, MetadataCachedOutcome, MetadataClientSession, MetadataCommand,
         MetadataGcProtection, MetadataRequestDeduplication, MetadataSnapshot, NodeDescriptor,
         NodeLifecycle, PartitionSpec, PlacementPolicy, RetiredReplicaLifetime, TabletDescriptor,
+        TabletSplit,
     },
 };
 
@@ -479,6 +480,8 @@ pub struct MetadataState {
 
     desired_placements: BTreeMap<TabletId, DesiredReplicaPlacement>,
 
+    tablet_splits: BTreeMap<TabletId, TabletSplit>,
+
     /// Consensus identities whose removal has been authoritatively completed.
     ///
     /// Phase 5.1 does not populate this set merely because a replica disappears
@@ -516,6 +519,7 @@ impl Default for MetadataState {
             tablet_ids_by_raft_group: BTreeMap::new(),
             tablet_ids_by_partition: BTreeMap::new(),
             desired_placements: BTreeMap::new(),
+            tablet_splits: BTreeMap::new(),
             retired_replicas: BTreeMap::new(),
             request_deduplication: BTreeMap::new(),
             client_sessions: BTreeMap::new(),
@@ -551,6 +555,10 @@ impl MetadataState {
     ///
     /// This is an MVCC history boundary only; it does not imply any Raft log
     /// or A-WAL retention decision.
+    pub fn tablet_split(&self, tablet_id: TabletId) -> Option<&TabletSplit> {
+        self.tablet_splits.get(&tablet_id)
+    }
+
     pub const fn gc_safe_point(&self) -> Timestamp {
         self.gc_safe_point
     }
@@ -830,6 +838,16 @@ impl MetadataState {
                 expected_schema_version,
                 table,
             } => self.apply_schema_update(expected_schema_version, table),
+
+            MetadataCommand::BeginTabletSplit {
+                tablet_id,
+                split_key,
+            } => self.apply_begin_tablet_split(tablet_id, split_key),
+
+            MetadataCommand::FinishTabletSplit {
+                tablet_id,
+                child_tablet_id,
+            } => self.apply_finish_tablet_split(tablet_id, child_tablet_id),
         }
     }
 
@@ -859,6 +877,8 @@ impl MetadataState {
             gc_safe_point: self.gc_safe_point,
 
             gc_protections: self.gc_protections.values().copied().collect(),
+
+            tablet_splits: self.tablet_splits.values().cloned().collect(),
 
             request_deduplication: self
                 .request_deduplication
@@ -897,6 +917,7 @@ impl MetadataState {
             timestamp_reserved_until,
             gc_safe_point,
             gc_protections,
+            tablet_splits,
             request_deduplication,
             client_sessions,
         } = snapshot;
@@ -1027,6 +1048,20 @@ impl MetadataState {
             .into_iter()
             .map(|protection| ((protection.owner_id, protection.protection_id), protection))
             .collect();
+
+        for split in tablet_splits {
+            if !state
+                .tablets
+                .get(&split.tablet_id)
+                .is_some_and(|tablet| splits_range(&tablet.partition, &split.split_key))
+            {
+                return Err(Error::CorruptData(format!(
+                    "metadata snapshot has an invalid split of tablet {}",
+                    split.tablet_id.0
+                )));
+            }
+            state.tablet_splits.insert(split.tablet_id, split);
+        }
 
         for request in request_deduplication {
             if let MetadataCachedOutcome::TableCreated {
@@ -1942,6 +1977,108 @@ impl MetadataState {
         MetadataApplyOutcome::Applied
     }
 
+    fn apply_begin_tablet_split(
+        &mut self,
+        tablet_id: TabletId,
+        split_key: Vec<u8>,
+    ) -> MetadataApplyOutcome {
+        let Some(tablet) = self.tablets.get(&tablet_id) else {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTablet(tablet_id));
+        };
+        if let Some(split) = self.tablet_splits.get(&tablet_id) {
+            return if split.split_key == split_key {
+                MetadataApplyOutcome::AlreadyApplied
+            } else {
+                MetadataApplyOutcome::Rejected(MetadataRejection::InvalidCommand(
+                    "tablet is already splitting at another key".to_string(),
+                ))
+            };
+        }
+        let settled = self
+            .desired_placements
+            .get(&tablet_id)
+            .is_some_and(|placement| {
+                placement
+                    .replicas
+                    .iter()
+                    .all(|replica| replica.role == DesiredReplicaRole::Voter)
+            });
+        if !settled || !splits_range(&tablet.partition, &split_key) {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::InvalidCommand(
+                "tablet cannot split at this key".to_string(),
+            ));
+        }
+        let (Some(child_tablet_id), Some(child_raft_group_id)) = (
+            self.allocator.max_tablet_id.checked_add(1),
+            self.allocator.max_raft_group_id.checked_add(1),
+        ) else {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::IdentitySpaceExhausted(
+                "tablet",
+            ));
+        };
+        self.allocator.max_tablet_id = child_tablet_id;
+        self.allocator.max_raft_group_id = child_raft_group_id;
+        self.tablet_splits.insert(
+            tablet_id,
+            TabletSplit {
+                tablet_id,
+                split_key,
+                child_tablet_id: TabletId(child_tablet_id),
+                child_raft_group_id: RaftGroupId(child_raft_group_id),
+            },
+        );
+        MetadataApplyOutcome::Applied
+    }
+
+    fn apply_finish_tablet_split(
+        &mut self,
+        tablet_id: TabletId,
+        child_tablet_id: TabletId,
+    ) -> MetadataApplyOutcome {
+        if self.tablets.contains_key(&child_tablet_id) {
+            return MetadataApplyOutcome::AlreadyApplied;
+        }
+        let matches = self
+            .tablet_splits
+            .get(&tablet_id)
+            .is_some_and(|split| split.child_tablet_id == child_tablet_id);
+        let (Some(tablet), Some(placement), true) = (
+            self.tablets.get_mut(&tablet_id),
+            self.desired_placements.get(&tablet_id),
+            matches,
+        ) else {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTablet(tablet_id));
+        };
+        let PartitionSpec::Range { end_key, .. } = &mut tablet.partition else {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTablet(tablet_id));
+        };
+        let split = self
+            .tablet_splits
+            .remove(&tablet_id)
+            .expect("the pending split was checked");
+        let child = TabletDescriptor {
+            tablet_id: child_tablet_id,
+            table_id: tablet.table_id,
+            raft_group_id: split.child_raft_group_id,
+            tablet_epoch: tablet.tablet_epoch,
+            partition: PartitionSpec::Range {
+                start_key: split.split_key.clone(),
+                end_key: std::mem::replace(end_key, split.split_key),
+            },
+        };
+        tablet.tablet_epoch += 1;
+        let placement = DesiredReplicaPlacement {
+            tablet_id: child_tablet_id,
+            configuration_epoch: 2,
+            ..placement.clone()
+        };
+        self.tablet_ids_by_raft_group
+            .insert(child.raft_group_id, child_tablet_id);
+        self.tablets.insert(child_tablet_id, child);
+        self.desired_placements.insert(child_tablet_id, placement);
+        MetadataApplyOutcome::Applied
+    }
+
     fn apply_desired_placement(
         &mut self,
         placement: DesiredReplicaPlacement,
@@ -1967,6 +2104,12 @@ impl MetadataState {
             .is_some_and(|existing| existing == &placement)
         {
             return MetadataApplyOutcome::AlreadyApplied;
+        }
+
+        if self.tablet_splits.contains_key(&placement.tablet_id) {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::InvalidCommand(
+                "tablet placement cannot change while the tablet is splitting".to_string(),
+            ));
         }
 
         for replica in &placement.replicas {
@@ -2394,6 +2537,16 @@ fn locality_gain(
 
 /// Return whether two half-open ranges overlap. Empty starts/ends represent
 /// negative/positive infinity respectively, matching the metadata wire model.
+fn splits_range(partition: &PartitionSpec, split_key: &[u8]) -> bool {
+    match partition {
+        PartitionSpec::Range { start_key, end_key } => {
+            split_key > start_key.as_slice()
+                && (end_key.is_empty() || split_key < end_key.as_slice())
+        }
+        PartitionSpec::Hash { .. } => false,
+    }
+}
+
 fn ranges_overlap(
     left_start: &[u8],
     left_end: &[u8],
