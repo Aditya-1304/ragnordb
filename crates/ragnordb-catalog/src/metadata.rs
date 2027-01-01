@@ -23,10 +23,11 @@ use ragnordb_common::{
     },
     metadata_codec::{
         CreateTableRequest, DesiredReplica, DesiredReplicaPlacement, DesiredReplicaRole,
-        MetadataAllocatorState, MetadataCachedOutcome, MetadataClientSession, MetadataCommand,
-        MetadataGcProtection, MetadataRequestDeduplication, MetadataSnapshot, NodeDescriptor,
-        NodeLifecycle, PartitionSpec, PlacementPolicy, RetiredReplicaLifetime, TabletDescriptor,
-        TabletSplit,
+        INITIAL_METADATA_TABLET_HIGH_WATER, MergePhase, MergeStep, MetadataAllocatorState,
+        MetadataCachedOutcome, MetadataClientSession, MetadataCommand, MetadataGcProtection,
+        MetadataRequestDeduplication, MetadataSnapshot, NodeDescriptor, NodeLifecycle,
+        PartitionSpec, PlacementPolicy, ReplicaMove, RetiredReplicaLifetime, TabletDescriptor,
+        TabletMerge, TabletSplit,
     },
 };
 
@@ -482,6 +483,10 @@ pub struct MetadataState {
 
     tablet_splits: BTreeMap<TabletId, TabletSplit>,
 
+    replica_moves: BTreeMap<TabletId, ReplicaMove>,
+
+    tablet_merges: BTreeMap<TabletId, TabletMerge>,
+
     /// Consensus identities whose removal has been authoritatively completed.
     ///
     /// Phase 5.1 does not populate this set merely because a replica disappears
@@ -520,6 +525,8 @@ impl Default for MetadataState {
             tablet_ids_by_partition: BTreeMap::new(),
             desired_placements: BTreeMap::new(),
             tablet_splits: BTreeMap::new(),
+            replica_moves: BTreeMap::new(),
+            tablet_merges: BTreeMap::new(),
             retired_replicas: BTreeMap::new(),
             request_deduplication: BTreeMap::new(),
             client_sessions: BTreeMap::new(),
@@ -557,6 +564,41 @@ impl MetadataState {
     /// or A-WAL retention decision.
     pub fn tablet_split(&self, tablet_id: TabletId) -> Option<&TabletSplit> {
         self.tablet_splits.get(&tablet_id)
+    }
+
+    pub fn replica_move(&self, tablet_id: TabletId) -> Option<&ReplicaMove> {
+        self.replica_moves.get(&tablet_id)
+    }
+
+    pub fn replica_moves(&self) -> impl Iterator<Item = &ReplicaMove> {
+        self.replica_moves.values()
+    }
+
+    pub fn tablet_merges(&self) -> impl Iterator<Item = &TabletMerge> {
+        self.tablet_merges.values()
+    }
+
+    pub fn tablet_merge(&self, tablet_id: TabletId) -> Option<&TabletMerge> {
+        self.tablet_merges
+            .values()
+            .find(|merge| merge.tablet_id == tablet_id || merge.merged_tablet_id == tablet_id)
+    }
+
+    pub fn tablet_is_changing(&self, tablet_id: TabletId) -> bool {
+        self.tablet_splits.contains_key(&tablet_id)
+            || self.replica_moves.contains_key(&tablet_id)
+            || self.tablet_merge(tablet_id).is_some()
+    }
+
+    pub fn merged_away_tablets(&self) -> Vec<u64> {
+        let pending = self
+            .tablet_splits
+            .values()
+            .map(|split| split.child_tablet_id.0)
+            .collect::<BTreeSet<_>>();
+        (INITIAL_METADATA_TABLET_HIGH_WATER + 1..=self.allocator.max_tablet_id)
+            .filter(|id| !pending.contains(id) && !self.tablets.contains_key(&TabletId(*id)))
+            .collect()
     }
 
     pub const fn gc_safe_point(&self) -> Timestamp {
@@ -815,6 +857,12 @@ impl MetadataState {
             }
 
             MetadataCommand::SetDesiredReplicaPlacement(placement) => {
+                let tablet_id = placement.tablet_id;
+                if self.tablet_is_changing(tablet_id)
+                    && self.desired_placements.get(&tablet_id) != Some(&placement)
+                {
+                    return invalid("tablet is splitting, moving or merging");
+                }
                 self.apply_desired_placement(placement)
             }
 
@@ -848,6 +896,24 @@ impl MetadataState {
                 tablet_id,
                 child_tablet_id,
             } => self.apply_finish_tablet_split(tablet_id, child_tablet_id),
+
+            MetadataCommand::BeginReplicaMove {
+                tablet_id,
+                source_replica_id,
+                target_node_id,
+            } => self.apply_begin_replica_move(tablet_id, source_replica_id, target_node_id),
+
+            MetadataCommand::FinishReplicaMove {
+                tablet_id,
+                target_replica_id,
+                abort,
+            } => self.apply_finish_replica_move(tablet_id, target_replica_id, abort),
+
+            MetadataCommand::TabletMergeStep {
+                tablet_id,
+                merged_tablet_id,
+                step,
+            } => self.apply_tablet_merge_step(tablet_id, merged_tablet_id, step),
         }
     }
 
@@ -879,6 +945,8 @@ impl MetadataState {
             gc_protections: self.gc_protections.values().copied().collect(),
 
             tablet_splits: self.tablet_splits.values().cloned().collect(),
+            replica_moves: self.replica_moves.values().copied().collect(),
+            tablet_merges: self.tablet_merges.values().cloned().collect(),
 
             request_deduplication: self
                 .request_deduplication
@@ -918,6 +986,8 @@ impl MetadataState {
             gc_safe_point,
             gc_protections,
             tablet_splits,
+            replica_moves,
+            tablet_merges,
             request_deduplication,
             client_sessions,
         } = snapshot;
@@ -1003,21 +1073,10 @@ impl MetadataState {
         }
 
         for retired in retired_replicas {
-            if !state
-                .tablet_ids_by_raft_group
-                .contains_key(&retired.raft_group_id)
-            {
-                return Err(Error::CorruptData(format!(
-                    "metadata snapshot retires replica {} for unknown Raft group {}",
-                    retired.replica_id.0, retired.raft_group_id.0,
-                )));
-            }
-
-            let tablet_id = state.tablet_ids_by_raft_group[&retired.raft_group_id];
-
             if state
-                .desired_placements
-                .get(&tablet_id)
+                .tablet_ids_by_raft_group
+                .get(&retired.raft_group_id)
+                .and_then(|tablet_id| state.desired_placements.get(tablet_id))
                 .is_some_and(|placement| {
                     placement
                         .replicas
@@ -1061,6 +1120,26 @@ impl MetadataState {
                 )));
             }
             state.tablet_splits.insert(split.tablet_id, split);
+        }
+
+        state.replica_moves = replica_moves
+            .into_iter()
+            .map(|replica_move| (replica_move.tablet_id, replica_move))
+            .collect();
+        state.tablet_merges = tablet_merges
+            .into_iter()
+            .map(|merge| (merge.tablet_id, merge))
+            .collect();
+        if let Some(unknown) = state
+            .replica_moves
+            .keys()
+            .chain(state.tablet_merges.keys())
+            .find(|tablet_id| !state.tablets.contains_key(tablet_id))
+        {
+            return Err(Error::CorruptData(format!(
+                "metadata snapshot changes unknown tablet {}",
+                unknown.0
+            )));
         }
 
         for request in request_deduplication {
@@ -1985,6 +2064,9 @@ impl MetadataState {
         let Some(tablet) = self.tablets.get(&tablet_id) else {
             return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTablet(tablet_id));
         };
+        if self.replica_moves.contains_key(&tablet_id) || self.tablet_merge(tablet_id).is_some() {
+            return invalid("tablet is already moving or merging");
+        }
         if let Some(split) = self.tablet_splits.get(&tablet_id) {
             return if split.split_key == split_key {
                 MetadataApplyOutcome::AlreadyApplied
@@ -2079,6 +2161,311 @@ impl MetadataState {
         MetadataApplyOutcome::Applied
     }
 
+    fn apply_begin_replica_move(
+        &mut self,
+        tablet_id: TabletId,
+        source_replica_id: ReplicaId,
+        target_node_id: NodeId,
+    ) -> MetadataApplyOutcome {
+        let Some(mut placement) = self.desired_placements.get(&tablet_id).cloned() else {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTablet(tablet_id));
+        };
+        if let Some(pending) = self.replica_moves.get(&tablet_id) {
+            return if (pending.source_replica_id, pending.target_node_id)
+                == (source_replica_id, target_node_id)
+            {
+                MetadataApplyOutcome::AlreadyApplied
+            } else {
+                invalid("another replica of this tablet is moving")
+            };
+        }
+        if self.tablet_splits.contains_key(&tablet_id) {
+            return invalid("tablet is splitting");
+        }
+        let node_of = |replica_id| {
+            placement
+                .replicas
+                .iter()
+                .find(|replica| replica.replica_id == replica_id)
+                .map(|replica| replica.node_id)
+        };
+        let Some(source_node) = node_of(source_replica_id) else {
+            return invalid("tablet has no such replica to move");
+        };
+        if placement
+            .replicas
+            .iter()
+            .any(|replica| replica.node_id == target_node_id)
+        {
+            return invalid("tablet already has a replica on the target node");
+        }
+        if let Some(merge) = self.tablet_merge(tablet_id) {
+            let keeps = |node_id| {
+                self.desired_placements
+                    .get(&merge.tablet_id)
+                    .is_some_and(|placement| {
+                        placement
+                            .replicas
+                            .iter()
+                            .any(|replica| replica.node_id == node_id)
+                    })
+            };
+            if merge.phase != MergePhase::Preparing
+                || merge.merged_tablet_id != tablet_id
+                || !keeps(target_node_id)
+                || keeps(source_node)
+            {
+                return invalid("tablet is merging");
+            }
+        }
+        let Some(target_replica_id) = self.next_replica_id() else {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::IdentitySpaceExhausted(
+                "replica",
+            ));
+        };
+        placement.configuration_epoch += 1;
+        placement.placement_policy.replication_factor += 1;
+        placement.replicas.push(DesiredReplica {
+            replica_id: target_replica_id,
+            node_id: target_node_id,
+            role: DesiredReplicaRole::Voter,
+        });
+        placement.replicas.sort_by_key(|replica| replica.replica_id);
+        let outcome = self.apply_desired_placement(placement);
+        if outcome == MetadataApplyOutcome::Applied {
+            self.replica_moves.insert(
+                tablet_id,
+                ReplicaMove {
+                    tablet_id,
+                    source_replica_id,
+                    target_replica_id,
+                    target_node_id,
+                },
+            );
+        }
+        outcome
+    }
+
+    fn apply_finish_replica_move(
+        &mut self,
+        tablet_id: TabletId,
+        target_replica_id: ReplicaId,
+        abort: bool,
+    ) -> MetadataApplyOutcome {
+        let (Some(pending), Some(mut placement)) = (
+            self.replica_moves
+                .get(&tablet_id)
+                .copied()
+                .filter(|pending| pending.target_replica_id == target_replica_id),
+            self.desired_placements.get(&tablet_id).cloned(),
+        ) else {
+            return MetadataApplyOutcome::AlreadyApplied;
+        };
+        let removed = if abort {
+            target_replica_id
+        } else {
+            pending.source_replica_id
+        };
+        placement.configuration_epoch += 1;
+        placement.placement_policy.replication_factor -= 1;
+        placement
+            .replicas
+            .retain(|replica| replica.replica_id != removed);
+        let remaining = placement
+            .replicas
+            .iter()
+            .map(|replica| replica.node_id)
+            .collect::<BTreeSet<_>>();
+        placement
+            .placement_policy
+            .preferred_leader_nodes
+            .retain(|node_id| remaining.contains(node_id));
+        let outcome = self.apply_desired_placement(placement);
+        if outcome == MetadataApplyOutcome::Applied {
+            self.replica_moves.remove(&tablet_id);
+        }
+        outcome
+    }
+
+    fn placement_nodes(&self, tablet_id: TabletId) -> BTreeSet<NodeId> {
+        self.desired_placements
+            .get(&tablet_id)
+            .into_iter()
+            .flat_map(|placement| &placement.replicas)
+            .map(|replica| replica.node_id)
+            .collect()
+    }
+
+    fn apply_tablet_merge_step(
+        &mut self,
+        tablet_id: TabletId,
+        merged_tablet_id: TabletId,
+        step: MergeStep,
+    ) -> MetadataApplyOutcome {
+        if step == MergeStep::Begin {
+            return self.apply_begin_tablet_merge(tablet_id, merged_tablet_id);
+        }
+        let nodes = self.placement_nodes(tablet_id);
+        let aligned = nodes == self.placement_nodes(merged_tablet_id)
+            && !self.replica_moves.contains_key(&merged_tablet_id);
+        let Some(merge) = self
+            .tablet_merges
+            .get_mut(&tablet_id)
+            .filter(|merge| merge.merged_tablet_id == merged_tablet_id)
+        else {
+            return MetadataApplyOutcome::AlreadyApplied;
+        };
+        let node_id = match (step, merge.phase) {
+            (MergeStep::Ready(node_id), MergePhase::Preparing) if aligned => node_id,
+            (MergeStep::Sealed(node_id), MergePhase::Sealing)
+            | (MergeStep::Absorbed(node_id), MergePhase::Merged) => node_id,
+            (MergeStep::Abort, MergePhase::Preparing) => {
+                self.tablet_merges.remove(&tablet_id);
+                return MetadataApplyOutcome::Applied;
+            }
+            (MergeStep::Abort, MergePhase::Sealing) => {
+                merge.phase = MergePhase::Aborting;
+                return MetadataApplyOutcome::Applied;
+            }
+            (MergeStep::Aborted, MergePhase::Aborting) => {
+                let epoch = merge.merged_epoch + 2;
+                self.tablet_merges.remove(&tablet_id);
+                if let Some(merged) = self.tablets.get_mut(&merged_tablet_id) {
+                    merged.tablet_epoch = epoch;
+                }
+                return MetadataApplyOutcome::Applied;
+            }
+            _ => return invalid("tablet merge is in another phase"),
+        };
+        if !nodes.contains(&node_id) {
+            return invalid("node does not hold the merging tablets");
+        }
+        let Err(at) = merge.acknowledged.binary_search(&node_id) else {
+            return MetadataApplyOutcome::AlreadyApplied;
+        };
+        merge.acknowledged.insert(at, node_id);
+        if merge.acknowledged.len() < nodes.len() {
+            return MetadataApplyOutcome::Applied;
+        }
+        merge.acknowledged.clear();
+        match merge.phase {
+            MergePhase::Preparing => merge.phase = MergePhase::Sealing,
+            MergePhase::Sealing => {
+                merge.phase = MergePhase::Merged;
+                self.publish_tablet_merge(tablet_id, merged_tablet_id);
+            }
+            MergePhase::Merged | MergePhase::Aborting => {
+                self.tablet_merges.remove(&tablet_id);
+            }
+        }
+        MetadataApplyOutcome::Applied
+    }
+
+    fn apply_begin_tablet_merge(
+        &mut self,
+        tablet_id: TabletId,
+        merged_tablet_id: TabletId,
+    ) -> MetadataApplyOutcome {
+        if self
+            .tablet_merges
+            .get(&tablet_id)
+            .is_some_and(|merge| merge.merged_tablet_id == merged_tablet_id)
+        {
+            return MetadataApplyOutcome::AlreadyApplied;
+        }
+        let (Some(tablet), Some(merged)) = (
+            self.tablets.get(&tablet_id),
+            self.tablets.get(&merged_tablet_id),
+        ) else {
+            return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTablet(
+                merged_tablet_id,
+            ));
+        };
+        let (
+            PartitionSpec::Range { start_key, end_key },
+            PartitionSpec::Range {
+                start_key: boundary,
+                end_key: merged_end,
+            },
+        ) = (&tablet.partition, &merged.partition)
+        else {
+            return invalid("only range tablets merge");
+        };
+        let settled = |tablet_id| {
+            !self.tablet_is_changing(tablet_id)
+                && self
+                    .desired_placements
+                    .get(&tablet_id)
+                    .is_some_and(|placement| {
+                        placement.replicas.iter().all(|replica| {
+                            replica.role == DesiredReplicaRole::Voter
+                                && self
+                                    .nodes
+                                    .get(&replica.node_id)
+                                    .is_some_and(|node| node.lifecycle == NodeLifecycle::Active)
+                        })
+                    })
+        };
+        if tablet.table_id != merged.table_id
+            || end_key.is_empty()
+            || end_key != boundary
+            || !settled(tablet_id)
+            || !settled(merged_tablet_id)
+            || self.placement_nodes(tablet_id).len() != self.placement_nodes(merged_tablet_id).len()
+        {
+            return invalid("tablets cannot merge");
+        }
+        let merge = TabletMerge {
+            tablet_id,
+            merged_tablet_id,
+            merged_raft_group_id: merged.raft_group_id,
+            merged_epoch: merged.tablet_epoch,
+            epoch: tablet.tablet_epoch,
+            start_key: start_key.clone(),
+            boundary: boundary.clone(),
+            end_key: merged_end.clone(),
+            phase: MergePhase::Preparing,
+            acknowledged: Vec::new(),
+        };
+        self.tablet_merges.insert(tablet_id, merge);
+        MetadataApplyOutcome::Applied
+    }
+
+    fn publish_tablet_merge(&mut self, tablet_id: TabletId, merged_tablet_id: TabletId) {
+        let (Some(merged), Some(placement)) = (
+            self.tablets.remove(&merged_tablet_id),
+            self.desired_placements.remove(&merged_tablet_id),
+        ) else {
+            return;
+        };
+        self.tablet_ids_by_raft_group.remove(&merged.raft_group_id);
+        for replica in &placement.replicas {
+            self.retired_replicas.insert(
+                (merged.raft_group_id, replica.replica_id),
+                RetiredReplicaLifetime {
+                    raft_group_id: merged.raft_group_id,
+                    replica_id: replica.replica_id,
+                    desired_configuration_epoch: placement.configuration_epoch,
+                    removed_conf_state_version: 1,
+                    removal_index: 1,
+                    removal_term: 1,
+                },
+            );
+        }
+        if let Some(tablet) = self.tablets.get_mut(&tablet_id) {
+            tablet.tablet_epoch += 1;
+            tablet.partition = match (&tablet.partition, merged.partition) {
+                (PartitionSpec::Range { start_key, .. }, PartitionSpec::Range { end_key, .. }) => {
+                    PartitionSpec::Range {
+                        start_key: start_key.clone(),
+                        end_key,
+                    }
+                }
+                (partition, _) => partition.clone(),
+            };
+        }
+    }
+
     fn apply_desired_placement(
         &mut self,
         placement: DesiredReplicaPlacement,
@@ -2104,12 +2491,6 @@ impl MetadataState {
             .is_some_and(|existing| existing == &placement)
         {
             return MetadataApplyOutcome::AlreadyApplied;
-        }
-
-        if self.tablet_splits.contains_key(&placement.tablet_id) {
-            return MetadataApplyOutcome::Rejected(MetadataRejection::InvalidCommand(
-                "tablet placement cannot change while the tablet is splitting".to_string(),
-            ));
         }
 
         for replica in &placement.replicas {
@@ -2533,6 +2914,10 @@ fn locality_gain(
             .as_deref()
             .is_some_and(|value| !racks.contains(value)),
     )
+}
+
+fn invalid(reason: &str) -> MetadataApplyOutcome {
+    MetadataApplyOutcome::Rejected(MetadataRejection::InvalidCommand(reason.to_string()))
 }
 
 /// Return whether two half-open ranges overlap. Empty starts/ends represent

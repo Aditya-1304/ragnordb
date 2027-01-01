@@ -68,6 +68,9 @@ message MetadataCommand {
         UpdateGcProtection update_gc_protection = 21;
         TabletSplit begin_tablet_split = 22;
         FinishTabletSplit finish_tablet_split = 23;
+        ReplicaMove begin_replica_move = 24;
+        FinishReplicaMove finish_replica_move = 25;
+        TabletMergeStep tablet_merge_step = 26;
     }
 }
 
@@ -76,6 +79,39 @@ message TabletSplit {
     bytes split_key = 2;
     ragnordb.ids.TabletId child_tablet_id = 3;
     ragnordb.ids.RaftGroupId child_raft_group_id = 4;
+}
+
+message ReplicaMove {
+    ragnordb.ids.TabletId tablet_id = 1;
+    uint64 source_replica_id = 2;
+    uint64 target_replica_id = 3;
+    uint64 target_node_id = 4;
+}
+
+message FinishReplicaMove {
+    ragnordb.ids.TabletId tablet_id = 1;
+    uint64 target_replica_id = 2;
+    bool abort = 3;
+}
+
+message TabletMergeStep {
+    ragnordb.ids.TabletId tablet_id = 1;
+    ragnordb.ids.TabletId merged_tablet_id = 2;
+    uint32 step = 3;
+    uint64 node_id = 4;
+}
+
+message TabletMerge {
+    ragnordb.ids.TabletId tablet_id = 1;
+    ragnordb.ids.TabletId merged_tablet_id = 2;
+    ragnordb.ids.RaftGroupId merged_raft_group_id = 3;
+    uint64 merged_epoch = 4;
+    uint64 epoch = 5;
+    bytes start_key = 6;
+    bytes boundary = 7;
+    bytes end_key = 8;
+    uint32 phase = 9;
+    repeated uint64 acknowledged_nodes = 10;
 }
 
 message FinishTabletSplit {
@@ -351,6 +387,8 @@ message MetadataSnapshot {
     uint64 gc_safe_point = 13;
     repeated GcProtection gc_protections = 14;
     repeated TabletSplit tablet_splits = 15;
+    repeated ReplicaMove replica_moves = 16;
+    repeated TabletMerge tablet_merges = 17;
 }
 
 message GcProtection {

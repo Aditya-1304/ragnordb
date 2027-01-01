@@ -70,7 +70,7 @@ fn compaction_reclaims_only_superseded_versions_below_the_safe_point() {
     }
     store.advance_gc_safe_point(Timestamp(40));
     store.advance_gc_safe_point(Timestamp(1));
-    owner.0.compact().unwrap();
+    owner.0.compact(None).unwrap();
 
     let tables = lock(&owner.0.state).tables.clone();
     assert_eq!(tables.len(), 1);

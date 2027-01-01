@@ -8,6 +8,7 @@ mod table;
 pub(crate) use compaction::*;
 pub(crate) use flush::*;
 use manifest::*;
+use range::RowBounds;
 pub use range::TabletRange;
 pub use store::*;
 pub use table::*;

@@ -104,6 +104,7 @@ impl TabletRpcClient {
                 generation: 0,
                 tables: BTreeMap::new(),
                 routes_by_tablet: BTreeMap::new(),
+                start_keys: BTreeMap::new(),
             }))),
             route_cache: Arc::new(RwLock::new(TabletRouteCache::new())),
         }
@@ -220,6 +221,11 @@ impl TabletRpcClient {
                 }
                 Err(error) if is_retryable_tablet_error(&error) => {
                     attempt = attempt.saturating_add(1);
+                    maybe_applied |= matches!(
+                        error,
+                        Error::ProposalUnavailable { .. } | Error::TabletUnavailable { .. }
+                    );
+                    let error = self.stale_if_merged(&current_route, error);
                     self.update_route_after_error(&mut current_route, target_replica, &error);
                     if matches!(error, Error::StaleTabletEpoch { .. }) {
                         let Some(refreshed) = self.route_for_command(
@@ -246,10 +252,6 @@ impl TabletRpcClient {
                         attempted_replicas
                             .retain(|(group_id, _)| *group_id != current_route.raft_group_id);
                     }
-                    maybe_applied |= matches!(
-                        error,
-                        Error::ProposalUnavailable { .. } | Error::TabletUnavailable { .. }
-                    );
                     last_error = Some(error);
                     let backoff = retry_backoff(
                         attempt,
@@ -378,8 +380,10 @@ impl TabletRpcClient {
                 Ok(None) => return Ok(None),
                 Err(error) if is_retryable_tablet_error(&error) => {
                     attempt = attempt.saturating_add(1);
-                    if let Error::StaleTabletEpoch { current_epoch, .. } = error
-                        && current_epoch != 0
+                    if let Some(route) = self.route_after_merge(current_route.tablet_id) {
+                        current_route = route;
+                    } else if let Error::StaleTabletEpoch { current_epoch, .. } = error
+                        && current_epoch > current_route.tablet_epoch
                     {
                         current_route.tablet_epoch = current_epoch;
                         request.tablet_epoch = current_epoch;
@@ -480,6 +484,7 @@ impl TabletRpcClient {
                     return Ok(row);
                 }
                 Err(error) => {
+                    let error = self.stale_if_merged(&current_route, error);
                     if !is_retryable_tablet_error(&error) {
                         return Err(error);
                     }
@@ -605,6 +610,7 @@ impl TabletRpcClient {
                     return Ok(status);
                 }
                 Err(error) => {
+                    let error = self.stale_if_merged(&current_route, error);
                     if !is_retryable_tablet_error(&error) {
                         return Err(error);
                     }
@@ -704,6 +710,7 @@ impl TabletRpcClient {
                     return Ok(inspection);
                 }
                 Err(error) => {
+                    let error = self.stale_if_merged(&current_route, error);
                     if !is_retryable_tablet_error(&error) {
                         return Err(error);
                     }
@@ -879,8 +886,11 @@ impl TabletRpcClient {
                     self.record_successful_leader(&current_route, target_replica);
                     return Ok(batch);
                 }
-                Err(error @ Error::StaleTabletEpoch { .. }) => return Err(error),
                 Err(error) if is_retryable_tablet_error(&error) => {
+                    let error = self.stale_if_merged(&current_route, error);
+                    if matches!(error, Error::StaleTabletEpoch { .. }) {
+                        return Err(error);
+                    }
                     attempt = attempt.saturating_add(1);
                     self.update_route_after_error(&mut current_route, target_replica, &error);
                     last_error = Some(error);

@@ -268,7 +268,9 @@ impl TabletLifecycleManager {
             }
             let identity = RaftReplicaIdentity::new(record.raft_group_id, record.replica_id)
                 .map_err(|source| Error::Configuration(source.to_string()))?;
-            if self.recovered.replica(identity).is_none() {
+            if self.recovered.replica(identity).is_none()
+                || state.is_replica_retired(record.raft_group_id, record.replica_id)
+            {
                 continue;
             }
             let desired_contains_lifetime =
@@ -320,6 +322,7 @@ impl TabletLifecycleManager {
                         end_key: end_key.clone(),
                         epoch: descriptor.tablet_epoch,
                         epoch_session: TABLET_EPOCH_SESSION,
+                        exact: state.tablet_merge(descriptor.tablet_id).is_some(),
                     },
                 );
             }

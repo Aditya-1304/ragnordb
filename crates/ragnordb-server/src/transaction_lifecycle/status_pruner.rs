@@ -30,7 +30,7 @@ fn prune_statuses_once(
         return Ok(());
     }
     let mut prune_below = floor;
-    let mut resolved_tablet_ids = Vec::new();
+    let mut resolved_tablet_ids = gateway.merged_away_tablets();
     let mut complete = true;
     let mut first_error = None;
     let mut after = None;

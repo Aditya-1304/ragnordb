@@ -38,7 +38,7 @@ pub struct TabletCommandBatchEnvelope {
 pub struct TabletCommand {
     #[prost(
         oneof = "tablet_command::Command",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
     )]
     pub command: ::core::option::Option<tablet_command::Command>,
 }
@@ -70,6 +70,8 @@ pub mod tablet_command {
         PruneTransactionStatuses(super::PruneTransactionStatuses),
         #[prost(message, tag = "12")]
         SplitTablet(super::SplitTablet),
+        #[prost(message, tag = "13")]
+        MergeTablet(super::MergeTablet),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -139,6 +141,38 @@ pub struct SplitTablet {
     pub child_raft_group_id: u64,
     #[prost(uint64, repeated, tag = "3")]
     pub voters: ::prost::alloc::vec::Vec<u64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MergeTablet {
+    #[prost(oneof = "merge_tablet::Step", tags = "1, 2, 3")]
+    pub step: ::core::option::Option<merge_tablet::Step>,
+}
+/// Nested message and enum types in `MergeTablet`.
+pub mod merge_tablet {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Step {
+        #[prost(uint64, tag = "1")]
+        SealIntoTabletId(u64),
+        #[prost(uint64, tag = "2")]
+        UnsealAtEpoch(u64),
+        #[prost(message, tag = "3")]
+        Absorb(super::AbsorbTablet),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AbsorbTablet {
+    #[prost(uint64, tag = "1")]
+    pub raft_group_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub start_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub boundary: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "5")]
+    pub end_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "6")]
+    pub read_floor: u64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PruneTransactionStatuses {

@@ -160,6 +160,7 @@ impl TabletLifecycleManager {
         identity: RaftReplicaIdentity,
     ) -> Result<()> {
         let bootstrap = self.durable_bootstrap(identity)?;
+        let owns_bootstrap = bootstrap.is_some();
 
         if let Some(bootstrap) = &bootstrap
             && self
@@ -210,10 +211,16 @@ impl TabletLifecycleManager {
         // Detach the host proxy before dropping the runtime so no scheduler
         // turn can race with reactor shutdown.
         drop(self.runtimes.remove(&identity));
-        self.tablet_handles
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&identity.raft_group_id);
+        if !self
+            .runtimes
+            .keys()
+            .any(|live| live.raft_group_id == identity.raft_group_id)
+        {
+            self.tablet_handles
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&identity.raft_group_id);
+        }
 
         if let Some(mut writer) = self.writers.remove(&identity) {
             writer
@@ -237,12 +244,14 @@ impl TabletLifecycleManager {
                 reason: format!("remove tombstoned tablet snapshots: {source}"),
             })?;
 
-        self.bootstraps.remove(&identity.raft_group_id);
-        self.bootstrap_store
-            .remove_durable_bootstrap(identity.raft_group_id)
-            .map_err(|source| Error::RecoveryFailed {
-                reason: format!("remove tombstoned tablet bootstrap: {source}"),
-            })?;
+        if owns_bootstrap {
+            self.bootstraps.remove(&identity.raft_group_id);
+            self.bootstrap_store
+                .remove_durable_bootstrap(identity.raft_group_id)
+                .map_err(|source| Error::RecoveryFailed {
+                    reason: format!("remove tombstoned tablet bootstrap: {source}"),
+                })?;
+        }
         Ok(())
     }
 
@@ -250,11 +259,13 @@ impl TabletLifecycleManager {
         &self,
         identity: RaftReplicaIdentity,
     ) -> Result<Option<RaftGroupBootstrap>> {
-        load_durable_group_bootstrap(&self.bootstrap_store, identity.raft_group_id).map_err(
-            |source| Error::RecoveryFailed {
+        let bootstrap = load_durable_group_bootstrap(&self.bootstrap_store, identity.raft_group_id)
+            .map_err(|source| Error::RecoveryFailed {
                 reason: source.to_string(),
-            },
-        )
+            })?;
+        Ok(bootstrap.filter(|bootstrap| {
+            bootstrap.replica_on_node(self.config.node_id) == Some(identity.replica_id)
+        }))
     }
 
     fn ensure_tombstone_writer(
@@ -345,12 +356,17 @@ impl TabletLifecycleManager {
             };
             if self.registry.record(key)?.is_some()
                 && !metadata_state.is_replica_retired(key.raft_group_id, key.replica_id)
-                && self.conf_state_proves_removed(identity)
+                && (self.conf_state_proves_removed(identity)
+                    || self
+                        .joins
+                        .record(identity.raft_group_id, identity.replica_id)?
+                        .is_some_and(|join| join.lifecycle == JoiningReplicaLifecycle::Removed))
             {
                 // Removal may already be committed locally while the
                 // metadata retirement command is still outstanding. Keep the
                 // durable recovery image until another active metadata
                 // replica publishes that exact proof.
+                self.ensure_tombstone_writer(host, identity, false)?;
                 continue;
             }
             if let Some(record) = self.registry.record(key)?
@@ -362,14 +378,6 @@ impl TabletLifecycleManager {
                 )
                 && metadata_state.is_replica_retired(key.raft_group_id, key.replica_id)
             {
-                if !self.conf_state_proves_removed(identity) {
-                    return Err(Error::RecoveryFailed {
-                        reason: format!(
-                            "retired local replica {:?} has no durable ConfState removal proof",
-                            identity
-                        ),
-                    });
-                }
                 if record.lifecycle != ReplicaLifecycle::Tombstoned {
                     self.registry.mark_destroying(key)?;
                     self.registry.mark_tombstoned(key)?;

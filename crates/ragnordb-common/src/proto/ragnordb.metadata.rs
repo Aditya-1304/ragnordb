@@ -26,7 +26,7 @@ pub struct MetadataCommand {
     pub logical_command_id: ::core::option::Option<super::ids::LogicalCommandId>,
     #[prost(
         oneof = "metadata_command::Command",
-        tags = "2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
+        tags = "2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
     )]
     pub command: ::core::option::Option<metadata_command::Command>,
 }
@@ -85,6 +85,12 @@ pub mod metadata_command {
         BeginTabletSplit(super::TabletSplit),
         #[prost(message, tag = "23")]
         FinishTabletSplit(super::FinishTabletSplit),
+        #[prost(message, tag = "24")]
+        BeginReplicaMove(super::ReplicaMove),
+        #[prost(message, tag = "25")]
+        FinishReplicaMove(super::FinishReplicaMove),
+        #[prost(message, tag = "26")]
+        TabletMergeStep(super::TabletMergeStep),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -97,6 +103,60 @@ pub struct TabletSplit {
     pub child_tablet_id: ::core::option::Option<super::ids::TabletId>,
     #[prost(message, optional, tag = "4")]
     pub child_raft_group_id: ::core::option::Option<super::ids::RaftGroupId>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ReplicaMove {
+    #[prost(message, optional, tag = "1")]
+    pub tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(uint64, tag = "2")]
+    pub source_replica_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub target_replica_id: u64,
+    #[prost(uint64, tag = "4")]
+    pub target_node_id: u64,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct FinishReplicaMove {
+    #[prost(message, optional, tag = "1")]
+    pub tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(uint64, tag = "2")]
+    pub target_replica_id: u64,
+    #[prost(bool, tag = "3")]
+    pub abort: bool,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct TabletMergeStep {
+    #[prost(message, optional, tag = "1")]
+    pub tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(message, optional, tag = "2")]
+    pub merged_tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(uint32, tag = "3")]
+    pub step: u32,
+    #[prost(uint64, tag = "4")]
+    pub node_id: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TabletMerge {
+    #[prost(message, optional, tag = "1")]
+    pub tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(message, optional, tag = "2")]
+    pub merged_tablet_id: ::core::option::Option<super::ids::TabletId>,
+    #[prost(message, optional, tag = "3")]
+    pub merged_raft_group_id: ::core::option::Option<super::ids::RaftGroupId>,
+    #[prost(uint64, tag = "4")]
+    pub merged_epoch: u64,
+    #[prost(uint64, tag = "5")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub start_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub boundary: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    pub end_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "9")]
+    pub phase: u32,
+    #[prost(uint64, repeated, tag = "10")]
+    pub acknowledged_nodes: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct FinishTabletSplit {
@@ -450,6 +510,10 @@ pub struct MetadataSnapshot {
     pub gc_protections: ::prost::alloc::vec::Vec<GcProtection>,
     #[prost(message, repeated, tag = "15")]
     pub tablet_splits: ::prost::alloc::vec::Vec<TabletSplit>,
+    #[prost(message, repeated, tag = "16")]
+    pub replica_moves: ::prost::alloc::vec::Vec<ReplicaMove>,
+    #[prost(message, repeated, tag = "17")]
+    pub tablet_merges: ::prost::alloc::vec::Vec<TabletMerge>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GcProtection {

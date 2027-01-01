@@ -266,19 +266,12 @@ impl NodeSnapshotTransport {
             .routes
             .write()
             .map_err(|_| io::Error::other("snapshot route registry lock is poisoned"))?;
-        let Some(route) = routes.get(&raft_group_id) else {
-            return Ok(());
-        };
-        if route.local_replica_id != local_replica_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "snapshot route for Raft group {} belongs to replica {}, not {}",
-                    raft_group_id.0, route.local_replica_id.0, local_replica_id.0
-                ),
-            ));
+        if routes
+            .get(&raft_group_id)
+            .is_some_and(|route| route.local_replica_id == local_replica_id)
+        {
+            routes.remove(&raft_group_id);
         }
-        routes.remove(&raft_group_id);
         Ok(())
     }
 

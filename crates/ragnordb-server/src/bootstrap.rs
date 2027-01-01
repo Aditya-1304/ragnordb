@@ -389,6 +389,8 @@ mod tests {
             snapshot_interval_entries: 100_000,
             snapshot_interval_bytes: 256 * 1024 * 1024,
             tablet_split_bytes: crate::config::DEFAULT_TABLET_SPLIT_BYTES,
+            tablet_merge_bytes: 0,
+            tablet_rebalance: false,
             snapshot_min_elapsed_ms: 300_000,
             max_snapshot_file_bytes: 512 * 1024 * 1024,
             snapshot_chunk_bytes: 1024 * 1024,

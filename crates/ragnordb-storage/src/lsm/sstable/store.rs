@@ -59,7 +59,7 @@ impl TableStore {
             .name("ragnordb-compaction".to_string())
             .spawn(move || {
                 for files in compaction_tasks {
-                    if let Err(error) = files.compact() {
+                    if let Err(error) = files.compact(None) {
                         lock(&files.state).error = Some(error.to_string());
                     }
                 }
@@ -114,6 +114,7 @@ impl TableStore {
             publication: Mutex::new(()),
             compaction: Mutex::new(()),
             pending: Mutex::default(),
+            staged: Mutex::default(),
         });
         lock(&self.tablets).insert(
             (identity.raft_group_id, identity.replica_id),

@@ -285,6 +285,8 @@ pub struct ReplicatedTabletStatus {
     pub applied_index: u64,
     pub applied_term: u64,
     pub snapshot_index: u64,
+    pub tablet_epoch: u64,
+    pub absorbed_index: u64,
     pub snapshot_term: u64,
     pub uncommitted_bytes: usize,
     pub replication_inflight_bytes: usize,

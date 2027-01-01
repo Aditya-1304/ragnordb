@@ -37,9 +37,21 @@ impl ReplicatedTabletHandle {
         let _ = self.requests.try_send(HostRequest::Campaign);
     }
 
-    pub(crate) fn split(
+    pub(crate) fn flush(&self) {
+        let _ = self.requests.try_send(HostRequest::Flush);
+    }
+
+    pub(crate) fn transfer_leader(&self, target: ReplicaId) {
+        if let Ok(target) = target.to_raft() {
+            let _ = self
+                .requests
+                .try_send(HostRequest::TransferLeader { target });
+        }
+    }
+
+    pub(crate) fn change_topology(
         &self,
-        split: ragnordb_common::command_codec::SplitTablet,
+        command: TabletCommand,
         tablet_epoch: u64,
         timeout: Duration,
     ) -> Result<()> {
@@ -48,16 +60,16 @@ impl ReplicatedTabletHandle {
         };
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
-            .try_send(HostRequest::Split {
-                split,
+            .try_send(HostRequest::Topology {
+                command,
                 tablet_epoch,
                 reply,
                 deadline: Instant::now() + timeout,
             })
-            .map_err(|_| unavailable("tablet did not admit the split"))?;
+            .map_err(|_| unavailable("tablet did not admit the change"))?;
         response
             .recv_timeout(timeout)
-            .map_err(|_| unavailable("tablet split deadline elapsed"))?
+            .map_err(|_| unavailable("tablet change deadline elapsed"))?
             .map(|_| ())
     }
 

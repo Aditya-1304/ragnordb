@@ -138,7 +138,10 @@ where
             return Ok(());
         };
 
-        if !snapshot_policy.is_due(frontier.index, *last_snapshot_index, *last_snapshot_at) {
+        let absorbed = tablet.state_machine().absorbed_index();
+        if absorbed <= *last_snapshot_index
+            && !snapshot_policy.is_due(frontier.index, *last_snapshot_index, *last_snapshot_at)
+        {
             return Ok(());
         }
         if snapshot_endpoint.is_sending() {
@@ -180,7 +183,8 @@ where
             let raft = ready_loop.raft();
             let since = snapshot_policy
                 .configuration_since(raft.conf_state().version, frontier.index)
-                .max(*last_snapshot_index + 1);
+                .max(*last_snapshot_index + 1)
+                .max(absorbed);
             let staged = store.stage_tables();
             let Some(checkpoint) = tablet
                 .state_machine_mut()

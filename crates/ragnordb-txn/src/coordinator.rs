@@ -24,6 +24,8 @@ use crate::{
     CommitTimestampAllocator, Transaction, TransactionReadSpan, status::TransactionStatusLocation,
 };
 
+const ROUTE_SETTLE_ROUNDS: usize = 5;
+
 /// Canonical logical identity for one transaction mutation or read key.
 ///
 /// The encoded row key is the logical identity; it is deliberately not a
@@ -593,6 +595,7 @@ impl DistributedTransactionCoordinator {
         }
 
         let mut route_refreshes = 0;
+        self.settle_participant_routes(refresher)?;
         let mut plan = self.plan_rollback()?;
         let (primary_outcome, secondary_outcomes) = loop {
             let primary_outcome = loop {
@@ -734,7 +737,50 @@ impl DistributedTransactionCoordinator {
             })?)?;
         }
         *route_refreshes += 1;
-        Ok(())
+        self.settle_participant_routes(refresher)
+    }
+
+    fn settle_participant_routes<R>(&mut self, refresher: &mut R) -> Result<()>
+    where
+        R: ParticipantRouteRefresher,
+    {
+        for _ in 0..ROUTE_SETTLE_ROUNDS {
+            let mut by_tablet = BTreeMap::new();
+            let mut mixed = BTreeMap::new();
+            for route in self.participant_routes.values() {
+                let first = *by_tablet.entry(route.tablet_id).or_insert(*route);
+                if first != *route {
+                    let oldest = mixed.entry(route.tablet_id).or_insert(first);
+                    if route.tablet_epoch < oldest.tablet_epoch {
+                        *oldest = *route;
+                    }
+                }
+            }
+            if mixed.is_empty() {
+                return Ok(());
+            }
+            let mut refreshed = Vec::new();
+            for (id, route) in &self.participant_routes {
+                if let Some(oldest) = mixed.get(&route.tablet_id) {
+                    refreshed.push((
+                        id.clone(),
+                        refresher.refresh_participant_route(id, *oldest)?,
+                    ));
+                }
+            }
+            for (id, route) in refreshed {
+                if id.as_key() == self.primary_key() {
+                    self.set_status_route(route)?;
+                }
+                self.participant_routes.insert(id, route);
+            }
+        }
+        Err(Error::TabletUnavailable {
+            reason: format!(
+                "participant routes of transaction {} are still changing",
+                self.transaction.id().0
+            ),
+        })
     }
 
     /// Resolve every logical mutation in a rejected batch against the current
@@ -839,6 +885,7 @@ impl DistributedTransactionCoordinator {
         }
 
         let mut route_refreshes = 0;
+        self.settle_participant_routes(refresher)?;
         let mut plan = self.plan_commit(timestamp_manager)?;
         let primary_outcome = loop {
             match dispatcher.dispatch_primary(&plan) {
@@ -966,7 +1013,7 @@ impl DistributedTransactionCoordinator {
             })?)?;
         }
         *route_refreshes += 1;
-        Ok(())
+        self.settle_participant_routes(refresher)
     }
 
     fn commit_outcome_unknown(
@@ -1042,6 +1089,7 @@ impl DistributedTransactionCoordinator {
         let mut route_refreshes = 0;
         let mut any_batch_dispatched = false;
         loop {
+            self.settle_participant_routes(refresher)?;
             let mut batches = self.plan_prewrite(ttl_ms)?;
             crate::prewrite::preflight_prewrite_commands(
                 self,

@@ -172,6 +172,173 @@ pub enum MetadataCommand {
         tablet_id: TabletId,
         child_tablet_id: TabletId,
     },
+
+    BeginReplicaMove {
+        tablet_id: TabletId,
+        source_replica_id: ReplicaId,
+        target_node_id: NodeId,
+    },
+
+    FinishReplicaMove {
+        tablet_id: TabletId,
+        target_replica_id: ReplicaId,
+        abort: bool,
+    },
+
+    TabletMergeStep {
+        tablet_id: TabletId,
+        merged_tablet_id: TabletId,
+        step: MergeStep,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStep {
+    Begin,
+    Ready(NodeId),
+    Sealed(NodeId),
+    Absorbed(NodeId),
+    Abort,
+    Aborted,
+}
+
+impl MergeStep {
+    fn to_wire(self) -> (u32, u64) {
+        match self {
+            Self::Begin => (1, 0),
+            Self::Ready(node) => (2, node.0),
+            Self::Sealed(node) => (3, node.0),
+            Self::Absorbed(node) => (4, node.0),
+            Self::Abort => (5, 0),
+            Self::Aborted => (6, 0),
+        }
+    }
+
+    fn from_wire(step: u32, node: u64) -> Option<Self> {
+        let node = NodeId(node);
+        Some(match step {
+            1 => Self::Begin,
+            2 => Self::Ready(node),
+            3 => Self::Sealed(node),
+            4 => Self::Absorbed(node),
+            5 => Self::Abort,
+            6 => Self::Aborted,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergePhase {
+    Preparing = 1,
+    Sealing = 2,
+    Merged = 3,
+    Aborting = 4,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabletMerge {
+    pub tablet_id: TabletId,
+    pub merged_tablet_id: TabletId,
+    pub merged_raft_group_id: RaftGroupId,
+    pub merged_epoch: u64,
+    pub epoch: u64,
+    pub start_key: Vec<u8>,
+    pub boundary: Vec<u8>,
+    pub end_key: Vec<u8>,
+    pub phase: MergePhase,
+    pub acknowledged: Vec<NodeId>,
+}
+
+impl TabletMerge {
+    fn to_proto(&self) -> metadata::TabletMerge {
+        metadata::TabletMerge {
+            tablet_id: Some(self.tablet_id.to_proto()),
+            merged_tablet_id: Some(self.merged_tablet_id.to_proto()),
+            merged_raft_group_id: Some(self.merged_raft_group_id.to_proto()),
+            merged_epoch: self.merged_epoch,
+            epoch: self.epoch,
+            start_key: self.start_key.clone(),
+            boundary: self.boundary.clone(),
+            end_key: self.end_key.clone(),
+            phase: self.phase as u32,
+            acknowledged_nodes: self.acknowledged.iter().map(|node| node.0).collect(),
+        }
+    }
+
+    fn from_proto(proto: metadata::TabletMerge) -> Result<Self, MetadataCommandCodecError> {
+        let phase = match proto.phase {
+            1 => MergePhase::Preparing,
+            2 => MergePhase::Sealing,
+            3 => MergePhase::Merged,
+            4 => MergePhase::Aborting,
+            _ => return Err(MetadataCommandCodecError::MissingField("tablet_merge")),
+        };
+        Ok(Self {
+            tablet_id: TabletId::from_proto(proto.tablet_id.unwrap_or_default()),
+            merged_tablet_id: TabletId::from_proto(proto.merged_tablet_id.unwrap_or_default()),
+            merged_raft_group_id: RaftGroupId::from_proto(
+                proto.merged_raft_group_id.unwrap_or_default(),
+            ),
+            merged_epoch: proto.merged_epoch,
+            epoch: proto.epoch,
+            start_key: proto.start_key,
+            boundary: proto.boundary,
+            end_key: proto.end_key,
+            phase,
+            acknowledged: proto.acknowledged_nodes.into_iter().map(NodeId).collect(),
+        })
+    }
+
+    fn validate(&self) -> Result<(), MetadataCommandCodecError> {
+        if self.tablet_id.0 == 0
+            || self.merged_tablet_id.0 == 0
+            || self.merged_raft_group_id.0 == 0
+            || self.boundary.is_empty()
+        {
+            return Err(MetadataCommandCodecError::MissingField("tablet_merge"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaMove {
+    pub tablet_id: TabletId,
+    pub source_replica_id: ReplicaId,
+    pub target_replica_id: ReplicaId,
+    pub target_node_id: NodeId,
+}
+
+impl ReplicaMove {
+    fn to_proto(self) -> metadata::ReplicaMove {
+        metadata::ReplicaMove {
+            tablet_id: Some(self.tablet_id.to_proto()),
+            source_replica_id: self.source_replica_id.0,
+            target_replica_id: self.target_replica_id.0,
+            target_node_id: self.target_node_id.0,
+        }
+    }
+
+    fn from_proto(proto: metadata::ReplicaMove) -> Self {
+        Self {
+            tablet_id: TabletId::from_proto(proto.tablet_id.unwrap_or_default()),
+            source_replica_id: ReplicaId(proto.source_replica_id),
+            target_replica_id: ReplicaId(proto.target_replica_id),
+            target_node_id: NodeId(proto.target_node_id),
+        }
+    }
+
+    fn validate(&self) -> Result<(), MetadataCommandCodecError> {
+        if self.tablet_id.0 == 0
+            || self.source_replica_id.0 == 0
+            || self.target_replica_id.0 == 0
+            || self.target_node_id.0 == 0
+        {
+            return Err(MetadataCommandCodecError::MissingField("replica_move"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -626,6 +793,8 @@ pub struct MetadataSnapshot {
     pub gc_protections: Vec<MetadataGcProtection>,
 
     pub tablet_splits: Vec<TabletSplit>,
+    pub replica_moves: Vec<ReplicaMove>,
+    pub tablet_merges: Vec<TabletMerge>,
 
     pub request_deduplication: Vec<MetadataRequestDeduplication>,
     pub client_sessions: Vec<MetadataClientSession>,
@@ -872,6 +1041,47 @@ impl MetadataCommand {
                 }
                 Ok(())
             }
+
+            Self::BeginReplicaMove {
+                tablet_id,
+                source_replica_id,
+                target_node_id,
+            } => {
+                if tablet_id.0 == 0 || source_replica_id.0 == 0 || target_node_id.0 == 0 {
+                    return Err(MetadataCommandCodecError::MissingField(
+                        "begin_replica_move",
+                    ));
+                }
+                Ok(())
+            }
+
+            Self::FinishReplicaMove {
+                tablet_id,
+                target_replica_id,
+                ..
+            } => {
+                if tablet_id.0 == 0 || target_replica_id.0 == 0 {
+                    return Err(MetadataCommandCodecError::MissingField(
+                        "finish_replica_move",
+                    ));
+                }
+                Ok(())
+            }
+
+            Self::TabletMergeStep {
+                tablet_id,
+                merged_tablet_id,
+                step,
+            } => {
+                let (code, node) = step.to_wire();
+                if tablet_id.0 == 0
+                    || merged_tablet_id.0 == 0
+                    || (2..=4).contains(&code) && node == 0
+                {
+                    return Err(MetadataCommandCodecError::MissingField("tablet_merge_step"));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1036,6 +1246,41 @@ impl MetadataCommand {
                 tablet_id: Some(tablet_id.to_proto()),
                 child_tablet_id: Some(child_tablet_id.to_proto()),
             }),
+
+            Self::BeginReplicaMove {
+                tablet_id,
+                source_replica_id,
+                target_node_id,
+            } => Command::BeginReplicaMove(metadata::ReplicaMove {
+                tablet_id: Some(tablet_id.to_proto()),
+                source_replica_id: source_replica_id.0,
+                target_replica_id: 0,
+                target_node_id: target_node_id.0,
+            }),
+
+            Self::FinishReplicaMove {
+                tablet_id,
+                target_replica_id,
+                abort,
+            } => Command::FinishReplicaMove(metadata::FinishReplicaMove {
+                tablet_id: Some(tablet_id.to_proto()),
+                target_replica_id: target_replica_id.0,
+                abort: *abort,
+            }),
+
+            Self::TabletMergeStep {
+                tablet_id,
+                merged_tablet_id,
+                step,
+            } => {
+                let (step, node_id) = step.to_wire();
+                Command::TabletMergeStep(metadata::TabletMergeStep {
+                    tablet_id: Some(tablet_id.to_proto()),
+                    merged_tablet_id: Some(merged_tablet_id.to_proto()),
+                    step,
+                    node_id,
+                })
+            }
         };
 
         metadata::MetadataCommand {
@@ -1196,6 +1441,27 @@ impl MetadataCommand {
             Some(Command::FinishTabletSplit(command)) => Self::FinishTabletSplit {
                 tablet_id: TabletId::from_proto(command.tablet_id.unwrap_or_default()),
                 child_tablet_id: TabletId::from_proto(command.child_tablet_id.unwrap_or_default()),
+            },
+
+            Some(Command::BeginReplicaMove(command)) => Self::BeginReplicaMove {
+                tablet_id: TabletId::from_proto(command.tablet_id.unwrap_or_default()),
+                source_replica_id: ReplicaId(command.source_replica_id),
+                target_node_id: NodeId(command.target_node_id),
+            },
+
+            Some(Command::FinishReplicaMove(command)) => Self::FinishReplicaMove {
+                tablet_id: TabletId::from_proto(command.tablet_id.unwrap_or_default()),
+                target_replica_id: ReplicaId(command.target_replica_id),
+                abort: command.abort,
+            },
+
+            Some(Command::TabletMergeStep(command)) => Self::TabletMergeStep {
+                tablet_id: TabletId::from_proto(command.tablet_id.unwrap_or_default()),
+                merged_tablet_id: TabletId::from_proto(
+                    command.merged_tablet_id.unwrap_or_default(),
+                ),
+                step: MergeStep::from_wire(command.step, command.node_id)
+                    .ok_or(MetadataCommandCodecError::MissingField("tablet_merge_step"))?,
             },
 
             None => {
@@ -1923,6 +2189,8 @@ impl MetadataSnapshot {
                     || self.gc_safe_point.0 != 0
                     || !self.gc_protections.is_empty()
                     || !self.tablet_splits.is_empty()
+                    || !self.replica_moves.is_empty()
+                    || !self.tablet_merges.is_empty()
                 {
                     return Err(MetadataCommandCodecError::UninitializedSnapshotHasState);
                 }
@@ -1963,6 +2231,14 @@ impl MetadataSnapshot {
 
         for split in &self.tablet_splits {
             split.validate()?;
+        }
+
+        for replica_move in &self.replica_moves {
+            replica_move.validate()?;
+        }
+
+        for merge in &self.tablet_merges {
+            merge.validate()?;
         }
 
         self.allocator.validate()?;
@@ -2106,6 +2382,18 @@ impl MetadataSnapshot {
             ));
         }
 
+        if !strictly_ascending(&self.replica_moves, |replica_move| replica_move.tablet_id) {
+            return Err(MetadataCommandCodecError::NonCanonicalSnapshot(
+                "replica_moves",
+            ));
+        }
+
+        if !strictly_ascending(&self.tablet_merges, |merge| merge.tablet_id) {
+            return Err(MetadataCommandCodecError::NonCanonicalSnapshot(
+                "tablet_merges",
+            ));
+        }
+
         Ok(())
     }
 
@@ -2158,6 +2446,19 @@ impl MetadataSnapshot {
                 .map(TabletSplit::to_proto)
                 .collect(),
 
+            replica_moves: self
+                .replica_moves
+                .iter()
+                .copied()
+                .map(ReplicaMove::to_proto)
+                .collect(),
+
+            tablet_merges: self
+                .tablet_merges
+                .iter()
+                .map(TabletMerge::to_proto)
+                .collect(),
+
             request_deduplication: self
                 .request_deduplication
                 .iter()
@@ -2197,6 +2498,8 @@ impl MetadataSnapshot {
             gc_safe_point,
             gc_protections,
             tablet_splits,
+            replica_moves,
+            tablet_merges,
             request_deduplication,
             client_sessions,
             ..
@@ -2345,6 +2648,14 @@ impl MetadataSnapshot {
                 .into_iter()
                 .map(TabletSplit::from_proto)
                 .collect(),
+            replica_moves: replica_moves
+                .into_iter()
+                .map(ReplicaMove::from_proto)
+                .collect(),
+            tablet_merges: tablet_merges
+                .into_iter()
+                .map(TabletMerge::from_proto)
+                .collect::<Result<_, _>>()?,
             request_deduplication,
             client_sessions,
         };

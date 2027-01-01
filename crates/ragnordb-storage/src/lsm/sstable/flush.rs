@@ -26,6 +26,7 @@ pub(super) struct TabletFiles {
     pub(super) publication: Mutex<()>,
     pub(super) compaction: Mutex<()>,
     pub(super) pending: Mutex<VecDeque<Arc<ImmutableMemtableGeneration>>>,
+    pub(super) staged: Mutex<Vec<Arc<Table>>>,
 }
 
 impl TabletFiles {
@@ -50,7 +51,10 @@ impl TabletFiles {
         written.map(Arc::new)
     }
 
-    fn write_generation(&self, generation: &ImmutableMemtableGeneration) -> Result<Arc<Table>> {
+    pub(super) fn write_generation(
+        &self,
+        generation: &ImmutableMemtableGeneration,
+    ) -> Result<Arc<Table>> {
         let _memory = progress_charge(MemoryUse::Flush, generation.charged_bytes());
         let records = generation_records(generation)?;
         self.write_table(records.len(), |writer| {
@@ -71,14 +75,17 @@ impl TabletFiles {
         let frontier = generation
             .frontier
             .ok_or_else(|| corrupt("frozen generation has no recovery frontier"))?;
+        let staged = lock(&self.staged).clone();
         self.publish(
             self.write_generation(generation)?,
             |tables, table| {
+                tables.extend(staged);
                 tables.push(table);
                 Vec::new()
             },
             Some((generation.id, frontier)),
         )?;
+        lock(&self.staged).clear();
         Ok(())
     }
 
@@ -99,7 +106,7 @@ impl TabletFiles {
 
     fn flush_until_durable(self: &Arc<Self>, generation: &ImmutableMemtableGeneration) {
         if lock(&self.state).tables.len() >= STALL_TABLES
-            && let Err(error) = self.compact()
+            && let Err(error) = self.compact(None)
         {
             lock(&self.state).error = Some(error.to_string());
         }

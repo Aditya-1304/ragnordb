@@ -13,7 +13,7 @@ use std::{
 use raft::types::LogIndex;
 use ragnordb_common::{
     command_codec::{
-        TabletCommand, TabletCommandBatchEnvelope, TabletCommandBatchEnvelopeError,
+        MergeTablet, TabletCommand, TabletCommandBatchEnvelope, TabletCommandBatchEnvelopeError,
         TabletCommandEnvelope, TabletCommandEnvelopeError,
     },
     ids::{RequestId, Timestamp},
@@ -22,7 +22,10 @@ use ragnordb_storage::lsm::MemoryReservation;
 use ragnordb_storage::mvcc::{InMemoryMvcc, MvccStorage};
 use ragnordb_tablet::{
     command::{TabletCommandApplyError, TabletCommandApplyOutcome, TabletStateMachine},
-    snapshot::{AppliedTabletFrontier, FileTabletSnapshotStore, publish_split_seed},
+    snapshot::{
+        AppliedTabletFrontier, FileTabletSnapshotStore, MERGE_SEED_REPLICA, TabletSeed,
+        absorb_merge_seed, publish_seed,
+    },
 };
 
 use crate::{
@@ -170,17 +173,21 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
         self
     }
 
-    fn seed_split(
+    fn prepare_topology(
         &mut self,
         position: ProposalPosition,
         envelope: &TabletCommandEnvelope,
     ) -> Result<(), TabletApplyError> {
-        let TabletCommand::Split(split) = &envelope.command else {
+        if !matches!(
+            envelope.command,
+            TabletCommand::Split(_)
+                | TabletCommand::Merge(MergeTablet::Seal { .. } | MergeTablet::Absorb(_))
+        ) {
             return Ok(());
-        };
+        }
         if !self
             .state_machine
-            .split_would_apply(envelope)
+            .topology_would_apply(envelope)
             .map_err(TabletApplyError::FatalApply)?
         {
             return Ok(());
@@ -191,14 +198,39 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
         let (store, cluster_id) = self
             .split_seeds
             .as_ref()
-            .ok_or_else(|| failed("this replica cannot store a split child".to_string()))?;
-        publish_split_seed(
-            store,
-            &mut self.state_machine,
-            cluster_id,
-            split,
-            AppliedTabletFrontier::new(position.index, position.term),
-        )
+            .ok_or_else(|| failed("this replica cannot store tablet seeds".to_string()))?;
+        let state_machine = &mut self.state_machine;
+        let frontier = AppliedTabletFrontier::new(position.index, position.term);
+        match &envelope.command {
+            TabletCommand::Split(split) => {
+                let replica_id = state_machine.replica_id();
+                if !split.voters.contains(&replica_id.0) {
+                    return Ok(());
+                }
+                let seed = TabletSeed {
+                    raft_group_id: split.child_raft_group_id,
+                    replica_id,
+                    tablet_id: split.child_tablet_id,
+                    tablet_epoch: state_machine.initial_epoch(),
+                    voters: &split.voters,
+                };
+                publish_seed(store, state_machine, cluster_id, &seed, frontier)
+            }
+            TabletCommand::Merge(MergeTablet::Seal { into }) => {
+                let seed = TabletSeed {
+                    raft_group_id: state_machine.raft_group_id(),
+                    replica_id: MERGE_SEED_REPLICA,
+                    tablet_id: *into,
+                    tablet_epoch: state_machine.epoch() + 1,
+                    voters: &[MERGE_SEED_REPLICA.0],
+                };
+                publish_seed(store, state_machine, cluster_id, &seed, frontier)
+            }
+            TabletCommand::Merge(MergeTablet::Absorb(absorb)) => {
+                absorb_merge_seed(store, state_machine, absorb)
+            }
+            _ => Ok(()),
+        }
         .map_err(|error| failed(error.to_string()))
     }
 
@@ -435,8 +467,15 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
         self.state_machine
             .command_delta_upper_bound(&envelope)
             .map_err(TabletApplyError::FatalApply)?;
-        self.seed_split(position, &envelope)?;
-        let is_split = matches!(envelope.command, TabletCommand::Split(_));
+        self.prepare_topology(position, &envelope)?;
+        let changes_topology = matches!(
+            envelope.command,
+            TabletCommand::Split(_) | TabletCommand::Merge(_)
+        );
+        let absorbed_floor = match &envelope.command {
+            TabletCommand::Merge(MergeTablet::Absorb(absorb)) => Some(absorb.read_floor),
+            _ => None,
+        };
         let prewrite_keys = match &envelope.command {
             TabletCommand::Prewrite(command) => command
                 .writes
@@ -452,8 +491,18 @@ impl<S: MvccStorage> TabletCommandApplier<S> {
             reservation,
         ) {
             Ok(mut outcome) => {
-                if is_split && let Err(error) = self.state_machine.flush_tables() {
-                    tracing::warn!(%error, "a split tablet will flush its new epoch later");
+                if changes_topology && let Err(error) = self.state_machine.flush_tables() {
+                    if absorbed_floor.is_some() {
+                        return Err(TabletApplyError::FatalApply(
+                            TabletCommandApplyError::StorageFailure {
+                                reason: error.to_string(),
+                            },
+                        ));
+                    }
+                    tracing::warn!(%error, "a tablet will flush its new epoch later");
+                }
+                if let Some(floor) = absorbed_floor {
+                    self.read_fence().read(None, floor);
                 }
                 if !prewrite_keys.is_empty() {
                     outcome.read_floor = self.commit_floor(prewrite_keys.iter().map(Vec::as_slice));

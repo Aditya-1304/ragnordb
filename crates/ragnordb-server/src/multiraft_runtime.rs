@@ -12,7 +12,9 @@ mod drain;
 mod host;
 mod join;
 mod lifecycle;
+mod merge;
 mod metadata_client;
+mod rebalance;
 mod retire;
 mod split;
 mod timestamp;
@@ -681,7 +683,7 @@ impl MultiRaftRuntime {
             wal,
             database.clone(),
             transport.clone(),
-            snapshot_store,
+            snapshot_store.clone(),
             snapshot_work,
             snapshot_transport.clone(),
             registry,
@@ -745,6 +747,12 @@ impl MultiRaftRuntime {
             tables: split_tables,
             node_id: config.node_id,
             split_bytes: config.tablet_split_bytes,
+            merge_bytes: config.tablet_merge_bytes,
+            rebalance: config.tablet_rebalance,
+            metadata_group: metadata_identity.raft_group_id,
+            host_status: host_status.clone(),
+            snapshots: snapshot_store,
+            progress: Arc::default(),
         };
         let fence_floor_allocator = metadata_proposal.clone();
         thread::Builder::new()

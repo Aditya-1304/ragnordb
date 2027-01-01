@@ -37,8 +37,12 @@ pub(super) enum HostRequest {
         deadline: Instant,
     },
     Campaign,
-    Split {
-        split: ragnordb_common::command_codec::SplitTablet,
+    Flush,
+    TransferLeader {
+        target: raft::types::NodeId,
+    },
+    Topology {
+        command: TabletCommand,
         tablet_epoch: u64,
         reply: mpsc::SyncSender<Result<TabletCommandApplyOutcome>>,
         deadline: Instant,
@@ -386,7 +390,11 @@ impl MailboxSized for HostRequest {
                 .map(|encoded| encoded.len())
                 .unwrap_or_else(|_| std::mem::size_of_val(commit)),
             Self::Catalog { update, .. } => update.command.to_proto().encoded_len(),
-            Self::Barrier { .. } | Self::Campaign | Self::Split { .. } => 0,
+            Self::Barrier { .. }
+            | Self::Campaign
+            | Self::Flush
+            | Self::TransferLeader { .. }
+            | Self::Topology { .. } => 0,
             Self::Command { request, .. } => request
                 .to_proto()
                 .map(|encoded| encoded.encoded_len())

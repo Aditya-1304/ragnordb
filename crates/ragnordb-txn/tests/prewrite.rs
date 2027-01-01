@@ -318,6 +318,27 @@ fn prewrite_execution_refreshes_and_rebuilds_the_phase_with_stable_identities() 
     );
 }
 
+#[test]
+fn prewrite_execution_settles_mixed_routes_for_one_tablet() {
+    let mut coordinator = three_key_coordinator();
+    let mut refresher = BatchRefreshOnce {
+        refreshed_route: route(10, 6, 100),
+        calls: 0,
+    };
+    let mut dispatcher = RefreshingBatchDispatcher {
+        attempts: Vec::new(),
+        refresh_once: true,
+    };
+
+    let outcomes = coordinator
+        .execute_prewrite_with_retry(30_000, &mut refresher, &mut dispatcher, 1)
+        .unwrap();
+
+    assert_eq!(outcomes, vec![TabletId(10)]);
+    assert_eq!(dispatcher.attempts[1].route, route(10, 6, 100));
+    assert_eq!(dispatcher.attempts[1].participant_plans.len(), 3);
+}
+
 struct UnknownBatchDispatcher {
     calls: usize,
 }

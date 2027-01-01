@@ -1609,6 +1609,75 @@ impl SplitTablet {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbsorbTablet {
+    pub raft_group_id: RaftGroupId,
+    pub epoch: u64,
+    pub start_key: Vec<u8>,
+    pub boundary: Vec<u8>,
+    pub end_key: Vec<u8>,
+    pub read_floor: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeTablet {
+    Seal { into: TabletId },
+    Unseal { epoch: u64 },
+    Absorb(AbsorbTablet),
+}
+
+impl MergeTablet {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let valid = match self {
+            Self::Seal { into } => into.0 != 0,
+            Self::Unseal { epoch } => *epoch > 1,
+            Self::Absorb(absorb) => {
+                absorb.raft_group_id.0 != 0
+                    && absorb.epoch > 1
+                    && absorb.start_key < absorb.boundary
+                    && (absorb.end_key.is_empty() || absorb.boundary < absorb.end_key)
+            }
+        };
+        valid.then_some(()).ok_or("invalid tablet merge step")
+    }
+
+    fn to_proto(&self) -> command::MergeTablet {
+        use command::merge_tablet::Step;
+        command::MergeTablet {
+            step: Some(match self {
+                Self::Seal { into } => Step::SealIntoTabletId(into.0),
+                Self::Unseal { epoch } => Step::UnsealAtEpoch(*epoch),
+                Self::Absorb(absorb) => Step::Absorb(command::AbsorbTablet {
+                    raft_group_id: absorb.raft_group_id.0,
+                    epoch: absorb.epoch,
+                    start_key: absorb.start_key.clone(),
+                    boundary: absorb.boundary.clone(),
+                    end_key: absorb.end_key.clone(),
+                    read_floor: absorb.read_floor.0,
+                }),
+            }),
+        }
+    }
+
+    fn from_proto(proto: command::MergeTablet) -> Result<Self, &'static str> {
+        use command::merge_tablet::Step;
+        let merge = match proto.step.ok_or("missing tablet merge step")? {
+            Step::SealIntoTabletId(id) => Self::Seal { into: TabletId(id) },
+            Step::UnsealAtEpoch(epoch) => Self::Unseal { epoch },
+            Step::Absorb(absorb) => Self::Absorb(AbsorbTablet {
+                raft_group_id: RaftGroupId(absorb.raft_group_id),
+                epoch: absorb.epoch,
+                start_key: absorb.start_key,
+                boundary: absorb.boundary,
+                end_key: absorb.end_key,
+                read_floor: Timestamp(absorb.read_floor),
+            }),
+        };
+        merge.validate()?;
+        Ok(merge)
+    }
+}
+
 fn same_transaction_status_identity(left: &TxnStatusRecord, right: &TxnStatusRecord) -> bool {
     left.txn_id == right.txn_id
         && left.start_timestamp == right.start_timestamp
@@ -1981,6 +2050,7 @@ pub enum TabletCommand {
     ExpirePendingTransactionStatus(ExpirePendingTransactionStatus),
     PruneTransactionStatuses(PruneTransactionStatuses),
     Split(SplitTablet),
+    Merge(MergeTablet),
 }
 
 impl TabletCommand {
@@ -2014,6 +2084,7 @@ impl TabletCommand {
             TabletCommand::ExpirePendingTransactionStatus(_) => "expire-pending-transaction-status",
             TabletCommand::PruneTransactionStatuses(_) => "prune-transaction-statuses",
             TabletCommand::Split(_) => "split",
+            TabletCommand::Merge(_) => "merge",
         }
     }
 
@@ -2057,6 +2128,12 @@ impl TabletCommand {
             TabletCommand::PruneTransactionStatuses(command) => Some(
                 command::tablet_command::Command::PruneTransactionStatuses(command.to_proto()?),
             ),
+            TabletCommand::Merge(command) => {
+                command.validate()?;
+                Some(command::tablet_command::Command::MergeTablet(
+                    command.to_proto(),
+                ))
+            }
             TabletCommand::Split(command) => {
                 command.validate()?;
                 Some(command::tablet_command::Command::SplitTablet(
@@ -2113,6 +2190,9 @@ impl TabletCommand {
             Some(command::tablet_command::Command::PruneTransactionStatuses(c)) => Ok(
                 TabletCommand::PruneTransactionStatuses(PruneTransactionStatuses::from_proto(c)?),
             ),
+            Some(command::tablet_command::Command::MergeTablet(c)) => {
+                MergeTablet::from_proto(c).map(TabletCommand::Merge)
+            }
             Some(command::tablet_command::Command::SplitTablet(c)) => {
                 let split = SplitTablet {
                     child_tablet_id: TabletId(c.child_tablet_id),

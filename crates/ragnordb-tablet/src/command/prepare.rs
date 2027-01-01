@@ -67,6 +67,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
     pub(super) fn prepare_command(
         &self,
         command: TabletCommand,
+        applied_index: u64,
     ) -> Result<PreparedTabletCommand, TabletCommandApplyError> {
         match command {
             TabletCommand::Noop(_) => Ok(PreparedTabletCommand::without_edits(
@@ -87,7 +88,20 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             TabletCommand::PruneTransactionStatuses(command) => {
                 Ok(self.prepare_prune_transaction_statuses(command))
             }
-            TabletCommand::Split(_) => self.prepare_split(),
+            TabletCommand::Split(_) | TabletCommand::Merge(MergeTablet::Seal { .. }) => {
+                self.prepare_drained_epoch()
+            }
+            TabletCommand::Merge(MergeTablet::Unseal { epoch }) => Ok(advance_epoch(epoch)),
+            TabletCommand::Merge(MergeTablet::Absorb(_)) => {
+                let mut prepared = advance_epoch(self.epoch() + 1);
+                let (client_id, session_epoch) = ABSORBED_INDEX_SESSION;
+                prepared.retry_floor_edits.push(RetryFloorEdit::Advance {
+                    client_id,
+                    session_epoch,
+                    acknowledged_through: applied_index,
+                });
+                Ok(prepared)
+            }
             TabletCommand::Rollback(command) => self.prepare_rollback(command),
             TabletCommand::ResolveIntent(command) => self.prepare_resolve_intent(command),
             // Catalog publication is materialized by the server catalog owner.
@@ -425,7 +439,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
         })
     }
 
-    pub fn split_would_apply(
+    pub fn topology_would_apply(
         &self,
         envelope: &TabletCommandEnvelope,
     ) -> Result<bool, TabletCommandApplyError> {
@@ -436,10 +450,11 @@ impl<S: MvccStorage> TabletStateMachine<S> {
         {
             return Ok(false);
         }
-        match self.prepare_split() {
-            Ok(_) => Ok(true),
-            Err(error) if is_deterministic_apply_rejection(&error) => Ok(false),
-            Err(error) => Err(error),
+        match &envelope.command {
+            TabletCommand::Split(_) | TabletCommand::Merge(MergeTablet::Seal { .. }) => {
+                self.has_open_transactions().map(|open| !open)
+            }
+            _ => Ok(true),
         }
     }
 
@@ -456,20 +471,13 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 .any(|status| status.status == TxnStatus::Pending))
     }
 
-    fn prepare_split(&self) -> Result<PreparedTabletCommand, TabletCommandApplyError> {
+    fn prepare_drained_epoch(&self) -> Result<PreparedTabletCommand, TabletCommandApplyError> {
         if self.has_open_transactions()? {
             return Err(TabletCommandApplyError::WriteConflict {
-                reason: "tablet has open transactions and cannot split yet".to_string(),
+                reason: "tablet has open transactions and cannot split or merge yet".to_string(),
             });
         }
-        let (client_id, session_epoch) = TABLET_EPOCH_SESSION;
-        let mut prepared = PreparedTabletCommand::without_edits(TabletCommandApplyResult::Noop);
-        prepared.retry_floor_edits.push(RetryFloorEdit::Advance {
-            client_id,
-            session_epoch,
-            acknowledged_through: self.epoch() + 1,
-        });
-        Ok(prepared)
+        Ok(advance_epoch(self.epoch() + 1))
     }
 
     fn prepare_prune_transaction_statuses(
@@ -847,4 +855,15 @@ impl<S: MvccStorage> TabletStateMachine<S> {
         }
         Ok(unique)
     }
+}
+
+fn advance_epoch(epoch: u64) -> PreparedTabletCommand {
+    let (client_id, session_epoch) = TABLET_EPOCH_SESSION;
+    let mut prepared = PreparedTabletCommand::without_edits(TabletCommandApplyResult::Noop);
+    prepared.retry_floor_edits.push(RetryFloorEdit::Advance {
+        client_id,
+        session_epoch,
+        acknowledged_through: epoch,
+    });
+    prepared
 }

@@ -42,6 +42,39 @@ where
     pub(super) pending_local_snapshot: Option<PendingLocalSnapshotPublication>,
 }
 
+impl<W, LS, SS> Drop for ReadyOwner<W, LS, SS>
+where
+    W: RaftWal,
+    LS: LogStore<Vec<u8>>,
+    SS: StableStore,
+{
+    fn drop(&mut self) {
+        let stopped = || Error::ProposalUnavailable {
+            reason: "replicated tablet runtime has stopped".to_string(),
+        };
+        while let Ok(request) = self.requests.try_recv() {
+            reply_error(request, stopped());
+        }
+        let mut replies = Vec::new();
+        for request in self.pending_requests.drain(..) {
+            match request {
+                PendingTabletRequest::Raw(request) => reply_error(*request, stopped()),
+                PendingTabletRequest::Prepared(request) => replies.push(request.reply),
+            }
+        }
+        for client in self.clients.drain(..) {
+            replies.push(client.reply);
+            replies.extend(client.followers);
+        }
+        for barrier in self.pending_read_barriers.drain(..) {
+            replies.extend(barrier.waiters.into_iter().map(|waiter| waiter.reply));
+        }
+        for reply in replies {
+            send_client_error(reply, stopped());
+        }
+    }
+}
+
 impl<W, LS, SS> ReadyOwner<W, LS, SS>
 where
     W: RaftWal,
@@ -1367,6 +1400,18 @@ where
                     HostRequest::Campaign => {
                         if ready_loop.raft().leader_id().is_none() {
                             let _ = ready_loop.tick(2 * ELECTION_TIMEOUT_TICKS);
+                        }
+                    }
+                    HostRequest::Flush => {
+                        if let Err(error) = tablet.state_machine_mut().flush_tables() {
+                            tracing::warn!(%error, "tablet did not flush");
+                        }
+                    }
+                    HostRequest::TransferLeader { target } => {
+                        if let Err(error) =
+                            ready_loop.transfer_leadership(target, 2 * ELECTION_TIMEOUT_TICKS)
+                        {
+                            tracing::debug!(%error, "leadership did not move");
                         }
                     }
                     HostRequest::Barrier { reply, deadline } => admit_read_barrier(

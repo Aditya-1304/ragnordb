@@ -471,14 +471,14 @@ pub(super) fn reply_error(request: HostRequest, error: Error) {
         HostRequest::Commit { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        HostRequest::Campaign => {}
+        HostRequest::Campaign | HostRequest::Flush | HostRequest::TransferLeader { .. } => {}
         HostRequest::Barrier { reply, .. } => {
             send_client_error(reply, error);
         }
         HostRequest::Catalog { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        HostRequest::Command { reply, .. } | HostRequest::Split { reply, .. } => {
+        HostRequest::Command { reply, .. } | HostRequest::Topology { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         HostRequest::ReadPoint { reply, .. } => {

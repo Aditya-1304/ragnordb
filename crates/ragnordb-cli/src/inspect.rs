@@ -292,6 +292,7 @@ fn transaction_command_identity(command: &TabletCommand) -> (&'static str, Optio
         ),
         TabletCommand::PruneTransactionStatuses(_) => ("prune_statuses", None),
         TabletCommand::Split(_) => ("split", None),
+        TabletCommand::Merge(_) => ("merge", None),
         TabletCommand::Catalog(_) => ("catalog", None),
         TabletCommand::Noop(_) => ("noop", None),
     }

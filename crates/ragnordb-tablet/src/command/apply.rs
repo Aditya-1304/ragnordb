@@ -202,7 +202,7 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             }
         }
 
-        let prepared = match self.prepare_command(envelope.command) {
+        let prepared = match self.prepare_command(envelope.command, applied_index) {
             Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(rejection) = cached_rejection_from_error(&error) {

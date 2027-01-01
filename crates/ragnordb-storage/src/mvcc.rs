@@ -495,6 +495,16 @@ pub trait MvccBackend: MvccReadGeneration {
         Err(Error::NotImplemented("this backend has no table files"))
     }
 
+    fn absorb_tables(
+        &mut self,
+        _source: &Path,
+        _checkpoint: &TableCheckpoint,
+        _bounds: [&Vec<u8>; 3],
+        _combine: &mut dyn FnMut(CommandGenerationMetadata) -> CommandGenerationMetadata,
+    ) -> Result<CommandGenerationMetadata> {
+        Err(Error::NotImplemented("this backend has no table files"))
+    }
+
     fn table_bytes(&self) -> u64 {
         0
     }
@@ -969,6 +979,16 @@ pub trait MvccStorage {
     }
 
     fn flush_tables(&mut self) -> Result<()> {
+        Err(Error::NotImplemented("this backend has no table files"))
+    }
+
+    fn absorb_tables(
+        &mut self,
+        _source: &Path,
+        _checkpoint: &TableCheckpoint,
+        _bounds: [&Vec<u8>; 3],
+        _combine: &mut dyn FnMut(CommandGenerationMetadata) -> CommandGenerationMetadata,
+    ) -> Result<CommandGenerationMetadata> {
         Err(Error::NotImplemented("this backend has no table files"))
     }
 

@@ -1743,6 +1743,20 @@ impl MvccBackend for MemtableMvccBackend {
         }
     }
 
+    fn absorb_tables(
+        &mut self,
+        source: &Path,
+        checkpoint: &TableCheckpoint,
+        bounds: [&Vec<u8>; 3],
+        combine: &mut dyn FnMut(CommandGenerationMetadata) -> CommandGenerationMetadata,
+    ) -> Result<CommandGenerationMetadata> {
+        MvccBackend::flush_tables(self)?;
+        let files = self.files.clone().ok_or_else(|| Error::TabletUnavailable {
+            reason: "tablet has no table files to merge into".to_string(),
+        })?;
+        files.absorb(source, checkpoint, bounds, combine)
+    }
+
     fn table_bytes(&self) -> u64 {
         self.tables.iter().map(|table| table.bytes).sum()
     }

@@ -26,7 +26,7 @@ use ragnordb_common::{
     command_codec::{
         CachedTabletCommandOutcome, CachedTabletCommandRejection, CachedTabletCommandRejectionKind,
         CachedTabletCommandResult, ClientDeduplicationSnapshot, CommitCommand,
-        ExpirePendingTransactionStatus, HeartbeatTransactionStatus, PrewriteCommand,
+        ExpirePendingTransactionStatus, HeartbeatTransactionStatus, MergeTablet, PrewriteCommand,
         PruneTransactionStatuses, PublishAbortedTransactionStatus, ResolveIntentCommand,
         RollbackCommand, STATUS_PRUNER_CLIENT_ID, SingleShardCommitCommand, TabletCommand,
         TabletCommandEnvelope, TabletCommandEnvelopeError, TabletStateMachineSnapshot,
@@ -115,6 +115,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
     /// return the tablet descriptor epoch represented by this state machine
     pub fn epoch(&self) -> u64 {
         self.retry_floor(TABLET_EPOCH_SESSION).unwrap_or(self.epoch)
+    }
+
+    pub fn absorbed_index(&self) -> u64 {
+        self.retry_floor(ABSORBED_INDEX_SESSION).unwrap_or(0)
     }
 
     pub fn initial_epoch(&self) -> u64 {
@@ -255,7 +259,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                         reason: reason.to_string(),
                     })?
             }
-            TabletCommand::Split(_) | TabletCommand::Catalog(_) | TabletCommand::Noop(_) => {}
+            TabletCommand::Split(_)
+            | TabletCommand::Merge(_)
+            | TabletCommand::Catalog(_)
+            | TabletCommand::Noop(_) => {}
         }
 
         Ok(())
@@ -301,6 +308,7 @@ const STATUS_PRUNE_BATCH: usize = 4096;
 
 const TRANSACTION_FLOOR_SESSION: (u128, u64) = (STATUS_PRUNER_CLIENT_ID, 1);
 pub const TABLET_EPOCH_SESSION: (u128, u64) = (STATUS_PRUNER_CLIENT_ID, 3);
+const ABSORBED_INDEX_SESSION: (u128, u64) = (STATUS_PRUNER_CLIENT_ID, 4);
 
 impl PreparedTabletCommand {
     fn without_edits(result: TabletCommandApplyResult) -> Self {

@@ -62,6 +62,8 @@ pub(super) fn publish_status<W, LS, SS, S: MvccStorage>(
     published.last_log_index = ready_loop.raft().last_log_index();
     published.serving_leader = serving_leader;
     published.snapshot_index = snapshot.0;
+    published.tablet_epoch = tablet.state_machine().epoch();
+    published.absorbed_index = tablet.state_machine().absorbed_index();
     published.snapshot_term = snapshot.1;
     if let Some(frontier) = ready_loop.applied_frontier() {
         published.applied_index = frontier.index;

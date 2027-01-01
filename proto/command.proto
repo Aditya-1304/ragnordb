@@ -47,6 +47,7 @@ message TabletCommand {
         ExpirePendingTransactionStatus expire_pending_transaction_status = 10;
         PruneTransactionStatuses prune_transaction_statuses = 11;
         SplitTablet split_tablet = 12;
+        MergeTablet merge_tablet = 13;
     }
 }
 
@@ -98,6 +99,23 @@ message SplitTablet {
     uint64 child_tablet_id = 1;
     uint64 child_raft_group_id = 2;
     repeated uint64 voters = 3;
+}
+
+message MergeTablet {
+    oneof step {
+        uint64 seal_into_tablet_id = 1;
+        uint64 unseal_at_epoch = 2;
+        AbsorbTablet absorb = 3;
+    }
+}
+
+message AbsorbTablet {
+    uint64 raft_group_id = 1;
+    uint64 epoch = 2;
+    bytes start_key = 3;
+    bytes boundary = 4;
+    bytes end_key = 5;
+    uint64 read_floor = 6;
 }
 
 message PruneTransactionStatuses {

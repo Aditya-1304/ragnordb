@@ -82,7 +82,10 @@ impl<S: MvccStorage> TabletStateMachine<S> {
                 add_delta_record_bound(&mut size, 32, 32)?;
                 size += STATUS_PRUNE_BATCH * (144 + 256);
             }
-            TabletCommand::Split(_) => add_delta_record_bound(&mut size, 32, 32)?,
+            TabletCommand::Split(_) | TabletCommand::Merge(_) => {
+                add_delta_record_bound(&mut size, 32, 32)?;
+                add_delta_record_bound(&mut size, 32, 32)?;
+            }
             TabletCommand::Noop(_) | TabletCommand::Catalog(_) => {}
         }
 

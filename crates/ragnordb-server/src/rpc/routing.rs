@@ -8,6 +8,7 @@ pub(super) struct RoutingSnapshot {
     /// Global ordered index lets background workers seek directly to a route
     /// cursor instead of rescanning every route on every bounded page.
     pub(super) routes_by_tablet: BTreeMap<(TableId, TabletId), TabletRoute>,
+    pub(super) start_keys: BTreeMap<TabletId, (TableId, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,13 +37,19 @@ impl TabletRpcClient {
             }
         }
 
-        let replacement = Arc::new(build_routing_snapshot(generation, &state)?);
+        let mut replacement = build_routing_snapshot(generation, &state)?;
         let mut current = self
             .routing_snapshot
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if current.generation < generation {
-            *current = replacement;
+            for (tablet_id, start) in &current.start_keys {
+                replacement
+                    .start_keys
+                    .entry(*tablet_id)
+                    .or_insert_with(|| start.clone());
+            }
+            *current = Arc::new(replacement);
         }
         Ok(current.clone())
     }
@@ -189,6 +196,10 @@ impl TabletRpcClient {
     /// requested group. This is intentionally read-only: callers use the
     /// serving-leader bit to distinguish an elected Raft leader from a tablet
     /// that has completed its current-term activation boundary.
+    pub fn merged_away_tablets(&self) -> Vec<u64> {
+        self.metadata.state_snapshot().merged_away_tablets()
+    }
+
     pub fn tablet_status(&self, group_id: RaftGroupId) -> Option<ReplicatedTabletStatus> {
         self.handles
             .read()
@@ -261,6 +272,31 @@ impl TabletRpcClient {
         }
     }
 
+    pub(super) fn route_after_merge(&self, tablet_id: TabletId) -> Option<TabletRoute> {
+        let snapshot = self.routing_snapshot().ok()?;
+        let (table_id, start_key) = snapshot.start_keys.get(&tablet_id)?;
+        self.lookup_tablet_route(*table_id, start_key)
+            .ok()
+            .filter(|route| route.tablet_id != tablet_id)
+    }
+
+    pub(super) fn stale_if_merged(&self, route: &TabletRoute, error: Error) -> Error {
+        if !is_retryable_tablet_error(&error)
+            || matches!(error, Error::StaleTabletEpoch { .. })
+            || self
+                .metadata
+                .state_snapshot()
+                .tablet(route.tablet_id)
+                .is_some()
+        {
+            return error;
+        }
+        Error::StaleTabletEpoch {
+            current_epoch: route.tablet_epoch + 1,
+            expected_epoch: route.tablet_epoch,
+        }
+    }
+
     pub(super) fn update_route_after_error(
         &self,
         route: &mut TabletRoute,
@@ -330,6 +366,7 @@ impl TabletRpcClient {
             TabletCommand::Prewrite(_)
             | TabletCommand::PruneTransactionStatuses(_)
             | TabletCommand::Split(_)
+            | TabletCommand::Merge(_)
             | TabletCommand::Catalog(_)
             | TabletCommand::Noop(_) => return None,
         };
@@ -354,6 +391,7 @@ impl TabletRpcClient {
 fn build_routing_snapshot(generation: u64, state: &MetadataState) -> Result<RoutingSnapshot> {
     let mut tables = BTreeMap::new();
     let mut global_routes_by_tablet = BTreeMap::new();
+    let mut start_keys = BTreeMap::new();
     for schema in state.list_tables() {
         let table_id = schema.id;
         let descriptors = state.tablets_for_table(table_id);
@@ -366,6 +404,11 @@ fn build_routing_snapshot(generation: u64, state: &MetadataState) -> Result<Rout
 
         let mut routes_by_tablet = BTreeMap::new();
         for descriptor in descriptors {
+            if let ragnordb_common::metadata_codec::PartitionSpec::Range { start_key, .. } =
+                &descriptor.partition
+            {
+                start_keys.insert(descriptor.tablet_id, (table_id, start_key.clone()));
+            }
             let placement = state
                 .desired_placement(descriptor.tablet_id)
                 .ok_or_else(|| {
@@ -434,6 +477,7 @@ fn build_routing_snapshot(generation: u64, state: &MetadataState) -> Result<Rout
         generation,
         tables,
         routes_by_tablet: global_routes_by_tablet,
+        start_keys,
     })
 }
 

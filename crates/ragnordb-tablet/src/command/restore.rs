@@ -82,6 +82,90 @@ impl<S: MvccStorage> TabletStateMachine<S> {
             .checkpoint_tables(target, minimum_index)
     }
 
+    pub fn absorb_tables(
+        &mut self,
+        source: &std::path::Path,
+        checkpoint: &ragnordb_storage::lsm::TableCheckpoint,
+        bounds: [&Vec<u8>; 3],
+    ) -> ragnordb_common::Result<()> {
+        let backend = &mut self.backend;
+        let (statuses, outcomes, floors, clients) = (
+            &backend.transaction_statuses,
+            &backend.logical_command_deduplication,
+            &backend.logical_client_retry_horizons,
+            &backend.client_deduplication,
+        );
+        let combined = backend.tablet.storage.absorb_tables(
+            source,
+            checkpoint,
+            bounds,
+            &mut |mut metadata| {
+                metadata
+                    .transaction_status_edits
+                    .retain(|edit| !statuses.contains_key(&status_edit_txn_id(edit)));
+                metadata
+                    .transaction_status_edits
+                    .extend(statuses.iter().map(|(txn_id, status)| TxnStatusEdit::Put {
+                        txn_id: *txn_id,
+                        status: status.clone(),
+                    }));
+                metadata.logical_outcome_edits.retain(|edit| {
+                    let (LogicalOutcomeEdit::Put { id, .. } | LogicalOutcomeEdit::Delete { id }) =
+                        edit;
+                    !outcomes.contains_key(id)
+                });
+                metadata
+                    .logical_outcome_edits
+                    .extend(outcomes.iter().map(|(id, state)| LogicalOutcomeEdit::Put {
+                        id: *id,
+                        outcome: state.cached_outcome.clone(),
+                    }));
+                let known = clients
+                    .keys()
+                    .map(|key| key.client_id)
+                    .collect::<BTreeSet<_>>();
+                metadata.legacy_outcome_edits.retain(|edit| {
+                    let LegacyOutcomeEdit::Put { client_id, .. } = edit;
+                    !known.contains(client_id)
+                });
+                metadata
+                    .legacy_outcome_edits
+                    .extend(clients.iter().map(|(key, state)| LegacyOutcomeEdit::Put {
+                        client_id: key.client_id,
+                        last_sequence_applied: state.last_sequence_applied,
+                        outcome: state.cached_outcome.clone(),
+                    }));
+                let mut merged = floors.clone();
+                for RetryFloorEdit::Advance {
+                    client_id,
+                    session_epoch,
+                    acknowledged_through,
+                } in std::mem::take(&mut metadata.retry_floor_edits)
+                {
+                    let session = (client_id, session_epoch);
+                    if session != TABLET_EPOCH_SESSION && session != ABSORBED_INDEX_SESSION {
+                        let floor = merged.entry(session).or_default();
+                        *floor = (*floor).max(acknowledged_through);
+                    }
+                }
+                merged.entry(TABLET_EPOCH_SESSION).or_insert(self.epoch);
+                metadata.retry_floor_edits = merged
+                    .into_iter()
+                    .map(|((client_id, session_epoch), acknowledged_through)| {
+                        RetryFloorEdit::Advance {
+                            client_id,
+                            session_epoch,
+                            acknowledged_through,
+                        }
+                    })
+                    .collect();
+                metadata
+            },
+        )?;
+        backend.absorb_metadata(combined);
+        Ok(())
+    }
+
     pub fn flush_tables(&mut self) -> ragnordb_common::Result<()> {
         self.backend.tablet.storage.flush_tables()
     }

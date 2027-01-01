@@ -264,8 +264,8 @@ fn drain_error(
 
 const SPLIT_DRAIN: Duration = Duration::from_millis(100);
 
-fn split_envelope<W, LS, SS>(
-    split: ragnordb_common::command_codec::SplitTablet,
+fn topology_envelope<W, LS, SS>(
+    command: TabletCommand,
     tablet_epoch: u64,
     ready_loop: &RaftReadyLoop<W, LS, SS>,
     tablet: &TabletCommandApplier<impl MvccStorage>,
@@ -281,31 +281,43 @@ where
         reason: reason.to_string(),
     };
     let epoch = tablet.state_machine().epoch();
-    if epoch == tablet_epoch + 1 {
+    let unseals = matches!(
+        &command,
+        TabletCommand::Merge(ragnordb_common::command_codec::MergeTablet::Unseal { epoch: target }) if epoch < *target
+    );
+    if !unseals && epoch == tablet_epoch + 1 {
         return Ok(None);
     }
-    if epoch != tablet_epoch {
+    if !unseals && epoch != tablet_epoch {
         return Err(Error::StaleTabletEpoch {
             current_epoch: epoch,
             expected_epoch: tablet_epoch,
         });
     }
-    let conf_state = ready_loop.raft().conf_state();
-    let voters = conf_state
-        .voters
-        .iter()
-        .map(|voter| voter.get())
-        .collect::<BTreeSet<_>>();
-    if !conf_state.learners.is_empty()
-        || !conf_state.outgoing_voters.is_empty()
-        || voters != split.voters.iter().copied().collect()
-    {
-        return Err(unavailable("tablet membership has not settled"));
+    if let TabletCommand::Split(split) = &command {
+        let conf_state = ready_loop.raft().conf_state();
+        let voters = conf_state
+            .voters
+            .iter()
+            .map(|voter| voter.get())
+            .collect::<BTreeSet<_>>();
+        if !conf_state.learners.is_empty()
+            || !conf_state.outgoing_voters.is_empty()
+            || voters != split.voters.iter().copied().collect()
+        {
+            return Err(unavailable("tablet membership has not settled"));
+        }
     }
-    if tablet
-        .state_machine()
-        .has_open_transactions()
-        .map_err(map_tablet_rejection)?
+    let drains = matches!(
+        &command,
+        TabletCommand::Split(_)
+            | TabletCommand::Merge(ragnordb_common::command_codec::MergeTablet::Seal { .. })
+    );
+    if drains
+        && tablet
+            .state_machine()
+            .has_open_transactions()
+            .map_err(map_tablet_rejection)?
     {
         tablet.drain_transactions(Instant::now() + SPLIT_DRAIN);
         return Err(unavailable("tablet has open transactions"));
@@ -317,14 +329,9 @@ where
             identity.target.raft_group_id,
         )
         .map_err(map_tablet_rejection)?;
-    TabletCommandEnvelope::new(
-        request_id,
-        identity.target.tablet_id,
-        epoch,
-        TabletCommand::Split(split),
-    )
-    .map(Some)
-    .map_err(|source| Error::InvalidArgument(source.to_string()))
+    TabletCommandEnvelope::new(request_id, identity.target.tablet_id, epoch, command)
+        .map(Some)
+        .map_err(|source| Error::InvalidArgument(source.to_string()))
 }
 
 /// Classify replicated command work before Raft admission. User mutations use
@@ -345,6 +352,7 @@ pub(super) fn command_memory_class(
         | TabletCommand::ExpirePendingTransactionStatus(_)
         | TabletCommand::PruneTransactionStatuses(_)
         | TabletCommand::Split(_)
+        | TabletCommand::Merge(_)
         | TabletCommand::Catalog(_) => Some(MemoryClass::Progress),
         TabletCommand::SingleShardCommit(_) | TabletCommand::Prewrite(_) => Some(MemoryClass::User),
     }
@@ -983,14 +991,14 @@ pub(super) fn admit_request<W, LS, SS>(
                 }
             }
         }
-        HostRequest::Campaign => return,
-        HostRequest::Split {
-            split,
+        HostRequest::Campaign | HostRequest::Flush | HostRequest::TransferLeader { .. } => return,
+        HostRequest::Topology {
+            command,
             tablet_epoch,
             reply,
             deadline,
-        } => match split_envelope(
-            split,
+        } => match topology_envelope(
+            command,
             tablet_epoch,
             ready_loop,
             tablet,

@@ -33,7 +33,7 @@ use std::{
 use prost::Message;
 
 use ragnordb_common::{
-    command_codec::SplitTablet,
+    command_codec::AbsorbTablet,
     command_codec::TabletStateMachineSnapshot,
     ids::{RaftGroupId, ReplicaId, TableId, TabletId},
     proto::{ids as id_proto, snapshot as snapshot_proto},
@@ -237,20 +237,61 @@ pub fn generate_table_snapshot<S: MvccStorage>(
     TabletSnapshotImage::new(metadata, payload).map_err(TabletSnapshotGenerationError::Metadata)
 }
 
-pub fn publish_split_seed<S: MvccStorage>(
+pub const MERGE_SEED_REPLICA: ReplicaId = ReplicaId(1);
+
+pub struct TabletSeed<'a> {
+    pub raft_group_id: RaftGroupId,
+    pub replica_id: ReplicaId,
+    pub tablet_id: TabletId,
+    pub tablet_epoch: u64,
+    pub voters: &'a [u64],
+}
+
+pub fn absorb_merge_seed<S: MvccStorage>(
+    store: &FileTabletSnapshotStore,
+    state_machine: &mut TabletStateMachine<S>,
+    absorb: &AbsorbTablet,
+) -> Result<(), TabletSnapshotGenerationError> {
+    let failed = |error: String| TabletSnapshotGenerationError::StateMachineSnapshot(error);
+    let seed = store
+        .latest_snapshot(
+            absorb.raft_group_id,
+            MERGE_SEED_REPLICA,
+            state_machine.tablet().id(),
+        )
+        .map_err(|error| failed(error.to_string()))?
+        .filter(|seed| seed.metadata.tablet_epoch == absorb.epoch)
+        .ok_or_else(|| failed("the merged tablet left no local tables".to_string()))?;
+    let tables = store
+        .load_verified(&seed)
+        .map_err(|error| failed(error.to_string()))?
+        .tables()
+        .map_err(|error| failed(error.to_string()))?;
+    let checkpoint = TableCheckpoint {
+        applied_index: seed.metadata.last_included_index,
+        applied_term: seed.metadata.last_included_term,
+        tables,
+    };
+    state_machine
+        .absorb_tables(
+            &store.tables_path(&seed.metadata),
+            &checkpoint,
+            [&absorb.start_key, &absorb.boundary, &absorb.end_key],
+        )
+        .map_err(|error| failed(error.to_string()))
+}
+
+pub fn publish_seed<S: MvccStorage>(
     store: &FileTabletSnapshotStore,
     state_machine: &mut TabletStateMachine<S>,
     cluster_id: &str,
-    split: &SplitTablet,
+    seed: &TabletSeed<'_>,
     frontier: AppliedTabletFrontier,
 ) -> Result<(), TabletSnapshotGenerationError> {
-    let replica_id = state_machine.replica_id();
-    if !split.voters.contains(&replica_id.0) {
-        return Ok(());
-    }
+    let replica_id = seed.replica_id;
     let failed = |error: String| TabletSnapshotGenerationError::StateMachineSnapshot(error);
     let conf_state =
-        TabletSnapshotConfState::new(1, split.voters.iter().copied().map(ReplicaId), [], [])?;
+        TabletSnapshotConfState::new(1, seed.voters.iter().copied().map(ReplicaId), [], [])?;
     state_machine
         .flush_tables()
         .map_err(|error| failed(error.to_string()))?;
@@ -264,10 +305,10 @@ pub fn publish_split_seed<S: MvccStorage>(
     let metadata = TabletSnapshotMetadata::for_payload(
         TabletSnapshotMetadataInput {
             cluster_id: cluster_id.to_string(),
-            raft_group_id: split.child_raft_group_id,
+            raft_group_id: seed.raft_group_id,
             replica_id,
-            tablet_id: split.child_tablet_id,
-            tablet_epoch: state_machine.initial_epoch(),
+            tablet_id: seed.tablet_id,
+            tablet_epoch: seed.tablet_epoch,
             snapshot_id: frontier.index << 16 | replica_id.0 & 0xffff,
             applied_frontier: frontier,
             conf_state,

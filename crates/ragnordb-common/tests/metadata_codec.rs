@@ -287,6 +287,8 @@ fn timestamp_reservation_rpc_outcome_preserves_the_committed_frontier() {
 fn metadata_snapshot_roundtrips_retired_replica_lifetimes() {
     let snapshot = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         cluster_id: Some("cluster-a".to_string()),
 
         nodes: vec![node(11, 7001), node(12, 7002)],
@@ -330,6 +332,8 @@ fn metadata_snapshot_roundtrips_retired_replica_lifetimes() {
 fn metadata_snapshot_rejects_noncanonical_node_order() {
     let snapshot = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         cluster_id: Some("cluster-a".to_string()),
 
         nodes: vec![node(12, 7002), node(11, 7001)],
@@ -364,6 +368,8 @@ fn phase_5_1_snapshot_without_allocator_derives_safe_high_water_marks() {
 
     let snapshot = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         cluster_id: Some("cluster-a".to_string()),
         nodes: vec![node(11, 7001), node(12, 7002)],
         tables: vec![table()],
@@ -409,6 +415,8 @@ fn phase_5_1_snapshot_without_allocator_derives_safe_high_water_marks() {
 fn current_metadata_snapshot_requires_allocator_state() {
     let snapshot = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         cluster_id: Some("cluster-a".to_string()),
         nodes: vec![node(11, 7001)],
         tables: Vec::new(),
@@ -443,6 +451,8 @@ fn current_metadata_snapshot_requires_allocator_state() {
 fn transitional_v1_snapshot_with_allocator_state_remains_readable() {
     let snapshot = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         cluster_id: Some("cluster-a".to_string()),
         nodes: vec![node(11, 7001)],
         tables: Vec::new(),
@@ -569,6 +579,8 @@ fn gc_lease_commands_reject_zero_and_expired_deadlines() {
 fn gc_snapshot_roundtrips_and_rejects_protection_below_safe_point() {
     let snapshot = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         cluster_id: Some("cluster-a".to_string()),
         nodes: Vec::new(),
         tables: Vec::new(),
@@ -595,6 +607,8 @@ fn gc_snapshot_roundtrips_and_rejects_protection_below_safe_point() {
 
     let invalid = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         gc_protections: vec![MetadataGcProtection {
             protected_timestamp: Timestamp(39),
             ..snapshot.gc_protections[0]
@@ -614,6 +628,8 @@ fn gc_snapshot_roundtrips_and_rejects_protection_below_safe_point() {
 fn previous_snapshot_version_decodes_with_empty_gc_state() {
     let snapshot = MetadataSnapshot {
         tablet_splits: Vec::new(),
+        replica_moves: Vec::new(),
+        tablet_merges: Vec::new(),
         cluster_id: Some("cluster-a".to_string()),
         nodes: vec![node(11, 7001)],
         tables: Vec::new(),

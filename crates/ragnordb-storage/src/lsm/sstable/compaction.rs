@@ -270,37 +270,38 @@ pub(super) fn generation_records(
 }
 
 impl TabletFiles {
-    pub(super) fn compact(&self) -> Result<()> {
+    pub(super) fn compact(&self, mut required: Option<RowBounds>) -> Result<()> {
         let _compaction = lock(&self.compaction);
+        let mut exact = required.is_some() || self.exact_range();
         loop {
             let (tables, published) = {
                 let state = lock(&self.state);
                 (state.tables.clone(), state.published)
             };
-            let bounds = self.trim_bounds(&tables)?;
-            let trim = published
-                && bounds
-                    .as_ref()
-                    .is_some_and(|bounds| bounds.worth_trimming(&tables));
-            drop(tables);
-            let (start, inputs) = {
-                let state = lock(&self.state);
-                let mut newer = 0;
-                let mut start = (trim && !state.tables.is_empty()).then_some(0);
-                for (index, table) in state.tables.iter().enumerate().rev() {
-                    if !trim
-                        && state.tables.len() - index >= COMPACTION_TABLES
-                        && table.bytes <= newer
-                    {
-                        start = Some(index);
-                    }
-                    newer += table.bytes;
-                }
-                match start {
-                    Some(start) if !state.closed => (start, state.tables[start..].to_vec()),
-                    _ => return Ok(()),
-                }
+            let bounds = match required.take() {
+                Some(bounds) => Some(bounds),
+                None => self.trim_bounds(&tables)?,
             };
+            let trim = published
+                && match &bounds {
+                    Some(bounds) if exact => bounds.any_outside(&tables)?,
+                    Some(bounds) => bounds.worth_trimming(&tables),
+                    None => false,
+                };
+            exact = false;
+            let mut newer = 0;
+            let mut start = (trim && !tables.is_empty()).then_some(0);
+            for (index, table) in tables.iter().enumerate().rev() {
+                if !trim && tables.len() - index >= COMPACTION_TABLES && table.bytes <= newer {
+                    start = Some(index);
+                }
+                newer += table.bytes;
+            }
+            let Some(start) = start.filter(|_| !lock(&self.state).closed) else {
+                return Ok(());
+            };
+            let inputs = tables[start..].to_vec();
+            drop(tables);
             let _space = self
                 .store
                 .disk
@@ -317,7 +318,9 @@ impl TabletFiles {
                 for record in Merge::new(&inputs, &[])? {
                     let (key, value) = record?;
                     if value.is_none() && start == 0
-                        || bounds.as_ref().is_some_and(|bounds| bounds.excludes(&key))
+                        || bounds
+                            .as_ref()
+                            .is_some_and(|bounds| bounds.excludes_version(&key))
                     {
                         continue;
                     }
