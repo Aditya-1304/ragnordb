@@ -71,6 +71,7 @@ message MetadataCommand {
         ReplicaMove begin_replica_move = 24;
         FinishReplicaMove finish_replica_move = 25;
         TabletMergeStep tablet_merge_step = 26;
+        RemoveDroppedTable remove_dropped_table = 27;
     }
 }
 
@@ -99,6 +100,10 @@ message TabletMergeStep {
     ragnordb.ids.TabletId merged_tablet_id = 2;
     uint32 step = 3;
     uint64 node_id = 4;
+}
+
+message RemoveDroppedTable {
+    ragnordb.ids.TableId table_id = 1;
 }
 
 message TabletMerge {

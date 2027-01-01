@@ -53,6 +53,19 @@ pub fn execution_response(result: &ExecutionResult) -> JsonValue {
             "rows": []
         }),
 
+        ExecutionResult::DroppedTables | ExecutionResult::AlteredTable => json!({
+            "ok": true,
+            "result": {
+                "type": if matches!(result, ExecutionResult::DroppedTables) {
+                    "dropped_tables"
+                } else {
+                    "altered_table"
+                }
+            },
+            "columns": [],
+            "rows": []
+        }),
+
         ExecutionResult::Mutation {
             operation,
             affected_rows,
@@ -172,6 +185,8 @@ pub fn execution_stats(result: &ExecutionResult) -> ExecutionStats {
         ExecutionResult::CreatedTable { .. }
         | ExecutionResult::CreatedIndex { .. }
         | ExecutionResult::DroppedIndex
+        | ExecutionResult::DroppedTables
+        | ExecutionResult::AlteredTable
         | ExecutionResult::TransactionStarted { .. }
         | ExecutionResult::TransactionRolledBack { .. } => ExecutionStats {
             rows_read: 0,

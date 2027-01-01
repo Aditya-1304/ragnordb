@@ -6,6 +6,7 @@ use std::{
 use ragnordb_catalog::{Catalog, TableSchema};
 use ragnordb_common::{
     Error, Result,
+    catalog_codec::is_dropped_name,
     codec::Value,
     ids::{ColumnId, TableId},
 };
@@ -109,7 +110,16 @@ impl<'a> Scope<'a> {
             .iter()
             .filter_map(|id| table.column_ordinal(*id))
             .collect();
-        self.push(name, columns, primary_key)
+        let offset = self.width();
+        self.push(name, columns, primary_key)?;
+        if let Some(relation) = self.relations.last_mut() {
+            relation.merged = (offset..)
+                .zip(&table.columns)
+                .filter(|(_, column)| column.is_dropped())
+                .map(|(ordinal, _)| ordinal)
+                .collect();
+        }
+        Ok(())
     }
 
     fn find(&self, table: Option<&str>, name: &str) -> Result<Option<BoundColumnRef>> {
@@ -981,7 +991,9 @@ fn bind_projection(
                 continue;
             }
             for column in &relation.columns {
-                if wildcard.is_none() && relation.merged.contains(&column.ordinal) {
+                if wildcard.is_none() && relation.merged.contains(&column.ordinal)
+                    || is_dropped_name(&column.name)
+                {
                     continue;
                 }
                 push_output(

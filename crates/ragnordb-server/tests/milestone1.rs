@@ -66,7 +66,7 @@ async fn sql_connection_returns_framed_json_error() {
     let stream = TcpStream::connect(addr).await.unwrap();
     let (mut reader, mut writer) = stream.into_split();
 
-    write_sql_frame(&mut writer, "DROP TABLE missing")
+    write_sql_frame(&mut writer, "CREATE VIEW missing AS SELECT 1")
         .await
         .unwrap();
 

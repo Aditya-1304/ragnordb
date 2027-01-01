@@ -172,6 +172,8 @@ fn visit_literals(plan: &mut Plan, visit: &mut impl FnMut(&mut Value)) {
         Plan::CreateTable(_)
         | Plan::CreateIndex(_)
         | Plan::DropIndex { .. }
+        | Plan::DropTables(_)
+        | Plan::AlterTable(_)
         | Plan::Query(_)
         | Plan::Begin
         | Plan::Commit

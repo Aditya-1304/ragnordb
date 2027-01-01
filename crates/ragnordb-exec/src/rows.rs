@@ -249,6 +249,12 @@ pub(super) fn validate_constructed_value(column: &ColumnSchema, value: &Value) -
     Ok(())
 }
 
+pub(super) fn decode_schema_row(schema: &TableSchema, bytes: &[u8]) -> Result<Row> {
+    let mut row = decode_row(bytes)?;
+    row.values.resize(schema.columns.len(), Value::Null);
+    Ok(row)
+}
+
 pub(super) fn validate_stored_keyed_row(schema: &TableSchema, keyed_row: &KeyedRow) -> Result<()> {
     validate_stored_row(schema, &keyed_row.row)?;
 

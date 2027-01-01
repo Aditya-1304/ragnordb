@@ -185,6 +185,9 @@ pub enum MetadataCommand {
         abort: bool,
     },
 
+    RemoveDroppedTable {
+        table_id: TableId,
+    },
     TabletMergeStep {
         tablet_id: TabletId,
         merged_tablet_id: TabletId,
@@ -1068,6 +1071,13 @@ impl MetadataCommand {
                 Ok(())
             }
 
+            Self::RemoveDroppedTable { table_id } => {
+                if table_id.0 == 0 {
+                    return Err(MetadataCommandCodecError::ZeroTableId);
+                }
+                Ok(())
+            }
+
             Self::TabletMergeStep {
                 tablet_id,
                 merged_tablet_id,
@@ -1268,6 +1278,12 @@ impl MetadataCommand {
                 abort: *abort,
             }),
 
+            Self::RemoveDroppedTable { table_id } => {
+                Command::RemoveDroppedTable(metadata::RemoveDroppedTable {
+                    table_id: Some(table_id.to_proto()),
+                })
+            }
+
             Self::TabletMergeStep {
                 tablet_id,
                 merged_tablet_id,
@@ -1453,6 +1469,10 @@ impl MetadataCommand {
                 tablet_id: TabletId::from_proto(command.tablet_id.unwrap_or_default()),
                 target_replica_id: ReplicaId(command.target_replica_id),
                 abort: command.abort,
+            },
+
+            Some(Command::RemoveDroppedTable(command)) => Self::RemoveDroppedTable {
+                table_id: TableId::from_proto(command.table_id.unwrap_or_default()),
             },
 
             Some(Command::TabletMergeStep(command)) => Self::TabletMergeStep {

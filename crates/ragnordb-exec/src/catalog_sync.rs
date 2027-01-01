@@ -1,4 +1,5 @@
 use super::*;
+use ragnordb_common::catalog_codec::is_dropped_name;
 
 impl LocalExecutor {
     /// Refresh the local SQL catalog cache from committed metadata state.
@@ -23,8 +24,26 @@ impl LocalExecutor {
         }
 
         let mut changed = false;
-        for definition in creator.list_tables() {
+        let (known, new): (Vec<_>, Vec<_>) =
+            creator.list_tables().into_iter().partition(|definition| {
+                self.catalog
+                    .catalog()
+                    .table_by_id(TableId(definition.table_id))
+                    .is_some()
+            });
+        for definition in known.into_iter().chain(new) {
             let table_id = TableId(definition.table_id);
+            if is_dropped_name(&definition.name) {
+                let version = definition.schema_version;
+                let current = self.catalog.catalog().table_by_id(table_id);
+                if current.is_none_or(|current| current.schema_version < version) {
+                    self.catalog.install_replicated_definition(definition)?;
+                    changed = true;
+                }
+                changed |= self.tablet_routers.remove(&table_id).is_some();
+                changed |= self.metadata_table_ids.insert(table_id);
+                continue;
+            }
             let descriptors = creator.table_descriptors(table_id)?;
             let router = self.build_metadata_router(&definition, &descriptors)?;
 
@@ -32,8 +51,7 @@ impl LocalExecutor {
 
             if let Some(existing) = schema {
                 let current = existing.to_definition();
-                if definition.index.is_some() && definition.schema_version > current.schema_version
-                {
+                if definition.schema_version > current.schema_version {
                     self.catalog
                         .install_replicated_definition(definition.clone())?;
                     changed = true;

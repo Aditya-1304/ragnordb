@@ -289,6 +289,9 @@ impl TabletSplitter {
         };
         let mut starts = BTreeMap::new();
         for descriptor in state.tablets() {
+            if state.is_table_dropped(descriptor.table_id) {
+                continue;
+            }
             if let PartitionSpec::Range { start_key, .. } = &descriptor.partition {
                 starts.insert((descriptor.table_id, start_key), descriptor);
             }

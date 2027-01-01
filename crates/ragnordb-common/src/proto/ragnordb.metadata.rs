@@ -26,7 +26,7 @@ pub struct MetadataCommand {
     pub logical_command_id: ::core::option::Option<super::ids::LogicalCommandId>,
     #[prost(
         oneof = "metadata_command::Command",
-        tags = "2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+        tags = "2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
     )]
     pub command: ::core::option::Option<metadata_command::Command>,
 }
@@ -91,6 +91,8 @@ pub mod metadata_command {
         FinishReplicaMove(super::FinishReplicaMove),
         #[prost(message, tag = "26")]
         TabletMergeStep(super::TabletMergeStep),
+        #[prost(message, tag = "27")]
+        RemoveDroppedTable(super::RemoveDroppedTable),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -134,6 +136,11 @@ pub struct TabletMergeStep {
     pub step: u32,
     #[prost(uint64, tag = "4")]
     pub node_id: u64,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RemoveDroppedTable {
+    #[prost(message, optional, tag = "1")]
+    pub table_id: ::core::option::Option<super::ids::TableId>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TabletMerge {

@@ -68,7 +68,7 @@ impl MetadataProposalClient {
         )
     }
 
-    pub(super) fn propose_admin_command(
+    pub(crate) fn propose_admin_command(
         &self,
         command: MetadataCommand,
         timeout: Duration,
@@ -790,7 +790,7 @@ impl MetadataTableCreator for MetadataProposalClient {
         self.propose_create_table_topology(request, request_id, None, timeout)
     }
 
-    fn update_index(
+    fn update_table(
         &self,
         table: ragnordb_common::catalog_codec::TableDefinition,
         timeout: Duration,
@@ -800,6 +800,9 @@ impl MetadataTableCreator for MetadataProposalClient {
             table,
         };
         match self.propose_admin_command(command, timeout)? {
+            MetadataApplyOutcome::Rejected(
+                rejection @ ragnordb_catalog::MetadataRejection::TableNameConflict(_),
+            ) => Err(Error::ConstraintViolation(rejection.to_string())),
             MetadataApplyOutcome::Rejected(rejection) => {
                 Err(Error::WriteConflict(rejection.to_string()))
             }

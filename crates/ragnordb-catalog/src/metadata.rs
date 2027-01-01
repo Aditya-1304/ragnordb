@@ -16,22 +16,22 @@ use std::{
 
 use ragnordb_common::{
     Error, Result,
-    catalog_codec::TableDefinition,
+    catalog_codec::{IndexDefinition, TableDefinition, dropped_name, is_dropped_name},
     ids::{
         ClientRequestId, CommandKind, LogicalCommandId, NodeId, RaftGroupId, ReplicaId, RequestId,
         TableId, TabletId, Timestamp,
     },
     metadata_codec::{
         CreateTableRequest, DesiredReplica, DesiredReplicaPlacement, DesiredReplicaRole,
-        INITIAL_METADATA_TABLET_HIGH_WATER, MergePhase, MergeStep, MetadataAllocatorState,
-        MetadataCachedOutcome, MetadataClientSession, MetadataCommand, MetadataGcProtection,
-        MetadataRequestDeduplication, MetadataSnapshot, NodeDescriptor, NodeLifecycle,
-        PartitionSpec, PlacementPolicy, ReplicaMove, RetiredReplicaLifetime, TabletDescriptor,
-        TabletMerge, TabletSplit,
+        INITIAL_METADATA_RAFT_GROUP_HIGH_WATER, INITIAL_METADATA_TABLET_HIGH_WATER, MergePhase,
+        MergeStep, MetadataAllocatorState, MetadataCachedOutcome, MetadataClientSession,
+        MetadataCommand, MetadataGcProtection, MetadataRequestDeduplication, MetadataSnapshot,
+        NodeDescriptor, NodeLifecycle, PartitionSpec, PlacementPolicy, ReplicaMove,
+        RetiredReplicaLifetime, TabletDescriptor, TabletMerge, TabletSplit,
     },
 };
 
-use crate::{Catalog, TableSchema};
+use crate::{Catalog, ColumnSchema, TableSchema};
 
 /// Phase 5.2 creates one initial ordered range per table. The persisted table
 /// count remains only an initial topology hint; live ownership is descriptor
@@ -689,6 +689,31 @@ impl MetadataState {
     pub fn is_replica_retired(&self, raft_group_id: RaftGroupId, replica_id: ReplicaId) -> bool {
         self.retired_replicas
             .contains_key(&(raft_group_id, replica_id))
+            || self.is_group_removed(raft_group_id)
+    }
+
+    fn is_group_removed(&self, raft_group_id: RaftGroupId) -> bool {
+        (INITIAL_METADATA_RAFT_GROUP_HIGH_WATER + 1..=self.allocator.max_raft_group_id)
+            .contains(&raft_group_id.0)
+            && !self.tablet_ids_by_raft_group.contains_key(&raft_group_id)
+            && !self
+                .tablet_splits
+                .values()
+                .any(|split| split.child_raft_group_id == raft_group_id)
+    }
+
+    pub fn is_table_dropped(&self, table_id: TableId) -> bool {
+        self.tables
+            .get(&table_id)
+            .is_some_and(|table| table.is_dropped())
+    }
+
+    pub fn dropped_tables(&self) -> BTreeSet<TableId> {
+        self.tablets
+            .values()
+            .map(|tablet| tablet.table_id)
+            .filter(|table_id| self.is_table_dropped(*table_id))
+            .collect()
     }
 
     /// Return the committed retirement proof for one replica lifetime.
@@ -914,6 +939,10 @@ impl MetadataState {
                 merged_tablet_id,
                 step,
             } => self.apply_tablet_merge_step(tablet_id, merged_tablet_id, step),
+
+            MetadataCommand::RemoveDroppedTable { table_id } => {
+                self.apply_remove_dropped_table(table_id)
+            }
         }
     }
 
@@ -1156,14 +1185,17 @@ impl MetadataState {
                     )));
                 };
 
-                let Some(tablet) = state.tablets.get(&tablet_id) else {
+                let tablet = state.tablets.get(&tablet_id);
+                if tablet.is_none() && !table.is_dropped() {
                     return Err(Error::CorruptData(format!(
                         "metadata snapshot request cache references unknown tablet {}",
                         tablet_id.0,
                     )));
-                };
+                }
 
-                if tablet.table_id != table_id || tablet.raft_group_id != raft_group_id {
+                if tablet.is_some_and(|tablet| {
+                    tablet.table_id != table_id || tablet.raft_group_id != raft_group_id
+                }) {
                     return Err(Error::CorruptData(format!(
                         "metadata snapshot request cache has inconsistent CREATE TABLE identities for table {}",
                         table.id.0,
@@ -1685,11 +1717,24 @@ impl MetadataState {
             ));
         }
 
+        if is_dropped_name(&request.table_name)
+            || request
+                .columns
+                .iter()
+                .any(|column| is_dropped_name(&column.name))
+        {
+            return invalid("names cannot contain a NUL character");
+        }
+
         if let Some(index) = &request.index
-            && self
-                .tables
-                .get(&index.table_id)
-                .is_none_or(|table| table.index.is_some())
+            && self.tables.get(&index.table_id).is_none_or(|table| {
+                table.index.is_some()
+                    || table.is_dropped()
+                    || index
+                        .column_ids
+                        .iter()
+                        .any(|id| table.column_by_id(*id).is_none_or(ColumnSchema::is_dropped))
+            })
         {
             return MetadataApplyOutcome::Rejected(MetadataRejection::UnknownTable(index.table_id));
         }
@@ -2432,12 +2477,46 @@ impl MetadataState {
     }
 
     fn publish_tablet_merge(&mut self, tablet_id: TabletId, merged_tablet_id: TabletId) {
-        let (Some(merged), Some(placement)) = (
-            self.tablets.remove(&merged_tablet_id),
-            self.desired_placements.remove(&merged_tablet_id),
-        ) else {
+        let Some(merged) = self.retire_tablet(merged_tablet_id) else {
             return;
         };
+        if let Some(tablet) = self.tablets.get_mut(&tablet_id) {
+            tablet.tablet_epoch += 1;
+            tablet.partition = match (&tablet.partition, merged.partition) {
+                (PartitionSpec::Range { start_key, .. }, PartitionSpec::Range { end_key, .. }) => {
+                    PartitionSpec::Range {
+                        start_key: start_key.clone(),
+                        end_key,
+                    }
+                }
+                (partition, _) => partition.clone(),
+            };
+        }
+    }
+
+    fn apply_remove_dropped_table(&mut self, table_id: TableId) -> MetadataApplyOutcome {
+        if !self.is_table_dropped(table_id) {
+            return invalid("only a dropped table can be removed");
+        }
+        let tablets = self.tablets_for_table(table_id);
+        if tablets.is_empty() {
+            return MetadataApplyOutcome::AlreadyApplied;
+        }
+        if tablets
+            .iter()
+            .any(|tablet| self.tablet_is_changing(tablet.tablet_id))
+        {
+            return invalid("a tablet of the dropped table is still changing");
+        }
+        for tablet in tablets {
+            self.retire_tablet(tablet.tablet_id);
+        }
+        MetadataApplyOutcome::Applied
+    }
+
+    fn retire_tablet(&mut self, tablet_id: TabletId) -> Option<TabletDescriptor> {
+        let merged = self.tablets.remove(&tablet_id)?;
+        let placement = self.desired_placements.remove(&tablet_id)?;
         self.tablet_ids_by_raft_group.remove(&merged.raft_group_id);
         for replica in &placement.replicas {
             self.retired_replicas.insert(
@@ -2452,18 +2531,7 @@ impl MetadataState {
                 },
             );
         }
-        if let Some(tablet) = self.tablets.get_mut(&tablet_id) {
-            tablet.tablet_epoch += 1;
-            tablet.partition = match (&tablet.partition, merged.partition) {
-                (PartitionSpec::Range { start_key, .. }, PartitionSpec::Range { end_key, .. }) => {
-                    PartitionSpec::Range {
-                        start_key: start_key.clone(),
-                        end_key,
-                    }
-                }
-                (partition, _) => partition.clone(),
-            };
-        }
+        Some(merged)
     }
 
     fn apply_desired_placement(
@@ -2739,23 +2807,31 @@ impl MetadataState {
             });
         }
 
-        let dropped = |schema: &TableSchema| schema.index.as_ref().is_some_and(|i| i.is_dropped());
         let without_state = |schema: &TableSchema| {
             schema
                 .index
                 .as_ref()
                 .map(|index| (index.table_id, index.column_ids.clone(), index.unique))
         };
-        if dropped(&existing) || without_state(&existing) != without_state(&updated) {
-            return MetadataApplyOutcome::Rejected(MetadataRejection::InvalidCommand(
-                "only the state of a live index can change".to_string(),
-            ));
+        if existing.is_dropped() || without_state(&existing) != without_state(&updated) {
+            return invalid("only the state of a live index or table can change");
         }
 
-        if updated.name != existing.name && !dropped(&updated) {
-            return MetadataApplyOutcome::Rejected(MetadataRejection::TableRenameNotSupported(
-                updated.id,
-            ));
+        if updated.name != existing.name {
+            if updated.is_dropped() {
+                if updated.name != dropped_name(&existing.name, existing.id.0) {
+                    return invalid("names cannot contain a NUL character");
+                }
+            } else if updated.index.is_some() {
+                return MetadataApplyOutcome::Rejected(MetadataRejection::TableRenameNotSupported(
+                    updated.id,
+                ));
+            }
+            if self.table_ids_by_name.contains_key(&updated.name) {
+                return MetadataApplyOutcome::Rejected(MetadataRejection::TableNameConflict(
+                    updated.name,
+                ));
+            }
         }
 
         if updated.tablet_count != existing.tablet_count {
@@ -2778,7 +2854,26 @@ impl MetadataState {
 
         for (existing_column, updated_column) in existing.columns.iter().zip(updated.columns.iter())
         {
-            if existing_column != updated_column {
+            let droppable = existing.index.is_none()
+                && !existing
+                    .primary_key_column_ids
+                    .contains(&existing_column.id);
+            let allowed = if existing_column.is_dropped() {
+                existing_column == updated_column
+            } else if updated_column.is_dropped() {
+                droppable
+                    && updated_column.nullable
+                    && updated_column.name
+                        == dropped_name(&existing_column.name, existing_column.id.0)
+            } else {
+                (existing.index.is_none() || existing_column.name == updated_column.name)
+                    && (existing_column.nullable == updated_column.nullable
+                        || droppable && updated_column.nullable)
+            };
+            if !allowed
+                || existing_column.id != updated_column.id
+                || existing_column.ty != updated_column.ty
+            {
                 return MetadataApplyOutcome::Rejected(MetadataRejection::ExistingColumnChanged(
                     existing_column.id,
                 ));
@@ -2793,6 +2888,10 @@ impl MetadataState {
             .unwrap_or(0);
 
         for added_column in updated.columns.iter().skip(existing.columns.len()) {
+            if added_column.is_dropped() {
+                return invalid("names cannot contain a NUL character");
+            }
+
             if added_column.id.0 <= max_existing_column_id {
                 return MetadataApplyOutcome::Rejected(MetadataRejection::ColumnIdReuse(
                     added_column.id,
@@ -2808,15 +2907,55 @@ impl MetadataState {
             }
         }
 
-        let table_id = updated.id;
-        let updated_name = updated.name.clone();
-
-        self.tables.insert(table_id, Arc::new(updated));
-
-        self.table_ids_by_name.remove(&existing.name);
-        self.table_ids_by_name.insert(updated_name, table_id);
+        if updated.index.is_none() {
+            self.update_indexes_of(&updated);
+        }
+        self.replace_table(updated);
 
         MetadataApplyOutcome::Applied
+    }
+
+    fn replace_table(&mut self, updated: TableSchema) {
+        if let Some(existing) = self.tables.get(&updated.id) {
+            self.table_ids_by_name.remove(&existing.name);
+        }
+        self.table_ids_by_name
+            .insert(updated.name.clone(), updated.id);
+        self.tables.insert(updated.id, Arc::new(updated));
+    }
+
+    fn update_indexes_of(&mut self, table: &TableSchema) {
+        let mut changed = Vec::new();
+        for schema in self.tables.values() {
+            let Some(index) = schema
+                .index
+                .as_ref()
+                .filter(|index| index.table_id == table.id && !index.is_dropped())
+            else {
+                continue;
+            };
+            let mut updated = schema.as_ref().clone();
+            updated.columns = schema
+                .columns
+                .iter()
+                .filter_map(|column| table.column_by_id(column.id).cloned())
+                .collect();
+            if table.is_dropped() || updated.columns.iter().any(ColumnSchema::is_dropped) {
+                updated.columns = schema.columns.clone();
+                updated.name = dropped_name(&schema.name, schema.id.0);
+                updated.index = Some(IndexDefinition {
+                    ready_ts: IndexDefinition::DROPPED,
+                    ..index.clone()
+                });
+            }
+            if updated != **schema {
+                updated.schema_version += 1;
+                changed.push(updated);
+            }
+        }
+        for index in changed {
+            self.replace_table(index);
+        }
     }
 
     fn require_initialized(&self) -> std::result::Result<(), MetadataRejection> {

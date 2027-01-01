@@ -395,6 +395,9 @@ fn build_routing_snapshot(generation: u64, state: &MetadataState) -> Result<Rout
     for schema in state.list_tables() {
         let table_id = schema.id;
         let descriptors = state.tablets_for_table(table_id);
+        if descriptors.is_empty() && schema.is_dropped() {
+            continue;
+        }
         let router = TabletRouter::new(table_id, &descriptors).map_err(|error| {
             Error::CorruptData(format!(
                 "metadata route for table {} is invalid: {error}",

@@ -536,6 +536,11 @@ impl LocalExecutor {
         let request_context = request_context.ok_or_else(|| {
             Error::InvalidArgument("distributed scans require a tablet request context".to_string())
         })?;
+        let width = self.row_width(table_id)?;
+        let emit = &mut |key: RowKey, mut row: Row| {
+            row.values.resize(width, Value::Null);
+            emit(key, row)
+        };
         request_context.check_active()?;
         let mut initial_routes = gateway.lookup_scan_routes(table_id, logical_span)?;
         request_context.check_active()?;
@@ -844,6 +849,19 @@ impl LocalExecutor {
         Ok(fetched)
     }
 
+    fn row_width(&self, table_id: TableId) -> Result<usize> {
+        self.schema_snapshot()
+            .table_by_id(table_id)
+            .map(|schema| schema.columns.len())
+            .ok_or_else(|| Error::SchemaMismatch(format!("unknown table ID {}", table_id.0)))
+    }
+
+    pub(super) fn decode_stored_row(&self, table_id: TableId, bytes: &[u8]) -> Result<Row> {
+        let mut row = decode_row(bytes)?;
+        row.values.resize(self.row_width(table_id)?, Value::Null);
+        Ok(row)
+    }
+
     /// Read one row from the local compatibility tablet or the server gateway,
     /// overlaying a transaction's own pending mutation before consulting
     /// committed remote state.
@@ -869,7 +887,9 @@ impl LocalExecutor {
         let encoded_key = ragnordb_storage::key::encode_row_key(row_key)?;
         if let Some(mutation) = transaction.pending_write(&encoded_key) {
             return match mutation {
-                Mutation::Put(encoded_row) => decode_row(encoded_row).map(Some),
+                Mutation::Put(encoded_row) => self
+                    .decode_stored_row(row_key.table_id, encoded_row)
+                    .map(Some),
                 Mutation::Delete => Ok(None),
             };
         }
@@ -918,7 +938,7 @@ impl LocalExecutor {
             let Some(lock) = inspection.intent else {
                 return inspection
                     .visible_row
-                    .map(|encoded_row| decode_row(&encoded_row))
+                    .map(|encoded_row| self.decode_stored_row(row_key.table_id, &encoded_row))
                     .transpose();
             };
 

@@ -9,7 +9,7 @@ use std::{
 };
 
 use ragnordb_catalog::ColumnSchema;
-use ragnordb_common::catalog_codec::DataType;
+use ragnordb_common::catalog_codec::{DataType, TableDefinition};
 use ragnordb_common::codec::Value;
 use ragnordb_common::ids::{ColumnId, TableId};
 
@@ -721,4 +721,6 @@ pub enum BoundStatement {
     ShowTransactions,
     CreateIndex(BoundCreateIndex),
     DropIndex { name: String, if_exists: bool },
+    DropTables(Vec<TableDefinition>),
+    AlterTable(Option<TableDefinition>),
 }

@@ -124,7 +124,11 @@ impl TabletSplitter {
             };
             let result = match state.tablet_split(descriptor.tablet_id) {
                 Some(split) => self.finish(&state, descriptor, split, &handle, shutdown),
-                None if state.tablet_is_changing(descriptor.tablet_id) => Ok(()),
+                None if state.tablet_is_changing(descriptor.tablet_id)
+                    || state.is_table_dropped(descriptor.table_id) =>
+                {
+                    Ok(())
+                }
                 None => self.begin(&state, descriptor, shutdown),
             };
             if let Err(error) = result {

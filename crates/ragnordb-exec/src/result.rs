@@ -82,6 +82,10 @@ pub enum ExecutionResult {
 
     DroppedIndex,
 
+    DroppedTables,
+
+    AlteredTable,
+
     /// A DML statement matched or inserted a number of rows.
     Mutation {
         operation: DmlOperation,

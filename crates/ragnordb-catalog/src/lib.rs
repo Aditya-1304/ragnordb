@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ragnordb_common::catalog_codec::{
-    ColumnDefinition, DataType, IndexDefinition, TableDefinition,
+    ColumnDefinition, DataType, IndexDefinition, TableDefinition, is_dropped_name,
 };
 use ragnordb_common::ids::{ColumnId, TableId};
 use ragnordb_common::{Error, Result};
@@ -47,6 +47,10 @@ pub struct ColumnSchema {
 }
 
 impl ColumnSchema {
+    pub fn is_dropped(&self) -> bool {
+        is_dropped_name(&self.name)
+    }
+
     /// Convert the in-memory column metadata into its durable representation.
     fn to_definition(&self) -> ColumnDefinition {
         ColumnDefinition {
@@ -99,6 +103,10 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    pub fn is_dropped(&self) -> bool {
+        is_dropped_name(&self.name)
+    }
+
     /// Find a column by its canonical SQL identifier.
     pub fn column_by_name(&self, name: &str) -> Option<&ColumnSchema> {
         self.columns.iter().find(|column| column.name == name)
@@ -216,8 +224,10 @@ pub trait Catalog: Send + Sync {
 pub fn index_generation<'a>(tables: impl IntoIterator<Item = &'a Arc<TableSchema>>) -> u64 {
     tables
         .into_iter()
-        .filter_map(|table| table.index.as_ref())
-        .map(|index| 1 + u64::from(index.is_dropped()))
+        .map(|table| match &table.index {
+            Some(index) => 1 + u64::from(index.is_dropped()),
+            None => table.schema_version - 1,
+        })
         .sum()
 }
 
@@ -398,11 +408,12 @@ impl MemoryCatalog {
                 return Ok(existing.clone());
             }
 
-            let updates_index = existing.index.is_some()
-                && schema.index.is_some()
-                && schema.schema_version > existing.schema_version;
-            if updates_index {
-                self.table_ids_by_name.remove(&existing.name);
+            if existing.index.is_some() == schema.index.is_some()
+                && schema.schema_version > existing.schema_version
+            {
+                if self.table_ids_by_name.get(&existing.name) == Some(&schema.id) {
+                    self.table_ids_by_name.remove(&existing.name);
+                }
                 return Ok(self.publish(schema));
             }
 

@@ -217,7 +217,9 @@ impl LocalExecutor {
         keys.iter()
             .zip(fetched)
             .map(|(key, fetched)| match fetched {
-                Some(row) => row.map(|row| decode_row(&row)).transpose(),
+                Some(row) => row
+                    .map(|row| self.decode_stored_row(key.table_id, &row))
+                    .transpose(),
                 None if track => self.point_row(transaction, key, request_context),
                 None => self.untracked_point_row(transaction, key, request_context),
             })
@@ -757,26 +759,13 @@ impl LocalExecutor {
         )
     }
 
-    pub fn set_index_state(
-        &self,
-        index: &TableSchema,
-        ready_ts: Timestamp,
-        timeout: Duration,
-    ) -> Result<()> {
-        let mut updated = index.to_definition();
-        updated.schema_version += 1;
-        if ready_ts == IndexDefinition::DROPPED {
-            updated.name = format!("{}\0{}", index.name, index.id.0);
-        }
-        if let Some(definition) = &mut updated.index {
-            definition.ready_ts = ready_ts;
-        }
+    pub fn update_table(&self, definition: TableDefinition, timeout: Duration) -> Result<()> {
         self.metadata_table_creator
             .as_ref()
             .ok_or(Error::NotImplemented(
-                "indexes need a metadata-backed table",
+                "schema changes need a metadata-backed table",
             ))?
-            .update_index(updated, timeout)
+            .update_table(definition, timeout)
     }
 
     pub fn backfill_index(
@@ -787,10 +776,17 @@ impl LocalExecutor {
         transaction: &mut Transaction,
         request_context: &mut TabletRequestContext,
     ) -> Result<Option<RowKey>> {
-        let base = self
-            .schema_snapshot()
+        let schema = self.schema_snapshot();
+        let base = schema
             .table_by_id(definition(index)?.table_id)
-            .ok_or_else(|| Error::SchemaMismatch("the indexed table is missing".to_string()))?;
+            .filter(|_| {
+                schema
+                    .table_by_id(index.id)
+                    .is_some_and(|index| !index.is_dropped())
+            })
+            .ok_or_else(|| {
+                Error::SchemaMismatch(format!("index {} was dropped while building", index.name))
+            })?;
         let span = match after {
             Some(key) => span_after(&ScanSpan::unbounded(), key, false)?,
             None => Some(ScanSpan::unbounded()),

@@ -1,6 +1,9 @@
 use super::*;
 use ragnordb_catalog::{Catalog, TableSchema};
-use ragnordb_common::catalog_codec::IndexDefinition;
+use ragnordb_common::{
+    catalog_codec::{IndexDefinition, TableDefinition, dropped_name},
+    ids::TableId,
+};
 use ragnordb_sql::BoundCreateIndex;
 
 const SCHEMA_WAIT: Duration = Duration::from_secs(5);
@@ -36,6 +39,11 @@ impl DatabaseServices {
     pub(super) fn sync_schema(&self, transaction: &mut ragnordb_txn::Transaction) -> Result<()> {
         transaction.set_schema_generation(self.wait_for_schema()?);
         Ok(())
+    }
+
+    pub(super) fn sync_latest_schema(&self) -> Result<()> {
+        self.latest_timestamp()?;
+        self.wait_for_schema().map(drop)
     }
 
     fn latest_timestamp(&self) -> Result<Timestamp> {
@@ -89,10 +97,8 @@ impl DatabaseServices {
             None => {
                 let detached = self.read_executor()?.detached_remote_execution_view();
                 let topology = detached.create_index(plan, DDL_TIMEOUT)?;
-                let index = Arc::new(TableSchema::from_definition(topology.definition.clone())?);
-                let mut executor = self.write_executor()?;
-                executor.install_metadata_table_topology(topology)?;
-                self.publish(&executor);
+                let index = Arc::new(TableSchema::from_definition(topology.definition)?);
+                self.wait_for_table(index.id, index.schema_version)?;
                 index
             }
         };
@@ -111,7 +117,7 @@ impl DatabaseServices {
         self.wait_for_schema()?;
         self.refresh_schema()?;
         let index = self.read_executor()?.schema_snapshot().index_by_name(name);
-        match index {
+        match index.filter(|index| !index.is_dropped()) {
             Some(index) => self.set_index_state(&index, IndexDefinition::DROPPED)?,
             None if if_exists => {}
             None => return Err(Error::SchemaMismatch(format!("unknown index: {name}"))),
@@ -120,16 +126,65 @@ impl DatabaseServices {
     }
 
     fn set_index_state(&self, index: &TableSchema, ready_ts: Timestamp) -> Result<()> {
+        let mut updated = self
+            .read_executor()?
+            .schema_snapshot()
+            .table_by_id(index.id)
+            .ok_or_else(|| Error::SchemaMismatch(format!("unknown index: {}", index.name)))?
+            .to_definition();
+        updated.schema_version += 1;
+        if ready_ts == IndexDefinition::DROPPED {
+            updated.name = dropped_name(&index.name, index.id.0);
+        }
+        if let Some(definition) = &mut updated.index {
+            definition.ready_ts = ready_ts;
+        }
+        self.update_table(updated)
+    }
+
+    pub(super) fn change_tables(&self, tables: Vec<TableDefinition>) -> Result<()> {
+        if tables.is_empty() {
+            return Ok(());
+        }
+        for table in tables {
+            self.update_table(table)?;
+        }
+        self.wait_until_granted("the metadata leader has not applied the schema change")
+    }
+
+    fn update_table(&self, updated: TableDefinition) -> Result<()> {
+        let (table_id, version) = (TableId(updated.table_id), updated.schema_version);
         let detached = self.read_executor()?.detached_remote_execution_view();
-        detached.set_index_state(index, ready_ts, DDL_TIMEOUT)?;
+        if let Err(error) = detached.update_table(updated, DDL_TIMEOUT) {
+            if matches!(
+                error,
+                Error::WriteConflict(_) | Error::ConstraintViolation(_)
+            ) {
+                self.sync_latest_schema()?;
+                let current = self
+                    .read_executor()?
+                    .schema_snapshot()
+                    .table_by_id(table_id);
+                if current.is_none_or(|current| current.schema_version >= version) {
+                    return Err(Error::WriteConflict(
+                        "the schema was changed by another statement".to_string(),
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        self.wait_for_table(table_id, version)
+    }
+
+    fn wait_for_table(&self, table_id: TableId, version: u64) -> Result<()> {
         let deadline = Instant::now() + SCHEMA_WAIT;
         loop {
             self.refresh_schema()?;
             let current = self
                 .read_executor()?
                 .schema_snapshot()
-                .table_by_id(index.id);
-            if current.is_some_and(|current| current.schema_version > index.schema_version)
+                .table_by_id(table_id);
+            if current.is_some_and(|current| current.schema_version >= version)
                 || Instant::now() >= deadline
             {
                 return Ok(());
@@ -138,18 +193,24 @@ impl DatabaseServices {
         }
     }
 
-    fn build_index(&self, index: &TableSchema) -> Result<()> {
-        let mut last_progress = Instant::now();
-        let created = self.index_generation.load(Ordering::Acquire);
-        while self.schema_generation() < created {
+    fn wait_until_granted(&self, reason: &str) -> Result<()> {
+        let started = Instant::now();
+        let published = self.index_generation.load(Ordering::Acquire);
+        while self.schema_generation() < published {
             let result = self.latest_timestamp();
-            if last_progress.elapsed() > BACKFILL_STALL {
+            if started.elapsed() > BACKFILL_STALL {
                 return result.and(Err(Error::ProposalUnavailable {
-                    reason: "the metadata leader has not applied the new index".to_string(),
+                    reason: reason.to_string(),
                 }));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        Ok(())
+    }
+
+    fn build_index(&self, index: &TableSchema) -> Result<()> {
+        self.wait_until_granted("the metadata leader has not applied the new index")?;
+        let mut last_progress = Instant::now();
 
         let mut client = [0_u8; 16];
         getrandom::fill(&mut client).map_err(|error| Error::Configuration(error.to_string()))?;
@@ -180,7 +241,9 @@ impl DatabaseServices {
                     rows = (rows * 2).min(BACKFILL_ROWS);
                 }
                 Ok(None) => break,
-                Err(error @ Error::ConstraintViolation(_)) => return Err(error),
+                Err(error @ (Error::ConstraintViolation(_) | Error::SchemaMismatch(_))) => {
+                    return Err(error);
+                }
                 Err(error) if last_progress.elapsed() > BACKFILL_STALL => return Err(error),
                 Err(_) => {
                     rows = (rows / 4).max(MIN_BACKFILL_ROWS);

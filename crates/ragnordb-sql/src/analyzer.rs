@@ -13,17 +13,18 @@
 use std::collections::HashSet;
 
 use ragnordb_catalog::{Catalog, ColumnSchema, TableSchema};
-use ragnordb_common::catalog_codec::DataType;
+use ragnordb_common::catalog_codec::{ColumnDefinition, DataType, TableDefinition, dropped_name};
 use ragnordb_common::codec::Value;
 use ragnordb_common::decimal::{Decimal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE};
 use ragnordb_common::ids::ColumnId;
 use ragnordb_common::{Error, Result};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, BinaryOperator, ColumnOption, ConflictTarget,
-    DataType as SqlDataType, Delete, ExactNumberInfo, Expr, FromTable, HiveDistributionStyle,
-    Ident, NullsDistinctOption, ObjectName, ObjectType, OnConflictAction, OnInsert, Query,
-    SelectItem, SetExpr, ShowStatementOptions, Statement as SqlStatement, TableConstraint,
-    TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue, WildcardAdditionalOptions,
+    AlterColumnOperation, AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator,
+    ColumnOption, ConflictTarget, DataType as SqlDataType, Delete, ExactNumberInfo, Expr,
+    FromTable, HiveDistributionStyle, Ident, NullsDistinctOption, ObjectName, ObjectType,
+    OnConflictAction, OnInsert, Query, SelectItem, SetExpr, ShowStatementOptions,
+    Statement as SqlStatement, TableConstraint, TableFactor, TableWithJoins, UnaryOperator,
+    Value as SqlValue, WildcardAdditionalOptions,
 };
 
 use crate::bound::{
@@ -75,6 +76,22 @@ pub fn analyze(statement: &Statement, catalog: &dyn Catalog) -> Result<BoundStat
                 if_exists: *if_exists,
             })
         }
+        SqlStatement::Drop {
+            object_type: ObjectType::Table,
+            if_exists,
+            names,
+            purge: false,
+            temporary: false,
+            ..
+        } => analyze_drop_tables(names, *if_exists, catalog),
+        SqlStatement::AlterTable {
+            name,
+            if_exists,
+            only: false,
+            operations,
+            location: None,
+            on_cluster: None,
+        } => analyze_alter_table(name, *if_exists, operations, catalog),
         SqlStatement::Insert(insert) => analyze_insert(insert, catalog),
         SqlStatement::Query(query) => Ok(lower_query(bind_query(query, catalog, &[], None)?)),
         SqlStatement::Update {
@@ -355,6 +372,169 @@ fn analyze_create_table(
         primary_key_column_ids,
         unique,
     }))
+}
+
+fn analyze_drop_tables(
+    names: &[ObjectName],
+    if_exists: bool,
+    catalog: &dyn Catalog,
+) -> Result<BoundStatement> {
+    let mut tables: Vec<TableDefinition> = Vec::with_capacity(names.len());
+    for name in names {
+        let name = simple_name(name)?;
+        let Some(schema) = catalog.table_by_name(&name) else {
+            if if_exists {
+                continue;
+            }
+            return Err(Error::SchemaMismatch(format!("unknown table: {name}")));
+        };
+        if tables.iter().any(|table| table.table_id == schema.id.0) {
+            continue;
+        }
+        let mut table = schema.to_definition();
+        table.name = dropped_name(&name, schema.id.0);
+        table.schema_version += 1;
+        tables.push(table);
+    }
+    Ok(BoundStatement::DropTables(tables))
+}
+
+fn analyze_alter_table(
+    name: &ObjectName,
+    if_exists: bool,
+    operations: &[AlterTableOperation],
+    catalog: &dyn Catalog,
+) -> Result<BoundStatement> {
+    let table_name = simple_name(name)?;
+    let Some(schema) = catalog.table_by_name(&table_name) else {
+        if if_exists {
+            return Ok(BoundStatement::AlterTable(None));
+        }
+        return Err(Error::SchemaMismatch(format!(
+            "unknown table: {table_name}"
+        )));
+    };
+    let original = schema.to_definition();
+    let mut table = original.clone();
+    let position = |table: &TableDefinition, name: &str| {
+        table.columns.iter().position(|column| column.name == name)
+    };
+    let existing = |table: &TableDefinition, name: &Ident| {
+        let name = normalize_identifier(name);
+        position(table, &name).ok_or_else(|| {
+            Error::SchemaMismatch(format!("unknown column {name} on table {table_name}"))
+        })
+    };
+    let refuse_key = |table: &TableDefinition, at: usize| {
+        let column = &table.columns[at];
+        if table.primary_key_column_ids.contains(&column.column_id) {
+            return Err(Error::ConstraintViolation(format!(
+                "column {} is part of the primary key",
+                column.name
+            )));
+        }
+        Ok(())
+    };
+    let refuse_taken = |table: &TableDefinition, name: &str| {
+        if position(table, name).is_some() {
+            return Err(Error::ConstraintViolation(format!(
+                "column already exists: {name}"
+            )));
+        }
+        Ok(())
+    };
+    for operation in operations {
+        match operation {
+            AlterTableOperation::AddColumn {
+                if_not_exists,
+                column_def,
+                column_position: None,
+                ..
+            } if column_def.collation.is_none() => {
+                let name = normalize_identifier(&column_def.name);
+                if *if_not_exists && position(&table, &name).is_some() {
+                    continue;
+                }
+                refuse_taken(&table, &name)?;
+                if let Some(option) = column_def
+                    .options
+                    .iter()
+                    .find(|option| option.name.is_some() || option.option != ColumnOption::Null)
+                {
+                    return Err(unsupported(format!(
+                        "an added column must allow NULL and have no constraints, found {option}"
+                    )));
+                }
+                let last = table.columns.iter().map(|column| column.column_id.0).max();
+                table.columns.push(ColumnDefinition {
+                    column_id: ColumnId(last.unwrap_or(0) + 1),
+                    name,
+                    ty: analyze_data_type(&column_def.data_type)?,
+                    nullable: true,
+                });
+            }
+            AlterTableOperation::DropColumn {
+                column_name,
+                if_exists,
+                ..
+            } => {
+                if *if_exists && position(&table, &normalize_identifier(column_name)).is_none() {
+                    continue;
+                }
+                let at = existing(&table, column_name)?;
+                if at >= original.columns.len() {
+                    return Err(unsupported(
+                        "one ALTER TABLE cannot add and drop the same column",
+                    ));
+                }
+                refuse_key(&table, at)?;
+                let column = &mut table.columns[at];
+                column.name = dropped_name(&original.columns[at].name, column.column_id.0);
+                column.nullable = true;
+            }
+            AlterTableOperation::RenameColumn {
+                old_column_name,
+                new_column_name,
+            } => {
+                let at = existing(&table, old_column_name)?;
+                let name = normalize_identifier(new_column_name);
+                if table.columns[at].name != name {
+                    refuse_taken(&table, &name)?;
+                    table.columns[at].name = name;
+                }
+            }
+            AlterTableOperation::AlterColumn {
+                column_name,
+                op: AlterColumnOperation::DropNotNull,
+            } => {
+                let at = existing(&table, column_name)?;
+                refuse_key(&table, at)?;
+                table.columns[at].nullable = true;
+            }
+            AlterTableOperation::RenameTable { table_name } => {
+                let name = simple_name(table_name)?;
+                if name != original.name
+                    && (catalog.table_by_name(&name).is_some()
+                        || catalog.index_by_name(&name).is_some())
+                {
+                    return Err(Error::ConstraintViolation(format!(
+                        "table or index already exists: {name}"
+                    )));
+                }
+                table.name = name;
+            }
+            other => {
+                return Err(unsupported(format!(
+                    "ALTER TABLE operation is not supported yet: {other}"
+                )));
+            }
+        }
+    }
+    if table == original {
+        return Ok(BoundStatement::AlterTable(None));
+    }
+    table.schema_version += 1;
+    Ok(BoundStatement::AlterTable(Some(table)))
 }
 
 fn index_name(table: &str, columns: &[String], suffix: &str) -> String {
@@ -2428,7 +2608,7 @@ mod tests {
     #[test]
     fn reject_unsupported_statement() {
         let catalog = MemoryCatalog::new();
-        let statement = parse("DROP TABLE users");
+        let statement = parse("DROP VIEW users");
 
         let error = analyze(&statement, &catalog).unwrap_err();
 

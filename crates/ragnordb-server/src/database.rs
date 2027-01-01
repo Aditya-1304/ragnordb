@@ -130,6 +130,7 @@ impl fmt::Debug for DatabaseServices {
     }
 }
 
+const SCHEMA_CHANGE_RETRIES: usize = 10;
 const MOVED_TABLET_RETRY: Duration = Duration::from_millis(5);
 
 impl DatabaseServices {
@@ -196,7 +197,7 @@ impl DatabaseServices {
             self.with_transaction_manager(|manager| manager.allocate_commit_timestamp(start_ts))?;
         if self.schema_generation() != schema_generation {
             return Err(Error::WriteConflict(
-                "an index was created or dropped while the transaction was running".to_string(),
+                "the schema changed while the transaction was running".to_string(),
             ));
         }
         Ok(timestamp)
@@ -564,7 +565,22 @@ impl DatabaseServices {
         session.set_tablet_request_gc_protection_health(self.gc_lease_state(), false);
         self.durability_gate.ensure_healthy()?;
         self.refresh_metadata_catalog()?;
-        let plan = self.plan_statement(sql)?;
+        let published = self.index_generation.load(Ordering::Acquire);
+        let plan = match self.plan_statement(sql) {
+            Err(error @ (Error::SchemaMismatch(_) | Error::ConstraintViolation(_))) => {
+                if self.sync_latest_schema().is_err()
+                    || self.index_generation.load(Ordering::Acquire) == published
+                {
+                    return Err(error);
+                }
+                self.plan_statement(sql)?
+            }
+            Ok(Plan::DropTables(_) | Plan::AlterTable(_)) if !session.has_active_transaction() => {
+                self.sync_latest_schema()?;
+                self.plan_statement(sql)?
+            }
+            plan => plan?,
+        };
         let protected = session.has_active_transaction()
             && (plan.data_table_ids().is_some() || matches!(plan, Plan::Commit));
         let read = matches!(plan, Plan::Select(_) | Plan::Query(_));
@@ -629,9 +645,7 @@ impl DatabaseServices {
         logical_request_id: Option<ragnordb_common::ids::ClientRequestId>,
         metadata_timeout: std::time::Duration,
     ) -> Result<ExecutionResult> {
-        let explicit = session.has_active_transaction();
-        let generation = self.schema_generation();
-        let mut execute = || {
+        self.retry_schema_changes(session.has_active_transaction(), || {
             self.execute_sql_once(
                 session,
                 sql,
@@ -639,13 +653,28 @@ impl DatabaseServices {
                 logical_request_id,
                 metadata_timeout,
             )
-        };
-        match execute() {
-            Err(Error::WriteConflict(_)) if !explicit && self.schema_generation() != generation => {
-                execute()
+        })
+    }
+
+    fn retry_schema_changes<R>(
+        &self,
+        explicit: bool,
+        mut execute: impl FnMut() -> Result<R>,
+    ) -> Result<R> {
+        if !explicit {
+            for _ in 0..SCHEMA_CHANGE_RETRIES {
+                let generation = self.schema_generation();
+                let published = self.index_generation.load(Ordering::Acquire);
+                match execute() {
+                    Err(Error::WriteConflict(_)) if self.schema_generation() != generation => {}
+                    Err(Error::SchemaMismatch(_))
+                        if self.index_generation.load(Ordering::Acquire) != published => {}
+                    result => return result,
+                }
+                self.sync_latest_schema()?;
             }
-            result => result,
         }
+        execute()
     }
 
     fn execute_sql_once(
@@ -704,11 +733,22 @@ impl DatabaseServices {
                 let executor = self.read_executor()?;
                 executor.execute_show_tables_read_only()
             }
-            Plan::CreateIndex(_) | Plan::DropIndex { .. } if session.has_active_transaction() => {
+            Plan::CreateIndex(_)
+            | Plan::DropIndex { .. }
+            | Plan::DropTables(_)
+            | Plan::AlterTable(_)
+                if session.has_active_transaction() =>
+            {
                 Err(Error::InvalidArgument(
-                    "CREATE INDEX and DROP INDEX cannot run inside a transaction".to_string(),
+                    "schema changes cannot run inside a transaction".to_string(),
                 ))
             }
+            Plan::DropTables(tables) => self
+                .change_tables(tables)
+                .map(|()| ExecutionResult::DroppedTables),
+            Plan::AlterTable(table) => self
+                .change_tables(table.into_iter().collect())
+                .map(|()| ExecutionResult::AlteredTable),
             Plan::CreateIndex(plan) => self.create_index(&plan),
             Plan::DropIndex { name, if_exists } => self.drop_index(&name, if_exists),
             Plan::CreateTable(mut create_plan) => {
@@ -986,6 +1026,19 @@ impl DatabaseServices {
     /// Execute a bounded streaming SELECT through the same split ownership
     /// contract as materialized statements.
     pub fn execute_sql_streaming(
+        &self,
+        session: &mut SqlSession,
+        sql: &str,
+        sink: &mut dyn QueryResultSink,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<QueryStreamSummary> {
+        self.retry_schema_changes(session.has_active_transaction(), || {
+            self.stream_once(session, sql, sink, max_rows, max_bytes)
+        })
+    }
+
+    fn stream_once(
         &self,
         session: &mut SqlSession,
         sql: &str,

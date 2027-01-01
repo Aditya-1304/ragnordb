@@ -2,7 +2,7 @@ use super::*;
 use ragnordb_common::{
     command_codec::{PruneTransactionStatuses, STATUS_PRUNER_CLIENT_ID},
     ids::RaftGroupId,
-    metadata_codec::RESERVED_METADATA_RAFT_GROUP_ID,
+    metadata_codec::{MetadataCommand, RESERVED_METADATA_RAFT_GROUP_ID},
 };
 use ragnordb_multiraft::host::{MultiRaftRole, SharedMultiRaftHostStatus};
 use ragnordb_tablet::command::TabletCommandApplyResult;
@@ -16,6 +16,8 @@ struct StatusPrunerProgress {
     prune_below: Timestamp,
     resolved_tablet_ids: Vec<u64>,
     settled: bool,
+    resolved_below: Timestamp,
+    dropped: BTreeMap<TableId, Timestamp>,
     sequence: u64,
 }
 
@@ -61,6 +63,9 @@ fn prune_statuses_once(
         if !has_more {
             break;
         }
+    }
+    if complete && prune_below == floor {
+        progress.resolved_below = floor;
     }
     progress.settled = complete
         && progress.prune_below == floor
@@ -143,6 +148,39 @@ fn oldest_intent_below(
     Ok(None)
 }
 
+fn remove_dropped_tables(
+    runtime: &TransactionRuntime,
+    progress: &mut StatusPrunerProgress,
+) -> Result<()> {
+    let timeout = runtime.config.metadata_timeout;
+    let dropped = runtime.metadata.state_snapshot().dropped_tables();
+    progress
+        .dropped
+        .retain(|table_id, _| dropped.contains(table_id));
+    for table_id in dropped {
+        let Some(dropped_at) = progress.dropped.get(&table_id) else {
+            let now = runtime
+                .metadata_control
+                .allocate_timestamps(Timestamp(0), 1, timeout)?;
+            progress.dropped.insert(table_id, now);
+            continue;
+        };
+        if progress.resolved_below < *dropped_at {
+            continue;
+        }
+        match runtime
+            .metadata_control
+            .propose_admin_command(MetadataCommand::RemoveDroppedTable { table_id }, timeout)?
+        {
+            MetadataApplyOutcome::Rejected(rejection) => {
+                tracing::debug!(%rejection, table_id = table_id.0, "dropped table is still changing");
+            }
+            _ => tracing::info!(table_id = table_id.0, "dropped table removed"),
+        }
+    }
+    Ok(())
+}
+
 fn leads_group(status: &SharedMultiRaftHostStatus, group_id: RaftGroupId) -> bool {
     status
         .read()
@@ -182,7 +220,8 @@ pub async fn run_status_pruner_loop(
                 runtime.gc_safe_point(),
                 runtime.config.cleaner_policy,
                 &shutdown,
-            );
+            )
+            .and(remove_dropped_tables(&runtime, &mut current));
             (current, result)
         })
         .await

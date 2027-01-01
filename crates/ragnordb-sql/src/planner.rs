@@ -5,6 +5,7 @@
 //! binding have already been handled by the analyzer
 
 use ragnordb_catalog::ColumnSchema;
+use ragnordb_common::catalog_codec::TableDefinition;
 use ragnordb_common::codec::Value;
 use ragnordb_common::ids::{ColumnId, TableId};
 
@@ -30,6 +31,8 @@ pub enum Plan {
     ShowTransactions,
     CreateIndex(BoundCreateIndex),
     DropIndex { name: String, if_exists: bool },
+    DropTables(Vec<TableDefinition>),
+    AlterTable(Option<TableDefinition>),
 }
 
 impl Plan {
@@ -140,6 +143,8 @@ pub fn plan(statement: BoundStatement) -> Plan {
         BoundStatement::ShowTransactions => Plan::ShowTransactions,
         BoundStatement::CreateIndex(index) => Plan::CreateIndex(index),
         BoundStatement::DropIndex { name, if_exists } => Plan::DropIndex { name, if_exists },
+        BoundStatement::DropTables(tables) => Plan::DropTables(tables),
+        BoundStatement::AlterTable(table) => Plan::AlterTable(table),
     }
 }
 

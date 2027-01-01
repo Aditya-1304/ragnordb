@@ -204,7 +204,7 @@ impl PointMutation {
         if let Some(encoded_row) = encoded_row {
             let current = KeyedRow {
                 key: self.key,
-                row: decode_row(&encoded_row)?,
+                row: decode_schema_row(&self.schema, &encoded_row)?,
             };
             validate_stored_keyed_row(&self.schema, &current)?;
             if expression::evaluate_filter(&self.filter, &current.row)? {
@@ -263,7 +263,7 @@ impl PointReadTemplate {
         if let Some(encoded_row) = encoded_row {
             let row = KeyedRow {
                 key,
-                row: decode_row(&encoded_row)?,
+                row: decode_schema_row(&self.schema, &encoded_row)?,
             };
             validate_stored_keyed_row(&self.schema, &row)?;
             rows.push(project_row(&row.row, &self.projection)?);

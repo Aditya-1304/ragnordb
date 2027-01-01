@@ -202,8 +202,11 @@ impl LocalExecutor {
 
             Plan::ShowTables => self.execute_show_tables(),
 
-            Plan::CreateIndex(_) | Plan::DropIndex { .. } => Err(Error::NotImplemented(
-                "indexes need a metadata-backed table",
+            Plan::CreateIndex(_)
+            | Plan::DropIndex { .. }
+            | Plan::DropTables(_)
+            | Plan::AlterTable(_) => Err(Error::NotImplemented(
+                "schema changes need a metadata-backed table",
             )),
 
             // The distributed server replaces this with its bounded registry
@@ -325,7 +328,7 @@ impl LocalExecutor {
             .schema_snapshot()
             .list_tables()
             .into_iter()
-            .filter(|table| table.index.is_none())
+            .filter(|table| table.index.is_none() && !table.is_dropped())
             .take(MAX_MATERIALIZED_RESULT_ROWS + 1)
             .map(|table| Row {
                 values: vec![Value::Text(table.name.clone())],

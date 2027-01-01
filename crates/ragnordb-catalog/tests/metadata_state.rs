@@ -1557,3 +1557,51 @@ fn aggregate_gc_protection_can_update_floor_atomically() {
         Some(Timestamp(20)),
     );
 }
+
+#[test]
+fn dropped_table_is_removed_and_survives_snapshot_restore() {
+    let mut state = initialized_state_with_nodes();
+    let request = RequestId {
+        client_id: 7,
+        sequence: 1,
+        raft_group_id: ragnordb_common::metadata_codec::RESERVED_METADATA_RAFT_GROUP_ID,
+    };
+    let create = MetadataCommand::CreateTableTopology(create_request("doomed"));
+    let MetadataApplyOutcome::TableCreated(created) = state.apply_with_request_id(request, create)
+    else {
+        panic!("expected a table");
+    };
+    let remove = MetadataCommand::RemoveDroppedTable {
+        table_id: created.table_id,
+    };
+    assert!(matches!(
+        state.apply(remove.clone()),
+        MetadataApplyOutcome::Rejected(_)
+    ));
+
+    let generation = state.index_generation();
+    let mut dropped = state.table(created.table_id).unwrap().to_definition();
+    dropped.name = ragnordb_common::catalog_codec::dropped_name("doomed", created.table_id.0);
+    dropped.schema_version += 1;
+    assert_eq!(
+        state.apply(MetadataCommand::UpdateTableSchema {
+            expected_schema_version: 1,
+            table: dropped,
+        }),
+        MetadataApplyOutcome::Applied
+    );
+    assert!(state.index_generation() > generation);
+    assert_eq!(state.apply(remove.clone()), MetadataApplyOutcome::Applied);
+
+    let mut restored = MetadataState::from_snapshot(state.to_snapshot()).unwrap();
+    assert!(restored.tablets_for_table(created.table_id).is_empty());
+    assert!(restored.is_replica_retired(created.raft_group_id, ReplicaId(1)));
+    assert_eq!(restored.index_generation(), state.index_generation());
+    assert_eq!(restored.apply(remove), MetadataApplyOutcome::AlreadyApplied);
+    assert!(matches!(
+        restored.apply(MetadataCommand::CreateTableTopology(create_request(
+            "doomed"
+        ))),
+        MetadataApplyOutcome::TableCreated(again) if again.table_id > created.table_id
+    ));
+}

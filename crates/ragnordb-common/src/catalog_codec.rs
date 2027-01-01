@@ -141,6 +141,14 @@ impl IndexDefinition {
     }
 }
 
+pub fn dropped_name(name: &str, id: u64) -> String {
+    format!("{name}\0{id}")
+}
+
+pub fn is_dropped_name(name: &str) -> bool {
+    name.contains('\0')
+}
+
 impl TableDefinition {
     pub fn to_proto(&self) -> catalog::TableDefinition {
         catalog::TableDefinition {

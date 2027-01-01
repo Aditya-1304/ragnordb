@@ -46,9 +46,9 @@ pub trait MetadataTableCreator: Send + Sync {
         ))
     }
 
-    fn update_index(&self, _definition: TableDefinition, _timeout: Duration) -> Result<()> {
+    fn update_table(&self, _definition: TableDefinition, _timeout: Duration) -> Result<()> {
         Err(Error::NotImplemented(
-            "indexes need a metadata-backed table",
+            "schema changes need a metadata-backed table",
         ))
     }
 
